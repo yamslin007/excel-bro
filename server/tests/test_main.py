@@ -485,6 +485,7 @@ def test_model_catalog_lists_allowlisted_models_without_a_local_placeholder(
         "models": [
             {
                 "id": "default-model",
+                "modelId": "default-model",
                 "label": "default-model",
                 "provider": "model",
                 "available": True,
@@ -495,6 +496,7 @@ def test_model_catalog_lists_allowlisted_models_without_a_local_placeholder(
             },
             {
                 "id": "fast-model",
+                "modelId": "fast-model",
                 "label": "fast-model",
                 "provider": "model",
                 "available": True,
@@ -505,6 +507,7 @@ def test_model_catalog_lists_allowlisted_models_without_a_local_placeholder(
             },
             {
                 "id": "reasoning-model",
+                "modelId": "reasoning-model",
                 "label": "reasoning-model",
                 "provider": "model",
                 "available": True,

@@ -26,8 +26,8 @@ describe("单步消息理解的简洁展示", () => {
 });
 
 describe("processPanelExpanded", () => {
-  it("进行中默认展开，正常结束后自动收起", () => {
-    expect(processPanelExpanded({ live: true, outcome: null, userChoice: null })).toBe(true);
+  it("进行中和正常结束都默认收起", () => {
+    expect(processPanelExpanded({ live: true, outcome: null, userChoice: null })).toBe(false);
     expect(processPanelExpanded({ live: false, outcome: "completed", userChoice: null })).toBe(false);
   });
 

@@ -1,3 +1,82 @@
+## 2026-11-03：模型工具栏验收
+
+两端模型入口位于 `.composer-toolbar`，顶部不再重复。验收：空目录显示「模型」；配置或切换后显示上游模型 ID 与对应厂商 Logo；选择仍保存连接目录 ID；长 ID 在窄窗格省略；菜单向上展开且不越界。旧版目录缺 `modelId` 时，托管连接按连接设置精确补齐，失败时保留完整连接标签。定向回归：`modelCatalogCompatibility.test.ts`、`components/ModelPickerLabel.test.tsx`；浏览器探针 `check_scope_entry_layout.mjs` 覆盖两端三档宽度和 DeepSeek Logo。原生 Excel/WPS 刷新、切换后视觉效果仍需实机验收。
+
+验证：Excel `styles.test.ts` / `messageFirstRouting.test.tsx` 共 91 passed，模型切换路由断言单独复跑 1 passed；WPS `WpsAgentPanel.test.tsx` 247 passed / 5 skipped；服务端模型连接与 SDK 目录相关 67 passed，compileall 通过。两端构建通过；`node scripts/check_scope_entry_layout.mjs` 检查两端 320/400/500px 布局。真实 Excel/WPS 窗格仍待验，本轮不操作工作簿。
+
+## 2026-11-03：重开窗格后待审阅还在——怎么跑、怎么验
+
+缺陷与设计见 [审阅状态持久化](REVIEW_STATE_PERSISTENCE_2026-11-03.md)。本机跑法：
+
+```
+# 需要后端与账本一起升（schema v14 会加 review_state / review_state_at 两列，不回填）
+./.venv/Scripts/python.exe -m pytest server/tests -q -p no:cacheprovider --basetemp="$(mktemp -d)"
+cd packages/core && npx vitest run
+npm run test:addin
+npm run test:wps
+npm run build:addin && npm run build:wps
+python -m compileall -q server/app
+```
+
+定向复跑（改这两端任何一处审阅路径时）：
+
+```
+npx vitest run src/excelWriteEndToEnd.test.tsx -t "重开窗格后审阅入口回来"
+cd apps/wps-addin && npx vitest run src/WpsAgentPanel.test.tsx -t "执行完成但没处理审阅"
+```
+
+真机步骤（**本轮未做，待验**）：
+
+1. 重启后端、重新加载两端加载项（账本加列在启动时迁移）。
+2. 跑一次会真正写入的小任务，等过程框结束、出现「确认全部变更 / 放弃全部变更」。
+3. **不要点任何按钮**：刷新任务窗格（Excel：重新打开加载项；WPS：关掉窗格再打开）。
+4. 期望：审阅入口回来了，提示里没有"本次没有需要你处理的后续操作"；
+   原表内容与刷新前逐格一致（没有被重写）。
+5. 点「确认全部变更」：只应出现"已确认变更"的收尾，原表内容不变；
+   再刷新一次，审阅入口**不再**出现。
+6. 反向：另跑一次，第 3 步刷新后点「放弃全部变更」，原表应回到执行前值；
+   再刷新不出现审阅入口，重复点击不重复恢复。
+
+已知不可重建：双视图（执行前快照只在上一次窗格内存里）；WPS 的颜色标记与"保存为工具"资格
+（标记公式只在上一次窗格内存里，账本也不存单元格值）。Excel 会按计划重新加条件格式标记，
+那不改单元格内容。
+
+## 对话窗格加宽入口
+
+Excel/WPS 的“更多”菜单提供“加宽对话窗格”，不访问单元格。Excel 使用 TaskPaneApi 1.1，缺少能力时提示手动拖动；WPS 仅使用当前已登记、可见且右侧停靠的任务窗格，并从当前原生宽度和 WebView 宽度换算单位。请求幅度 160 CSS px，上限分别为屏幕可用宽度或宿主窗口宽度的 70%；宿主可能不采纳请求，界面不承诺调整成功。双视图自动宽度管理期间拒绝本入口，避免覆盖布局。
+
+自动化：WPS 宽度及双视图租约定向测试 30 条通过；双端真实宿主是否接受宽度请求仍待验。当前双端构建受既有恢复发现类型错误阻断，不能记录为构建通过。
+
+## 相同公式的结果确认与中断判定
+
+真机确认提示“写前写后的公式文本相同”定位到 WPS 确认误用 inspectWpsUndoRecord。新增 inspectWpsConfirmedResult 供普通/恢复完成后的两个确认入口：要求记录 verified、全部动作 appliedRows 等于 rowCount，再只读核对当前结果。公式矩阵中每格为 written 或 indeterminate 时符合预期；混入 before/unknown 仍拒绝。inspectWpsUndoRecord 与公式续跑闸保持原判据，不能凭相同公式猜测写入历史。Excel 仍用 assertUndoPostState 核对写后状态，无需放宽恢复判据。
+
+自动化覆盖相同公式、相同与不同公式混合、目标被改回写前/第三种公式、未完成记录及缺失记录；确认不写单元格、不改变恢复记录。原生 WPS 当前审阅轮仍待用户点击验证。
+
+## 2026-11-02：确认失败保留核对原因
+
+ResultReview.confirm 按真实失败阶段判断 markerPending，只有 clearMarker 失败提示重试清理。validateResult 失败保留具体原因、不接受结果、不重复执行。WPS 普通与恢复后的确认入口均透传 inspectWpsUndoRecord.detail，不再把区域冲突、公式写前写后相同、读取失败及记录缺失合成“结果已变化或无法核对”。这不改变核对判据；当前真机究竟命中哪一个 detail 仍待获取，不能据笼统文案断言用户改过结果。
+
+## 2026-11-02：审阅工作表分页搜索
+
+Excel/WPS 共用 ReviewSheetPicker：每页最多三张表，中间纵向显示完整名称，两侧仅一组上一页/下一页。三张以内隐藏搜索与分页；超过三张显示搜索，匹配结果仍每页三张。搜索和翻页不派发 comparison，点击名称才调用既有对比接口。中文组合输入结束后筛选，清空搜索回到当前对比表所在页。列表不设第二层滚动，审阅动作行继续固定。
+
+自动化覆盖八表 3/3/2、搜索无匹配、清空定位、IME、忙碌禁用、双端切表零重写。浏览器探针 check_recovery_composer_layout.mjs 使用八张长表名检查三档宽度。真实 Excel/WPS 窗格仍需查看；未改变写入、授权或恢复逻辑。
+
+## 2026-11-01：SDK 主线证据对齐
+
+主线计划新增 §0 当前队列，A1 剩余表修正 Excel 公式 A/B、同会话/重开撤销、保存文件与 undone_at 的过时未验结论；S1 保留 10-26 双端注入原生证据，不能外推全部手动改源场景。WPS 两表值复制终态九步清单与四表公式 A/B 分开，不再互相引用为同一夹具。
+
+发现 copyRange 已有精确续跑用例，复跑 `cd apps/wps-addin; npx vitest run src/wpsExecutionResume.test.ts -t "copyRange 的精确续跑"`：1 passed / 65 未选中；这里只覆盖 values 展开、前两步写后中断、续跑仅 Target!A3，生产实现未改。未重跑全量/build，未重新操作真实工作簿或读取原账本。A1-GATE 仍未通过，A2 未启动。
+
+## 2026-11-01：对话定位条验证
+
+悬停目录调整：单条浮动预览替换为向左展开的可滚动摘要列表；行尾保留刻度，移出/Escape 收回，点击才跳转。目录 overscroll-behavior: contain，不带动消息流。共享组件与滚动 hook 10 passed；两端 build 通过；六十轮浏览器夹具在两端三档宽度验证展开边界、独立滚动、点击跳转和新内容不抢位置。日志 outputs/conversation-nav-menu-*.log，截图仍在下述目录；原生宿主待验。
+
+两端接入共享 ConversationNavigation。Excel 的 ConversationNavigation / useMessageAutoFollow / messageFirstRouting 定向共 71 passed；另 Fast Refresh 回归 2 passed。WPS WpsAgentPanel 232 passed / 5 skipped。两端 build 通过（含类型检查），仅既有大 chunk 提示。日志 outputs/conversation-nav-*.log。
+
+`node scripts/check_conversation_navigation_layout.mjs` 使用真实共享组件、滚动 hook 与双端样式，验证 320×640、400×720、500×760 的右侧留位、预览边界、输入区不遮挡、点击定位及新消息不抢滚动；截图在 outputs/probe/conversation-navigation。浏览器夹具通过不等于原生宿主验收。原生 Excel/WPS 待查看：两轮以上对话出现刻度，悬停展开目录、滚轮浏览、点击旧轮保持位置，回到底部恢复跟随，切换会话不串位置。本轮未操作工作簿，未修改后端或协议，未提交推送。
+
 ## 2026-11-01：全部积累改动提交前检查
 
 执行了 test:addin / test:wps / test:core、两端 build、服务端全量 pytest 和 compileall。核心 1101 passed；双端构建通过。首次 Excel 全量 1676 passed / 2 failed / 9 skipped，WPS 1239 passed / 22 failed / 8 skipped：失败为问卷替换后的旧 DOM/文案定位断言，按新位置修正，保留身份、授权、图片隐私与零写入断言。Excel 两个失败文件复跑 31 passed；WPS 四个失败文件先 45 passed / 1 failed，最后图片用例改等待实际问题而非已移除摘要后文件通过。面板凭据用例改用明确的短假凭据，相关三项复跑通过。没有把定向复跑记成整套重新全绿。
@@ -1246,6 +1325,15 @@ Office 不取单元格/usedRange；WPS 的 `readWpsHostProbe(...,{includeSelecti
 
 双端共用组件与 hook；用例须覆盖实际点击、有限重试、直接调用确认被拒、变化不被重试掩盖、旧写入不重放与零字段/数据读取。只需刷新前端，真实宿主尚待验收，见 [实施记录](./TARGET_CONFIRMATION_STATES_2026-10-08.md)。
 
+2026-11-01 补充（证据分级）：分析前置闸现在接受**文档级**证据 `documentBound`（路径身份 +
+宿主声明的工作表稳定 ID）。它是**有条件的**：宿主真的报出稳定 ID 时才成立，跨"重载任务窗格"
+仍有效；宿主给不出稳定 ID 或工作簿未保存时它不成立，仍确认一次（文案不得暗示用户改过勾选）。
+`conclusive`（对象级）含义不变，写入/恢复/隔离 Python 数据读取仍只认它。三键冲突、证据缺失、
+元数据范围变化一律照旧拦下；`requireExplicitConsent` **只**禁止用文档级证据替调用方跳过显式
+确认（恢复挂起任务卡），对象级证明或本会话同键同意仍然直接放行。细则见
+`docs/ARCHITECTURE.md` 同日章节（含 **2026-11-01 真机复测：这一支在真机上没有生效** 的修正）。
+**真实宿主仍未取得运行时布尔值**。
+
 ### 文件夹刷新不等于重新授权（2026-10-08）
 
 `applyFolderCatalog` 的 `preserveAuthorization` 仅用于候选刷新：同绝对根、同会话、已选目标均存在才保留原确认，不能将草稿/localStorage 勾选转为授权。重选目录与会话变化默认失效。澄清范围必须用本地目录根身份，不能仅凭目录显示名与相对文件名；根路径不得加进模型意图请求。目录转当前工作簿时用 `captureWorkbookCatalog` 检查名称，再读明确选择的表。后端快照必须读取前后核对全部选中文件指纹，并在通过后提交授权现场；执行前指纹保护不得省略。
@@ -2198,6 +2286,15 @@ turnId、revision、lastSequence、稳定 requestId 和原来源指纹。刷新�
 直接打开时只有本机缓存的最近展示快照；窗口通信、实时内容同步和关闭行为仍须
 从 Excel 任务窗格中的“显示方式 → 打开专注窗口”验证。
 
+WPS 的专注窗口入口在任务窗格输入框左下角 EB 菜单的「专注窗口」（`WpsAgentPanel.tsx`
+的 `openFocusWindow`），生产构建含 `focus.html`（`apps/wps-addin/vite.config.ts` 多页
+`rollupOptions.input`）。WPS 没有 Office `dialog.messageChild`，跨窗口通信走
+`apps/wps-addin/src/wpsFocusChannel.ts`：按 sessionId 优先 `BroadcastChannel`、回退同源
+`localStorage` 邮箱，仅传已校验展示快照（不传密钥/凭据/原始数据行），子窗口失联/父窗格
+刷新/切换工作簿/关闭都会显示失联并停止会话。**跨 WebView 的 `BroadcastChannel` 是否真的
+可用、`ShowDialog` 是否真的打开独立窗口与可关闭，只能实机验证**，见
+[WPS 专注窗口交付记录](./WPS_FOCUS_WINDOW_2026-11-03.md)。
+
 ### Excel 模式
 
 必须在 Excel 中验证：
@@ -2858,6 +2955,101 @@ SDK 流接口提示不应覆盖服务端 422/500/503。`TASK_STATE_CORRUPT` 表�
 
 **替身证据 ≠ 实机证据**：以上 6 步尚未在真实 Excel / WPS 上执行。
 
+### 刷新后不重复确认范围实机验收（2026-11-01，**未执行**）
+
+修的是「已固定勾选、未改勾选，重新加载 WPS 插件后发送任务仍要求确认数据范围」。
+自动化用**替身宿主**证明了两条分支（文档级证据成立 ⇒ 不再询问；证据不足 ⇒ 仍确认一次），
+但真实 WPS 是否真的每次返回新包装对象、`CodeName`/`SId` 是否可读，只能实机看。
+用专用测试簿（含来源 + 结果1/2/3 四张表），不操作业务工作簿。
+
+1. 「数据范围」→ 勾四张 →「确认」→ 发一句读表任务：正常执行，不弹确认。
+2. **只重载加载项**（不改勾选）→ 发同一类任务：**应不再弹「请确认本次使用的数据范围」**，
+   直接进入分析。这一步是本次修复的实机判据。
+3. 若仍弹确认：**按标题精确对号**（四种标题各自唯一对应一个 `notice.reason`，
+   `TargetScopeNotice` 是唯一出处；「请确认本次使用的数据范围」只可能是
+   `confirmation_required`）。
+   - 「请确认本次使用的数据范围」⇒ `confirmation_required`：元数据一致、三份证据键也一致，
+     但**都是弱证据** —— 即 `conclusive=false` 且 `documentBound=false`。**已经实测到过一次**
+     （见下），意味着这台宿主没给稳定 ID；
+   - 「暂时无法核实当前目标」⇒ `unavailable`：证据缺失/三键冲突/读不出来，不是"变了"；
+   - 「工作表范围发生变化」⇒ `scope_changed`：元数据比对失败；
+   - 「当前文件与已授权文件不同」⇒ `file_changed`：真的换了文件（同名不同路径也算）。
+   **不得**为了让它通过而关守卫或强制 `conclusive`。
+3b. 要拿到布尔值而不是标题猜测：DEV 构建下每条判定都会落一条诊断
+   （`wpsTargetDiagnostics.ts`）。回收方式二选一：
+   - 窗格 console（若可见）：`[wps-target] {...}`；
+   - 磁盘：`%APPDATA%/kingsoft/wps/addons/data/win-x64/cef/2/jsapi/cache/Local Storage/leveldb`
+     里的 `excel-bro.wps.target-diag.v1`（只有布尔值/原因码，不含路径、表名、证据键）。
+   要看到 `branch / conclusive / documentBound / hasConsent / explicitRequired /
+   stableId / pathIdentity / round / seq`，这几项就够判"新请求又被拦"还是"旧提示没清"：
+   同一 `round` 且 `seq` 不再增长 = 旧提示；`seq` 增长而 `round` 变大 = 新的一轮。
+4. 收窄/扩一张表 → 重载 → 发任务：**必须**要求确认（范围真的变了），且说的是范围变化，
+   不是"暂时无法核实"。
+5. 换一个工作簿（含同名不同目录）→ 重载 → 发任务：**必须**拦下。
+6. 真做一次「同名工作表替换」（删掉一张已授权表、新建同名表）→ 发任务：允许它要求确认，
+   但**不得**宣称"数据已变化"；记录实际结论。
+7. Excel 侧重复 1–2（Excel 应当一直不弹；若弹了就是另一个问题）。
+
+自动化入口：`apps/wps-addin/src/wpsAuthorizedTarget.test.ts`（文档级/对象级/缺稳定 ID/
+未保存/顺序无关）、`apps/excel-addin/src/hooks/useAuthorizedTarget.test.tsx`
+（`文档级证据成立时刷新后直接分析`、`只有对象级弱证据时刷新后仍确认一次`、
+`文档级证据也不能掩盖身份键冲突`、`requireExplicitConsent 只挡文档级捷径` 三条、
+`范围恢复原样后旧提示会被清掉`、`诊断只有布尔值与原因码`）、
+`apps/wps-addin/src/WpsAgentPanel.test.tsx`（`刷新后范围未变、宿主换了包装对象`、
+`宿主给不出工作表稳定 ID`）、`apps/wps-addin/src/wpsTargetDiagnostics.test.ts`。
+反向核对：摘掉共享闸里的 `documentBound` 放行条件，面板用例立刻变红（卡在"应按原授权
+直接进入分析"），还原后 sha256 一致。
+
+**已执行到的程度（2026-11-01，只到第 1–3 步的一半）**：用户重载窗格后发任务，第 2 步的
+预期**没有**出现 —— 弹的是「请确认本次使用的数据范围」（= `confirmation_required`）。
+按 3b 回收到了那条记录：`branch=weak_evidence`、`conclusive=false`、`documentBound=false`、
+**`stableId=none`**、`pathIdentity=true`、`hasConsent=false`、`explicitRequired=false`。
+即**这台 ET 宿主没有报出工作表稳定 ID**，路径身份正常，对象级证明也不成立。
+因此第 4–7 步（范围变化/换簿/同名表替换/Excel 对照）**未执行**。
+修复前不得再宣称"刷新后与 Excel 一致"；要让刷新后不再询问，只能放宽那条证据、
+由用户拍板（见 `docs/ARCHITECTURE.md` 同日章节末）。
+
+**最短真机步骤（2026-11-01，交互闭环后；只跑这一遍）**
+
+1. 在 WPS 里打开那份四表工作簿，重载加载项（任务窗格重开）。
+2. 发一句读表任务（例如"按来源表算三步公式"）。
+3. 预期：提示卡写「窗格已重新加载，请确认继续使用已选的 4 张工作表。」+「工作表勾选没有变动」，
+   并有主按钮「确认范围并继续」；**不要**去点「检查数据范围」。
+4. 点「确认范围并继续」→ 只继续这一次，原需求与澄清答案保留；**不要**取消勾选再勾回。
+5. 再发一句同类任务 → 不再询问（同会话范围未变）。
+6. 负向：把其中一张表改名或删一张 → 提示变成「工作表范围发生变化」，**且没有**
+   「确认范围并继续」（原样确认不能替"范围变了"背书）。
+
+只要第 3–6 步里有一步不符，就把当时那条 `excel-bro.wps.target-diag.v1` 留着（我按
+`branch`/`round`/`seq` 判读）；不需要反复刷新碰运气。
+
+**替身证据 ≠ 实机证据**：以上 7 步尚未在真实 WPS / Excel 上全部执行。
+
+**最短真机步骤（2026-11-01 另一起：只读查询被误判。与上面那条范围确认问题分开跑）**
+
+准备：工作簿里**四张表都加入授权范围**（例如 `来源`、`结果1`、`结果2`、`结果3`），
+**四张表的 B 列都放数字**（各 100 之类），`来源` 的 `A1:B5` 是没有表头的五对值（B 列 1~5），
+再在 `来源!B6` 写 100 作为区域外诱饵。
+
+1. 发送：「只读取工作簿里的来源表 A1:B5，按无表头处理，计算 B 列五个数的合计，
+   并告诉我参与计算的记录数。不修改任何工作表。」
+2. 预期：合计 **15**、记录数 **5**；**不是** 315（15+100×3，说明范围没收窄）。
+3. 预期：结果卡的「来源：」后面**只有「来源」**，没有「结果1/2/3」；
+   **不出现**任何「某某没有字段」的提示；**不出现**「结果不完整」「扫描已达上限」。
+4. 预期：**不出现**任何写入计划/写入预览/目标单元格，表格一格未变。
+5. 负向（有表头那一侧不许被改坏）：另起一张表首行写「数量」，下面三行写 1、2、3，
+   问合计 → 必须回 **6**（表头行不算数据）。
+6. 负向（显式声明压过按列名推断）：另起一张表首行真的就写「列1」「列2」，下面两行数据，
+   问笔数 → 必须回 **2**。
+7. 负向（不许把别的表混进来）：问「四张表里一共有多少条记录」→ 这次是**真跨表**，
+   模型必须把四张表都列进 `sheets`，结果卡的来源才该出现四张表。
+8. WPS 与 Excel 各跑 1–7。任一步不符，把当时的本地结果卡（含 `scannedRows`）与
+   工具调用参数留下；参数现在会落在进度事件的 `bridgeTool.bindings` 里
+   （模式/scope/表名/区域/表头口径），不需要再靠 `sourceSheets` 反推。
+
+只需注意：文件夹模式没有按区域裁剪这一步，`range` 在那里会被**明确拒绝**（不是静默忽略）；
+正确定位是"改用工作簿模式"，而不是改成写入去凑范围。
+
 ### 第一批 SDK 业务闭环实机验收（2026-10-19，**未执行**）
 
 自动化已完成：真实模型 + SDK + Docker 的结果核对，替身宿主上的执行/回读/确认/撤销，
@@ -3202,3 +3394,22 @@ npm run dev:server
 本轮没有重启用户运行中的服务、没有调用其 API、没有改用户的库文件，也没有打开真实 Excel/WPS。
 **A1-GATE 仍未通过，A2 未启动。** 证据见 `docs/SDK_WPS_RECOVERY_PACKAGE_2026-10-27.md` §21–§27
 与 `outputs/recovery-package-20261027/r4-*.log`。
+
+
+## 2026-11-02：审阅输入框最短检查
+
+Excel/WPS 已执行并回读后，输入框内显示「已完成，待你审阅」，上方无重复审阅卡、无空 textarea 或发送按钮；范围条保留。「查看详情」默认折叠；处理失败原因不折叠。确认只接受结果，放弃走原恢复，两者成功后普通输入恢复；标记清理失败保留独立重试。澄清或中文组合输入不被卸载。
+
+本轮自动化：Excel E2E/共享组件 120 passed；WPS 面板 244 passed、5 skipped；双端 build（含 tsc）通过。布局探针 scripts/check_recovery_composer_layout.mjs 覆盖 320/400/500px 审阅、长错误正文及既有恢复模式共 18 档，按钮完整可见。日志 outputs/review-composer-*.log。未操作真实工作簿、账本、材料，未提交推送。原生 Excel/WPS 各检查一次审阅布局和确认/放弃即可；不要重复整轮 B 恢复验收。
+
+
+## 2026-11-02：逐表双视图对比验证
+
+双端多表执行完成后，审阅输入框提供「对比工作表」。选择结果1、结果2、结果3，分别看该表执行前快照和当前结果；切换不新增原表写入。确认/放弃仍针对完整任务。副本有人工修改、关闭不明或身份变化时，保持现有保护并给原因。
+
+自动化：核心全量 1162 passed；Excel E2E/判据/组件 111 passed；WPS 面板+执行器 291 passed、5 skipped，原生副本/前态重建 55 passed。用不同表相同地址不同旧值检测串表；测试确认不重写、关闭失败保留旧句柄、排列失败后仍可收尾。两端构建含 tsc 通过，320/400/500px 浏览器布局通过。真实宿主窗口排列未验，不宣称实机通过。日志 outputs/multi-review-*.log。
+## 2026-11-02：审阅摘要与长表名切换
+
+Excel/WPS 共用 ResultReviewBar：输入区摘要为“待审阅”，有明确对比表清单时显示表数，不从任务标题推算单元格数。任务描述进入折叠详情；错误和无法对比原因保持可见。确认/放弃按钮明确作用于本次全部修改。
+
+ReviewSheetPicker 提供前后切表、当前位置、可搜索列表；长名称在常驻行省略，列表完整换行。列表在正文内展开，独立限高滚动，不覆盖底部操作。切表仍调用既有 comparison 请求，不确认或重复执行计划。原生 Excel/WPS 长表名、多表及键盘操作仍待实机检查。

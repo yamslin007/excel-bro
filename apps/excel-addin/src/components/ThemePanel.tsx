@@ -41,7 +41,7 @@ export default function ThemePanel({
       <section className={`theme-panel${open ? " open" : ""}`} aria-hidden={!open}>
         <header className="theme-panel-header">
           <div>
-            <span className="theme-panel-eyebrow">隐藏彩蛋</span>
+            <span className="theme-panel-eyebrow">外观设置</span>
             <strong>主题定制</strong>
           </div>
           <button type="button" onClick={onClose} aria-label="关闭主题面板">×</button>

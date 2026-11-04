@@ -40,6 +40,11 @@ def test_explicit_protocol_roundtrip_preserves_identity_credentials_and_formula_
     assert config.selected_model_config(item["catalogModelId"]).api_key == "secret-test-key"
     catalog = config.model_catalog()
     assert len(catalog["models"]) == 1
+    assert catalog["models"][0]["modelId"] == "chosen-model"
+    assert catalog["models"][0]["id"] == item["catalogModelId"]
+    response = TestClient(main_module.app).get("/api/models")
+    assert response.status_code == 200
+    assert response.json()["models"][0]["modelId"] == "chosen-model"
     assert catalog["models"][0]["agentAvailable"] is True
     assert catalog["models"][0]["formulaAvailable"] is False
     assert "secret-test-key" not in json.dumps(catalog)

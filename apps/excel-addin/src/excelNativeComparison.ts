@@ -78,7 +78,7 @@ const error = (message: string) => new Error(message);
 // Copy fidelity is not write/undo safety. Only this explicit capability failure
 // may degrade optional comparison; authorization and host failures still propagate.
 class ComparisonUnavailableError extends Error {}
-export type ExcelBeforeResult = SheetSnapshot | { comparisonUnavailable: string };
+export type ExcelBeforeResult = SheetSnapshot | { sheets: SheetSnapshot[] } | { comparisonUnavailable: string };
 const LIMITS = capabilities.excelNativeComparison;
 
 export function nativeComparisonPlanIssue(plan: AnalysisPlan, authorization: readonly string[]): string | null {
@@ -224,23 +224,40 @@ export function planExecutionBoundaryIssue(plan: AnalysisPlan, authorization: re
 /** A read-only pre-write image for optional comparison after execution. */
 export function resultReviewPlanIssue(plan: AnalysisPlan, authorization: readonly string[]): string | null {
   const targets = [...new Set(plan.actions.map(action => action.sheet))];
-  if (targets.length !== 1 || !targets[0] || !authorization.includes(targets[0])) {
-    return '结果审阅需要单张已授权写入目标表。';
-  }
-  if (plan.sourceFingerprintSheets?.some(name => !authorization.includes(name)) ||
-      plan.sourceDependencySheets?.some(name => !authorization.includes(name))) {
-    return '计划来源超出本次授权，未执行。';
-  }
-  // Reuse action/shape limits only; source checks still use the full original plan.
+  const boundary = planExecutionBoundaryIssue(plan, authorization);
+  if (boundary) return boundary;
+  if (!targets.length || targets.some(name => !name)) return '没有可对比的写入目标表。';
   try {
     const geometry = valueCopyReviewGeometry(plan, authorization);
-    return nativeComparisonPlanIssue({ ...geometry, sourceFingerprintSheets: [targets[0]] }, targets);
+    // BEFORE copies contain cached values; formulas are never trial-executed here.
+    for (const sheet of targets) {
+      const actions = geometry.actions.filter(action => action.sheet === sheet).map(action =>
+        action.type === 'writeFormulas' ? {type:'clearRange' as const, sheet, range:action.range, applyTo:'contents' as const} : action);
+      const issue = nativeComparisonPlanIssue({...geometry, actions, sourceFingerprintSheets:[sheet]}, [sheet]);
+      if (issue) return issue;
+    }
+    return null;
   } catch (reason) { return reason instanceof Error ? reason.message : '复制范围无法验证，未执行。'; }
+}
+
+export function excelBeforeComparisonSheets(before: ExcelBeforeResult): string[] {
+  return 'comparisonUnavailable' in before ? [] : 'sheets' in before ? before.sheets.map(sheet => sheet.name) : [before.name];
 }
 
 export async function captureExcelBeforeResult(plan: AnalysisPlan, authorization: readonly string[]): Promise<ExcelBeforeResult> {
   const issue = resultReviewPlanIssue(plan, authorization);
   if (issue) throw error(issue);
+  const names = [...new Set(plan.actions.map(action => action.sheet))];
+  if (names.length > 1) {
+    const sheets: SheetSnapshot[] = [];
+    for (const name of names) {
+      const before = await captureExcelBeforeResult({...plan, actions:plan.actions.filter(action => action.sheet === name)}, authorization);
+      if ('comparisonUnavailable' in before) return before;
+      if ('sheets' in before) throw error('执行前快照分组错误。');
+      sheets.push(before);
+    }
+    return {sheets};
+  }
   const rects = valueCopyReviewGeometry(plan, authorization).actions.map(action => parseExplicitA1Rect('range' in action ? action.range : '')!);
   const startRow = Math.min(...rects.map(r => r.startRow)), endRow = Math.max(...rects.map(r => r.endRow));
   const startColumn = Math.min(...rects.map(r => r.startColumn)), endColumn = Math.max(...rects.map(r => r.endColumn));
@@ -295,8 +312,23 @@ export async function captureExcelBeforeResult(plan: AnalysisPlan, authorization
 export function excelRecoveryBeforeResult(plan: AnalysisPlan, undo: ExecutionUndoSnapshot, authorization: readonly string[]): ExcelBeforeResult {
   const unavailable = {comparisonUnavailable: '恢复记录不足以重建完整执行前对比；请在主表审阅结果。'};
   if (undo.planId !== plan.id || resultReviewPlanIssue(plan, authorization)) return unavailable;
+  const names = [...new Set(plan.actions.map(action => action.sheet))];
+  if (names.length > 1) {
+    const sheets: SheetSnapshot[] = [];
+    for (const name of names) {
+      const indices = plan.actions.flatMap((action,index) => action.sheet === name ? [index] : []);
+      const projected = {...plan, actions:indices.map(index => plan.actions[index])};
+      const before = excelRecoveryBeforeResult(projected, {...undo, ranges:undo.ranges
+        .filter(range => indices.includes(range.actionIndex))
+        .map(range => ({...range,actionIndex:indices.indexOf(range.actionIndex)}))}, authorization);
+      if ('comparisonUnavailable' in before) return before;
+      if ('sheets' in before) return unavailable;
+      sheets.push(before);
+    }
+    return {sheets};
+  }
   const ranges = plan.actions.map((a,index) => {
-    if (a.type !== 'writeValues') return null;
+    if (a.type !== 'writeValues' && a.type !== 'writeFormulas') return null;
     const rect = parseExplicitA1Rect(a.range);
     const before = undo.ranges.find(b => b.actionIndex === index && b.sheet === a.sheet &&
       JSON.stringify(parseExplicitA1Rect(b.range)) === JSON.stringify(rect));
@@ -320,9 +352,16 @@ export function excelRecoveryBeforeResult(plan: AnalysisPlan, undo: ExecutionUnd
 
 /** Open the saved BEFORE image, never re-run the plan to manufacture a comparison. */
 export async function showExcelBeforeResult(original: ExcelBeforeResult, identity: string, plan: AnalysisPlan,
-  authorization: readonly string[]): Promise<ExcelNativeComparison> {
+  authorization: readonly string[], sheetName?: string): Promise<ExcelNativeComparison> {
   if (currentOfficeWorkbookIdentity() !== identity) throw error('原工作簿已变化，未打开对比副本。');
   if ('comparisonUnavailable' in original) throw error(original.comparisonUnavailable);
+  const names = excelBeforeComparisonSheets(original);
+  const selected = sheetName ?? names[0];
+  if (!names.includes(selected) || !authorization.includes(selected)) throw error('对比工作表不属于本次授权快照。');
+  if ('sheets' in original) original = original.sheets.find(sheet => sheet.name === selected)!;
+  if (original.name !== selected) throw error('对比工作表与执行前快照不一致。');
+  plan = {...plan, actions:plan.actions.filter(action => action.sheet === selected)};
+
   const copySheetName = `EB_${crypto.randomUUID().replace(/-/g, '').slice(0, 20)}`;
   const artifact = buildManualReviewFile(copySheetName, original, { ...plan, actions: [] }, LIMITS.maxCells, LIMITS.maxBytes);
   let ticket: Awaited<ReturnType<typeof prepareLocalExcelWindows>> | null = null;

@@ -1,3 +1,112 @@
+## 2026-11-03：模型选择归入输入框工具栏
+
+Excel/WPS 的模型选择入口移到输入框工具栏，未选择真实模型时显示「模型」，选择后显示配置的上游模型 ID。两端共用 ModelPickerLabel；长 ID 省略，悬停可查看全文，菜单与首次配置引导向上展开。
+
+`/api/models` 的 ModelOption 增加可选 `modelId` 展示字段，环境配置、托管连接、SDK 连接均提供真实上游 ID。`id` 仍是唯一连接路由键，选择、存储和请求使用它；不从连接昵称中猜测模型。旧目录的托管连接缺字段时，共享 `listModels` 按 `/api/settings/model` 的 `catalogModelId` 精确匹配补齐（3 秒超时），不修改路由键；补齐失败保留目录与完整连接标签，不伪装成未配置。SDK 旧目录缺字段须更新后端。
+
+模型入口使用共享 `ModelBrandIcon`，由上游模型 ID 的家族匹配厂商 Logo，支持 DeepSeek、OpenAI、Anthropic、Google、Qwen、Moonshot、Zhipu、Mistral、Meta、xAI；未知家族保留通用图标，不根据连接昵称或兼容协议猜厂商。SVG 本地打包，来源与 MIT 许可见 `apps/excel-addin/src/assets/model-brands/`，主题色通过 CSS mask 继承。
+
+## 2026-11-03：「执行完成」不等于「待审阅」——审阅状态进账本
+
+缺陷（真实现场）：执行写完、回读通过，用户还没点「确认全部变更 / 放弃全部变更」时刷新前端
+或重开任务窗格，待审阅界面消失、输入框回到普通状态，甚至写「本次没有需要你处理的后续操作」。
+原表停在一个没人收尾的写入现场上。
+
+读代码定位到三处，缺一不可：
+
+1. `task_ledger.pending_office_executions` 的 SQL **排除 `completed`** —— "写完了、等决定"
+   的那次执行在启动发现里从不出现；
+2. 账本只有 `status` / `abandoned_at` / `undone_at`，没有"待审阅/已确认"这个事实；
+3. 审阅状态只活在 `ResultReview` 的内存里，`start()` 刷新后不会再被触发；挂载时那段
+   "认领并清理遗留标记"清的是**展示层标记**，既不能证明确认过，也不是审阅状态。
+
+修法是给账本加一个独立事实，而不是补文案：
+
+- `review_state`（`pending` / `blocked` / `confirmed` / `discarded` / `undone` / `NULL`）+
+  `review_state_at`。初值在**执行完成回执的同一条 UPDATE** 里写入，所以不存在
+  "完成了但审阅状态还没落"的中断窗口；初值只由证据决定（`verified === true` ⇒ `pending`，
+  `=== false` ⇒ `blocked`，`null` ⇒ 不写，留 `NULL`）。
+- 允许迁移的唯一出处是 `packages/core/src/reviewLifecycle.ts#reviewDecisionAllowed`：
+  终态 `{discarded, undone}` 不接收新决定，`confirmed` 只允许 → `undone`。
+  服务端 `REVIEW_TERMINAL` 同口径，`apply_office_review_decision` 在一个
+  `BEGIN IMMEDIATE` 里做条件 UPDATE，返回 `applied` / `duplicate` / `conflict` / `missing`。
+- 发现候选加 `kind: "resume" | "review"` + `reviewState`：`resume` 不许是 `completed`，
+  `review` 必须是 `completed` **且**带显式审阅状态 —— 缺性质标记一律拒绝，
+  `completed` 永远不会被"顺手"当成待审阅。行文案是「N 个动作已写完，等待你确认或放弃」，
+  不给续跑口径。
+
+恢复能不能做，由 `reviewRestoreVerdict` 判（身份 / `status` / 结果在不在 / 是否已验证），
+结论四档：`settled`（终态，不再出现）、`legacy_unknown`（老记录，**不推成待审阅也不推成已确认**）、
+`blocked`（说清哪件事不成立，保留记录）、`restorable`。两个刻意的"不作为"：
+
+- **当前选区不是判据。** 刷新后面板里的勾选是当下的选择，不是这次执行登记的那一组；
+  拿它拦恢复，等于每次刷新都因为"选区没恢复"把待审阅弄丢（本轮实测踩到）。
+  恢复一律按账本登记范围核对与恢复，选区不同只落 `limitations.scope` 提示。
+- **材料缺失不等于没有待审阅。** 读不到恢复材料只限制「放弃」与「双视图」。
+
+**不重放写入不是靠"记得别调"**：恢复走 `ResultReview.adoptCompleted(..., {restored:true})`，
+那条路上的 `operations` 里根本没有 `prepare` / `execute`；确认只做只读核对 + `settle`
+落账；放弃只走账本登记的写前恢复点。验收用例把这三条钉成调用次数相等（两端各一条，
+反向变异可使其变红）。
+
+`review_state IS NULL` 的老记录只报"无法判断"：不进候选、不显示入口、不声称用户处理过。
+双视图重开后**不可重建**（执行前快照只在上一次窗格的内存里），如实说明而不是拿别的材料顶替；
+颜色标记两端不同 —— Excel 按计划重新加**条件格式**（不动单元格内容），WPS 给空标记集。
+详见 [审阅状态持久化](REVIEW_STATE_PERSISTENCE_2026-11-03.md)。
+
+验证档位：服务端 2039 passed / 共享判据 1193 / Excel 1771 / WPS 1304，两端构建与
+`tsc --noEmit`、`compileall` 通过；**真实 Excel/WPS 窗格未验**，双窗格并发只有服务端
+CAS 与 409 的自动化证据。
+
+## 2026-11-01（另一起）：WPS 公式计划的恢复登记——「可带来源证据的动作」与「一条原因一句话」
+
+WPS 首次写入前的持久登记（`POST /api/wps/executions/register`）会把计划投影成**恢复描述**
+（动作类型、目标、形状、两个指纹 + `resumeContext` 来源证据），服务端按它判"这份计划能不能
+断点恢复"。真机 2026-11-01 的故障：三个独立 `writeFormulas`（来源 `A1:B5` 只读，写
+`结果1/2/3!B2`）生成正常，登记一律 422，界面只有一句
+「无法持久登记本次写入现场…续跑来源越界、形状不符或不支持该动作组合。」
+
+两条判据必须分开写，也不能各写一份：
+
+1. **可带来源证据的动作类型** = `{writeValues, writeFormulas}`。唯一出处是 TS
+   `wpsPlanExecutor.isResumableValueAction`；服务端一侧是
+   `main._WPS_RESUME_SOURCE_ACTION_TYPES`，两者由
+   `server/tests/test_wps_formula_resume.py::test_resume_source_action_types_match_the_ts_criterion`
+   钉住。公式的恢复点结构与值写入同构（行×列矩阵，装的是公式文本），写后身份按**公式文本**算；
+   格式/结构动作不在这一份里（它们的恢复点是属性快照，语义上没有来源值）。
+   这和"哪些动作能跨重启续跑"（`_WPS_RECOVERABLE_ACTION_TYPES`）是**两个问题**，别复用同一张表。
+2. **拒绝原因一条一句话**。服务端以前把"来源越界 / 矩形形状 / 动作组合 / 配额"折进一个
+   `valid` 布尔，任一条不成立都报同一句 —— 真机命中的是"动作组合"，文案却把排查引向"来源越界"。
+   现在分别是 `WPS_RESUME_SOURCE_RANGE_INVALID` / `_SHAPE_MISMATCH` / `_OUT_OF_SCOPE`(403) /
+   `_TARGET_OVERLAP` / `_LIMIT` / `WPS_RESUME_ACTION_UNSUPPORTED`，界面把 `message` 原样带上。
+   判据一个字没放宽，只是不再合并陈述；`version 2`（可信字面值、无来源依赖）的两条边界
+   （非空来源列表不许有、只允许 `writeValues`）仍由模型层
+   `WpsRecoveryDescriptor.validate_literal_actions` 单独守。
+
+**零写入的收尾也必须诚实。** 写入前那一步会把本机恢复标记预置成
+`executing + execution_unknown + reconcile + writeState=unknown`——那是"可能已经动过原表"的说法。
+四个**进宿主写入之前**的出口（身份缺失 / 登记失败 / 服务端未授予写入权 / 本地恢复索引存不下）
+统一走 `abandonBeforeFirstWrite`：标记退回 `WPS_NOT_EXECUTED_PATCH`（`not_written` + 保留需求后
+重新规划）、计划预览不再停在"待执行"、原因经 `zeroWriteAbortRef` 交给审阅通道。
+审阅通道据此抛 `ReviewNotStartedError` ⇒ 结论 `not_started`（条上写**未执行**）。
+
+这与既有的 `noActionStarted` 分支**结论相同但不合并**：那条靠账本现场证明"一个动作都没开始"
+（游标仍是 0、没有在途动作、写入权已失效），而登记失败时账本里根本没有这次执行 —— 让登记失败
+也去读账本，条件会恒假，于是"未执行"被报成"本次执行需要核对"，用户被引去核对一张没动过的表。
+**写入可能已经开始**的那条路径不变：保留核对入口，不自动重试。
+
+验证档位：服务端与两端的自动化（四表同形状、六种拒绝各报各码、登记成功→前两步写入并回读→
+第二步回执前中断→第三步一格没写）已通过；**真机未复测**。详见
+[A1 验收剩余项 §8](A1_GATE_REMAINING_2026-10-28.md#8-wps-公式计划写入前恢复登记失败2026-11-01)。
+
+## 2026-11-01：右侧对话定位条
+
+Excel/WPS 共用 ConversationNavigation，当前会话至少两条用户消息时，在消息区右侧预留 10px 圆点栏（普通圆点 3px，高亮 4px；展开目录仍保留行尾刻度）。每条用户消息对应一个刻度，按稳定 message.id 定位；悬停/键盘聚焦向左展开可滚动的对话目录（每行摘要＋刻度），移出或 Escape 收起，目录滚动不带动聊天内容，点击仅滚动消息容器。当前阅读位置随滚动及消息尺寸变化更新，长列表保持当前刻度可见。组件不调用模型、宿主或执行器，不写入历史存储。
+
+目录展开用 350ms 缓动、摘要 300ms 淡入；消息定位用 320ms ease-in-out，滚轮/触摸/拖动/键盘操作中断动画，切换会话和卸载清理动画。尊重 prefers-reduced-motion。
+
+useMessageAutoFollow.scrollToMessage 同步暂停跟随；即使落在通常的近底部阈值内也保持阅读位置，直到滚到实际底部、点击原有回到底部入口或切换会话。导航只占消息区，不进入 composer、问卷或恢复区域。协议及授权边界不变。
+
 ## 2026-11-01：澄清问卷置换普通输入框
 
 当前待答问题仅在 composer-box 呈现，消息流不再重复显示同一提问卡或作者空行；回答/取消后恢复历史记录。本地映射专用卡不受影响。
@@ -864,6 +973,18 @@ Excel `analyzeConfirmedIntent` 的本地步骤只表示「准备规划请求」�
 按用户要求移除 Excel 的 `review.html` 对话框与 WPS 的窗格全幅网页双网格，并删除专用组件、传输状态、样式、构建入口及 core 网格投影模块。侧栏保留变更摘要（定位、计数、真实回读状态）及已撤销的历史说明；执行器的前后证据采集、授权核对、验证与恢复能力不删除。
 
 WPS 独立副本原生并排、确认写回与放弃变更保持不变。Excel 原生单表副本审阅已接线（范围和限制见下一节），不等于完成两端全部原生能力对齐。专注对话窗口与只读宿主能力探针不是网页前后对比，继续保留。旧双网格指导文件仅为历史记录，不代表当前产品入口。
+
+### 2026-11-03：WPS 专注窗口（父窗格接线）
+
+Excel 专注窗口此前已完整（Office `DialogApi 1.2` 的 `messageChild` + `focus.html`）；WPS 侧只有子窗口页面与跨窗口通道（`wpsFocusChannel.ts`，BroadcastChannel → 同源 localStorage 邮箱），**父窗格入口一直 `disabled`**。本轮把父窗格接通：
+
+- **打开**：`Application.ShowDialog` / `CreateWebDialog`（按可用性取其一）打开 `focus.html?session=<32hex>`，`base: "./"` 下多页构建（`vite.config.ts` 的 `rollupOptions.input` 增加 `focus` 与 `poc-dialog`）确保 `focus.html` 进生产产物。
+- **就绪口径**：`ShowDialog` 返回 `true` 只代表宿主接受了请求，不等于窗口已显示；只有子窗口 `hello`、父窗格回以带会话标识的快照（`startWpsFocusParentSession` 进入 `ready`）才算握手完成。
+- **通信与校验**：消息是共享协议信封（`@excel-bro/core/focusProtocol`），通道名、版本、会话标识、序号、工作簿身份缺一不可；非法/过期/错误工作簿/旧序号一律拒收。不用固定频道名广播聊天内容，不传凭据、连接元数据或工作表原始数据行。
+- **生命周期**：连续点击只 `sync` 不重建；工作簿身份变化、卸载、通道断开都明确 `closing` 并收尾，子窗口进入 `closed`/`stale`，不冒充当前现场。不依赖 localStorage 全局快照判定当前会话（打开时快照缓存仅 Excel DialogApi<1.2 的兜底，WPS 有邮箱通道，未启用该兜底）。
+- **安全边界**：打开/同步/关闭不调用模型、不重新执行任务、不修改工作簿、不扩大授权、不自动确认/放弃/撤销待审阅结果、不清理审阅标记或恢复材料。专注窗口没有执行入口，写入/确认/撤销仍在任务窗格。
+
+通道层单测（`wpsFocusChannel.test.ts`）与父窗格集成测试（`wpsFocusIntegration.test.tsx`）覆盖握手、心跳、失联、非法消息拒绝、连续点击去重、零模型调用、零写入、卸载清理。**真实 WPS WebView 的 BroadcastChannel 是否跨两个 WebView 投递、ShowDialog 是否真能打开到可用尺寸，仍待实机验证**（见 `docs/WPS_FOCUS_WINDOW_2026-11-03.md`）。
 
 ## 2026-10-03：Excel 原生单表副本并排审阅
 
@@ -2319,6 +2440,161 @@ D. 真实适配器的 `adopt → bind → checkForAnalysis` 完整链（`useAuth
 WPS 下端到端是否仍有此提示**未做实机验收**（步骤见 `docs/DEVELOPMENT.md`「已确认多表范围
 实机验收（未执行）」）。
 
+### 2026-11-01：刷新后重复要求确认范围（WPS 与 Excel 的证据分级差异）
+
+**现象**：已固定勾选多张工作表、未改动勾选，**重新加载 WPS 任务窗格**后发送任务，
+底部仍显示已固定的表数，却弹出「请确认本次使用的数据范围」。与已修过的
+`coverageOnly` 元数据误报无关，是另一条链路。
+
+**根因（证据分级不对称）**：分析前置闸只接受两种东西 —— `conclusive` 的对象级证据，
+或内存里的 `analysisConsent`。
+
+- Excel `officeAnalysisTargetEvidence` 用**文档身份**（`Office.context.document` 引用 +
+  文档 URL 派生的 `fileKey`）算证据，恒为 `conclusive: true`，刷新后照样成立。
+- WPS `wpsAnalysisTargetEvidence` 用 `captureWpsObjectIdentity` →
+  `verifyWpsObjectIdentity` 的**对象引用**是否相等来算 `conclusive`。真实 WPS 每次访问
+  `ActiveWorkbook` / `Worksheets.Item` 常常返回**新的包装对象**，两次相邻读数就不相等，
+  于是 `conclusive` 恒为 false。
+- 而 `analysisConsent` 是内存 `ref`，刷新必然清空（这是既定语义：重载不恢复内存同意）。
+  两者一叠加 ⇒ WPS 每次重载都要求再确认一次；Excel 不会。同一份证据强度在两端不一致。
+
+**修复（分级显式化，不把 `conclusive` 改宽）**：证据新增第二个**具名**等级
+`documentBound`，`conclusive` 的含义一字未改。
+
+- `conclusive`（对象级）：同一瞬间两次读拿到同一个宿主对象 ⇒ 会话内能证明"还是那个对象"。
+  写入、恢复、隔离 Python 数据读取**仍然只认它**（`wpsPythonData` 未动）。
+- `documentBound`（文档级）：**路径身份（`wpsConfirmationTargetKey` 非空）+ 每张授权表都有
+  宿主声明的稳定 ID（`CodeName` / `SId`）**。宿主换包装对象不影响它，但它是**有条件的**：
+  宿主不给稳定 ID、或工作簿未保存，它就不成立（不是"与 Excel 的文档身份同强度"，
+  见下方 2026-11-01 复测修正）。
+- 共享闸 `useAuthorizedTarget.checkForAnalysis` 的放行条件增加一条：
+  `documentBound` 两份读数都成立即放行。**只**这一处；`conflicts`（三键不一致）、
+  `unavailable`（缺证据）、`scope_changed` / `file_changed` 全部照旧拦下。
+- `requireExplicitConsent` 选项：调用方**自己**判定"旧授权不再适用"时（恢复一张挂起的
+  任务卡 → `resumeInterruptedTask`），显式确认这一步不许被文档级证据跳过。
+- `inspectWpsScopeAdmission` 与 `sameAdmissionTarget` 里 `conclusive` 的用法保持对象级语义
+  （`conclusive && fileRef 变了 ⇒ 目标变化`），因此**没有**因为这次放宽而改动它们。
+
+**边界（不许扩大）**：这不是"把本地保存的勾选当作身份证明" —— 文档级证据全部来自**当次宿主读取**
+（路径 + 宿主声明的工作表 ID），不是 localStorage。也没有持久化任何对象或身份键：
+`analysisConsent` 仍然是内存 `ref`，重载后依旧为空；放行依据是**重新核对**出来的证据。
+
+**2026-11-01 真机复测：这一支没有生效（结论修正，前一版的措辞过强）**
+
+用户重载 WPS 任务窗格后（四张表勾选未变）发送任务，**仍**弹「请确认本次使用的数据范围」。
+先确认加载的是新代码：登记地址 `http://127.0.0.1:3987/`，该 dev server 现供的
+`src/wpsAuthorizedTarget.ts` 含 `documentBound`（3 处）、`src/WpsAgentPanel.tsx` 含
+`requireExplicitConsent`（1 处），即新代码在生效。于是问题不在"没加载到新代码"。
+
+**触发分支是确定的，不靠猜**：该标题与第二行文案在 `TargetScopeNotice` 里**唯一**对应
+`notice.reason === "confirmation_required"`（`file_changed` / `scope_changed` / `unavailable`
+各有自己的标题）。而 `confirmation_required` 在"发送任务"这条路上只能由
+`checkForAnalysis` 的最后一行产生，且**必须先通过**前置条件：三次证据读数都不为 `null`
+（否则走 `continue`，最终报 `unavailable`）、三份证据键一致（否则报 `unavailable`）。
+`evidence` 非空且 `key` 非空 ⇒ 路径身份成立。剩下的唯一可能就是
+`documentBound` 不成立，而它此时的两个必要条件里只有"每张授权表都报出稳定 ID"会失败。
+**结论：这台 ET 宿主没有给出 `CodeName` / `SId`**，`conclusive` 也仍然为 false
+（对象级证明不成立），所以刷新后确认一次是当前实现的必然结果。
+
+**随后取到了运行时布尔值（实测，不是推断）**：重载窗格再发一次任务后，从窗格
+`localStorage` 落盘的那条记录读回来是
+
+```json
+{"v":1,"stage":"target","outcome":"blocked","gate":"analysis","branch":"weak_evidence",
+ "conclusive":false,"documentBound":false,"hasConsent":false,"explicitRequired":false,
+ "stableId":"none","pathIdentity":true,"round":0,"seq":20}
+```
+
+逐项读法：`branch=weak_evidence` ⇒ 上面的推导成立；`pathIdentity=true` ⇒ 路径身份没问题；
+`stableId=none` ⇒ **两张候选属性（`CodeName`/`SId`）在每张授权表上都读不到**；
+`conclusive=false` ⇒ 对象级证明不成立（未细分是工作簿引用还是工作表引用对不上，
+两者都只会导致同一个后果）；`hasConsent=false` ⇒ 刷新后内存同意为空；
+`explicitRequired=false` ⇒ 不是恢复卡那条路。
+（`round:0` 是当时的缺陷：诊断先于 `pause` 写出，编号落后一轮。已改为"先落提示、再写诊断"，
+复跑为 `round:1`，并有用例钉住。）
+
+**因此"WPS 刷新后与 Excel 一致"在当前证据规则下不可实现，不是实现没写完**。
+但**不要**用"Excel 有 GUID 所以不受影响"来解释这件事 —— 本次没有验证过 Office 的
+工作表 `id` 跨会话是否稳定、是否唯一：
+`officeAnalysisTargetEvidence` 的放行依据其实只有 **`Office.context.document` 引用 +
+`fileKey`**，工作表 `id` 只参与证据键的构造。两边能证明的东西不同（一边是"同一份文档对象"，
+一边是"同一份文件路径 + 宿主声明的工作表身份"），但**谁更强这件事本轮没有证据**，
+不得这样宣称。
+
+**"分析放行不影响数据读取"也不成立，必须改口**：`wpsPythonData.assertCurrent` 明确要求
+`wpsAnalysisTargetEvidence(bound)?.conclusive === true`。这台机器上 `conclusive` 恒为 false，
+所以**隔离 Python 数据读取在这台机器上是不可用的**（fail-closed 的正确行为，但不是"不受影响"）。
+本次没有改动它，也没有验证过它在别的宿主上是否可用。
+
+**用户选择（2026-11-01）**：**不放宽 `documentBound` 判据**。刷新后确需确认时，把交互做对
+（提示说明"窗格已重新加载、勾选没有变动"、卡片直接给「确认范围并继续」、确认后只继续一次），
+而不去动证据口径。要"刷新后完全不问"，只能把「宿主当次读到的 路径 + 索引/名称集合」当作
+文档级证据 —— 那是真正放宽（同名重建的表格会被放行），已被明确否决。
+
+**交互闭环（2026-11-01，只改呈现与入口，不改判据）**：
+
+- `confirmation_required` 的提示卡（`TargetScopeNotice`，两端共用）现在**直接**给
+  主按钮「确认范围并继续」，复用同一个确认处理器（`targetGuard.confirm("original", [])`）：
+  核验的就是当前这份范围，**不需要**取消勾选再勾回。「检查数据范围」保留为次要入口
+  （用户确实要改范围时才用）。
+- 重载后确需确认时，卡片明说「窗格已重新加载，请确认继续使用已选的 N 张工作表。」
+  并补一句「工作表勾选没有变动」——不许让用户以为是自己改坏了什么。
+  `restoredScope` 这个线索只来自"本次打开窗格时勾选是从本地固定范围恢复的"
+  （`WpsProbePanel` 的 `loadWpsPinnedSelection` 返回 `fixed`）；用户主动确认过新范围后即置回
+  false，之后不再声称"刚重载"。
+- 确认后：原需求与澄清答案保留，**只继续一次**；同一会话范围未变时不再重复询问。
+- `file_changed` / `scope_changed` / `unavailable` 各有自己的标题，**不给**
+  「确认范围并继续」，仍按各自原因阻断——原样确认不能替"换了文件"背书。
+- 这是**读取范围**的确认，没有新增任何写入前确认步骤（写入前置判据一字未动）。
+
+**三处措辞纠正（不得再这样宣称）**：
+
+1. `documentBound` **不是**"与 Excel 的文档身份同强度"。Excel 那边按当前实现恒为
+   `conclusive`（它不依赖任何未验证的宿主能力）；这里是**有条件的**，宿主不给稳定 ID
+   就是 false。说成"同强度"会让人以为刷新后一定不问。
+2. `documentBound` **不做刷新前的基线比较**：它只回答"本次读数是否具备文档级要素"，
+   不回答"稳定 ID 是否与刷新前那份相同"。因此它**不能**识别"删掉已授权表再新建同名表"，
+   也**没有**实现"同名表替换降级确认"——那种情况只有 `conclusive`（对象引用）看得见。
+3. `requireExplicitConsent` **不等于无条件要求显式确认**。它在 `conclusive` 与
+   "本会话同键 `analysisConsent`"之后才检查，作用是**禁止用文档级证据替调用方跳过
+   显式确认**（恢复挂起任务卡的调用方要的正是这个）。三条分支各有用例钉住，见下。
+
+**同一轮修掉的一个真实缺陷：判定通过后不清旧提示。** 旧实现里提示只由 `bind()` /
+确认 / 取消清除，而定时巡检在提示存在时又主动跳过 —— 目标早已恢复正常，界面还挂着那条
+提示。于是"旧提示没人清"与"又被拦了一次"在界面上完全一样，用户无从分辨。现在每道闸
+只清**它能解释**的提示：元数据闸通过清 `file_changed` / `scope_changed` / `unavailable`，
+分析闸通过清 `confirmation_required`；清提示的同时作废它挂着的那条"待继续"闭包，
+避免下一次确认重放旧请求。
+
+**2026-11-01 起有现场诊断可读（不是判据）**：`packages/core/src/targetDiagnostics.ts`
+定义**只含布尔值/原因码**的记录，由共享守卫在每条判定路径上产出
+（`branch`：`metadata_*` / `forced_confirmation` / `evidence_missing` / `evidence_conflict` /
+`weak_evidence` / `document_bound_rejected`；`via`：`conclusive` / `consent` / `documentBound`），
+WPS 端由 `wpsTargetDiagnostics.ts` 落下（DEV 下写 `localStorage` 与 `console.debug`，
+`VITE_ENABLE_TARGET_DIAG=true` 时才 POST 到 `/__wps_probe`）。字段集合被类型钉死，
+文件名/路径/表名/证据键**放不进来**；拿掉它行为一字不变。落在 `localStorage` 的唯一
+理由是这份 profile 的 LevelDB 在磁盘上可读，真机窗格开不了 devtools 也能回收现场。
+
+**测试**：`wpsAuthorizedTarget.test.ts`（文档级/对象级/缺稳定 ID/未保存/顺序无关）、
+`useAuthorizedTarget.test.tsx`（文档级直接分析、弱证据确认一次、键冲突仍拦下；
+`requireExplicitConsent` 三条分支；旧提示清除且不重放；诊断不含身份）、
+`WpsAgentPanel.test.tsx`（包装对象每次换新的宿主下发送任务不再弹确认；缺稳定 ID 时仍确认一次
+且文案不指责；确认原样范围后只继续一次）、`wpsTargetDiagnostics.test.ts`（环形缓冲/报告无身份）。
+反向核对：把 `documentBound` 放行条件摘掉，面板用例立刻变红（卡在"应按原授权直接进入分析"），
+还原后 sha256 一致。
+
+**证据不足时仍确认一次**：宿主不给工作表稳定 ID（`CodeName`/`SId` 都读不到）、工作簿未保存
+（没有路径身份）、表名/索引与授权不符、三份证据键冲突 —— 一律照旧要求确认，文案用
+`confirmation_required` 的「确认允许读取以下工作表…范围不变时，后续提问无需重复确认」，
+**不**说成"范围发生变化 / 换了文件"（不暗示用户改过勾选）。确认的就是当前原样范围，
+确认后原任务只继续一次。
+
+**证据边界（本次交付）**：以上全部是**替身宿主 + 真实守卫/适配器链路**的自动化证据。
+真机上已经确认的只有"仍会要求确认一次"，以及由文案唯一映射 + 前置条件反推的
+`documentBound=false`。宿主到底返回什么（`CodeName`/`SId` 是抛错还是空串、包装对象是否
+每次换新）需要读一次现场诊断——步骤见 `docs/DEVELOPMENT.md`
+「刷新后不重复确认范围实机验收」，**该验收仍未执行**。
+
 ### 2026-10-19（七续）：第一批 SDK 业务闭环的实测结果与证据边界
 
 本批不改写上面第六轮的身份判据；它只做两件事：**核对**身份阻断已在生产代码与真实 App
@@ -2817,3 +3093,155 @@ if "recovery_package_expires_at" not in office_columns:
 清理还要**逐条隔离**：一条材料读不出期限时，整批清理不能中断，也不能把它当成"已过期"删掉
 （那就没有排查依据了），更不能替它重算一个期限。计数因此分三个：`removed`（确认过期并删除）、
 `failed`（清理动作失败）、`unconfirmed`（材料在，但期限无法确定）—— 三者不许互相顶替。
+
+## 2026-11-01（另一起）：只读查询被误判成"要先写入才能算出结果"
+
+**与同日的「刷新后重复要求确认数据范围」是两件事，分开记录。** 那一起的结论是授权证据分级
+（`documentBound` 在本机恒不成立）；这一起发生在**已经进入查询之后**，属于本地查询引擎与
+工具说明的问题。**"这次进入了查询"不等于整轮验收通过** —— 范围确认那一段的真机清单仍未点过。
+
+### 现场
+
+原请求：「只读取来源表 A1:B5，告诉我 B 列五个数的合计，不修改任何工作表。」
+
+实际：询问「B1 是否参与计算」，并声称算这五个数需要写入目标单元格。
+
+### 三条成因（都能在代码里指着说）
+
+1. **执行侧把首行当表头吞掉了。** `detectHeaderIndex` 的打分是「非空唯一值越多越像表头」，
+   平局取最早一行；`A1:B5` 这种每行都只有一个非空值的区域，每行得分相同 ⇒ **首行必然是表头**。
+   于是 `B1` 不进数据，五个数的合计静默变成 14。这条错误在界面上完全看不出来 ——
+   用户无法知道少的是哪一行。
+2. **只读路径没有「按区域 + 无表头」的表达方式。** `QueryTableArguments` 只有
+   `scope: selected|active` 与字段名，没有 A1 区域，也没有"有没有表头"；
+   唯一同时具备 `sourceRange` 与 `hasHeaders` 的是 `ComputeValuesAction`，而它**会写入**
+   `destinationCell`。所以"算出来放进某个单元格"是模型当时唯一能表达同一件事的动作。
+3. **工具说明没写这两件事。** `query_table` 的描述只说"做确定性查询"，
+   没说无表头区域该怎么引用列、也没说首行同样计入；`describe_authorized_tables`
+   把"表头"当成一个已知量返回，而 WPS 的结构扫描**只读第 1 行**，天然无法判断它是不是表头。
+
+### 判据：一行能不能当表头，要有证据
+
+`packages/core/src/tableSchema.ts` 新增 `looksLikeHeaderRow`：至少一个非空单元格，且至少一个是
+**文本**。整行都是数值就按数据处理 —— 数值行不是"某列的名字"，这是本地唯一拿得到的证据。
+
+`detectHeaderIndex` 因此可以返回 **-1（这块区域没有表头）**，三个消费点分别处理：
+
+| 位置 | 无表头时 |
+| --- | --- |
+| `recordsFromSheet` | 列名用 `列1/列2……`，`slice(0)` ⇒ **所有行都是数据** |
+| `detectSheetFields` | 返回 `列1/列2……`（描述与意图上下文都如实说"没有表头"） |
+| `readSheetIntoAccumulator` | 不拼表头进后续块；拼回去的合成表头行会被 `recordsFromSheet` 认出来并跳过 |
+
+**只有内容判据是不够的**：`[["甲", 1], ["乙", 2]]` 有两种都成立的解释（数据区 / 文本表头 + 数字列），
+内容里没有证据能推翻任一种。所以 `QueryTableArguments` 加了 `hasHeaders`：
+
+* `null`（默认，既有行为）= 按内容判断；
+* `false` = 无表头，列名 `列1/列2……`，所有行含首行都是数据；
+* `true` = 首行是表头。
+
+再加上一条**不靠猜**的旁证：字段名若是 `列N` 形状，必是本端合成的名字，只可能来自无表头区域 ⇒
+`detectHeaderIndex` 默认判 -1。**但旁证不能压事实**：若真有一行写着这个名字（用户表头恰好就叫
+「列1/列2」），那一行就是表头；且 `hasHeaders: true` 时**根本不走这条**内容判据。三条机制各自独立、
+各自有用例：`列N` 管"模型按合成名引用"，`hasHeaders` 管"`rows`/`profile` 没有字段名可引用"，
+显式声明的优先级高于任何内容推断。
+
+`models.py` 与 `contracts.ts` 同步声明该字段；工具 schema 由 pydantic 生成，无第二份清单。
+
+### 只读区域：`range`（协议 → 说明 → 执行器）
+
+`QueryTableArguments.range`（`A1:B5` 或 `来源!A1:B5`，可带单引号表名）只接受**单个矩形**：
+`A:A`/`1:5`/命名区域/多区域一律拒绝，越界与超长也拒绝。**给了区域，区域外的单元格不参与计算** ——
+这正是"不许拿整表结果冒充 A1:B5"的实现方式，而不是靠模型自觉。
+
+* 判据唯一出处 `packages/core/src/queryRange.ts`（`queryRangeIssue` / `parseQueryRange` /
+  `intersectQueryRect` / `sliceForQueryRange` / `queryRectAddress`），列号解析复用 `core/range`，
+  没有第二份；`server/app/models.py` 的 `validate_query_range` 逐条镜像，两处注释互指。
+* **Excel 执行器**（`executeQueryTableTool`）：只读 `区域 ∩ 该表已用区域`，把交集交给
+  `readSheetIntoAccumulator`；不相交按"没有数据"处理，**不回退整表读**。
+* **数据矩阵路径**（WPS 桥 / WPS 只读回合 / `computeValues` 复用的那一份）：靠 `SheetValues.origin`
+  把区域落成裁剪（`sliceForQueryRange`）。**没有 `origin` 又给了区域就报错** —— 否则只能整表读，
+  等于静默放宽。WPS 侧 `sheetsForRequest` 只决定"哪几张表进得来"（区域带表名时按表名过滤），
+  真正裁剪仍然只在 `executeQueryTableData` 一处。
+* **授权边界不放宽**：区域带表名时那张表必须在授权内，否则 `SCOPE_VIOLATION`（WPS 桥映射为
+  `unauthorized_scope`）；`scope: "active"` 与区域指向别的表矛盾时同样按越权失败。
+* **表头规则按区域生效**：`hasHeaders: false` 时区域首行也是数据（`B1:B5=1..5` 的合计是 15，
+  不是 14）。
+* 工具说明、`intent.py` 路由、SDK 计划提示都写明"区域外的单元格不参与计算，不要用整表结果冒充"。
+
+### 本次查询范围：`sheets`（授权是上限，不是范围）
+
+`QueryTableArguments.sheets`（本次要查的表名列表）。**目标表必须先算出来**，算不出来就
+refuse，绝不退回"把已勾选表全查一遍"：
+
+* 判据唯一出处 `packages/core/src/queryTarget.ts` 的 `resolveQueryTarget`，Excel 的
+  `executeQueryTableTool` 与 WPS 的 `sheetsForRequest` 都按引用转发，不各写一份收窄逻辑。
+* 三种合法绑定（优先级从高到低）：`range` 带表名 → `sheets` → `scope: "active"`；
+  可查范围恰好只有一张表时不需要绑定（没有歧义）。
+* 多张表却没绑定 ⇒ 拒绝。Excel 映射 `UNSUPPORTED_TOOL`（桥上是 `invalid_arguments`，可重试）、
+  WPS 同；提示里列出可选表名与三种写法。越界/自相矛盾（`sheets` 与 `range` 指不同表、
+  `scope: "active"` 与区域矛盾）映射 `SCOPE_VIOLATION` / `unauthorized_scope`。
+* 固化查询（`storage.instantiateQueryTool`）把保存时那几张表写进 `sheets` —— 它就是绑定；
+  文件夹模式按名字收窄 `authorized_sheets`，对不上就报错，不静默当成"全都要"。
+* **2026-11-01 真机现场**：账本里 `sourceSheets = ["来源","结果1","结果2","结果3"]`，
+  用户只说"只读取来源!A1:B5"。当时的代码把 `scope: "selected"` 当成"全部已授权表"，
+  于是四张表全读、三张各推一条缺字段告警。参数本身当时不落账，只能靠 `sourceSheets` 反推；
+  现在进度事件里的桥指针会带上**绑定事实**（`BridgeQueryBindings`：模式/scope/表名/区域/
+  表头口径，不含任何值），下次可证。
+
+### 结果为什么"不完整"：原因与截断分开
+
+* `DataToolResult` 由 `complete: bool` 扩成四件事实：`complete` / `incomplete[]` /
+  `truncated` / `truncation`。判据与文案唯一出处 `packages/core/src/queryCompleteness.ts`，
+  `models.py` 镜像并用跨字段校验钉住：**说完整就不能带原因，说不完整就必须给原因，
+  说截断就必须给计数**。
+* 目前只有两种 kind，且都各有真实生产者：`missing_field`（某张表缺请求的字段，
+  Excel/WPS 执行器与文件夹执行器）、`empty_sheet`（文件夹模式某个文件没有数据行）。
+  **读失败与扫描超限不在这里**：它们让整条请求按错误返回，不产出"只含其余表"的部分结果，
+  所以根本不会有结果卡 —— 卡片上不该有它们的文案。
+* 结果卡按原因渲染，不再把任何 `complete=false` 都写成「扫描已达上限」；截断单独一句
+  （`仅显示前 N 行，共 M 行`）。模型回执的 `structure` 带同一份 `incomplete`/`truncated`，
+  两边不会各说一套。`complete=false` 却没有原因时，卡片如实说"没有记录到具体原因"，
+  不替它编一个。
+
+### 如实报告的能力缺口（不把写入说成必要条件）
+
+* **文件夹模式既不支持 `range`，也没有"无表头"这条路**：它读的是整个文件（`iter_rows` 到
+  `max_row`/`max_column`），固定把每个文件的第一行当表头。`range` 与 `hasHeaders: false` 在那里都
+  **显式拒绝**（`folder_data.py` 抛错），不静默忽略 —— 忽略 `range` 会把区域外的行算进来，
+  忽略 `hasHeaders: false` 会少算一行，而结果里都看不出差在哪。这是第二条执行器、判据没有共享，
+  属于已登记的不对称。**任何模式下都不许**改用 `computeValues` 之类的写入动作去凑范围；
+  读不了就如实说明，不把写入说成必要条件。
+* **WPS 结构扫描只看第 1 行**（隐私设计：结构扫描不碰数据行）。纯数字首行现在会被判成
+  "无表头"；「文本标签 + 数字列」那种仍会把首行报成表头，只能靠用户话里的"N 个数/没有表头"
+  让模型传 `hasHeaders: false`。这条**没有**被修掉，如实留着。
+* **纯数值表头**（首行全数字且确实是表头）现在会被判成无表头：字段找不到会**报错并列出可用字段**，
+  而不是像以前那样静默吞行。方向是"宁可吵一次，不要静默少一行"。
+
+### 验证到哪一档
+
+* 自动化：`packages/core`（1128）、`apps/excel-addin`（1734）、`apps/wps-addin`（1277）、
+  服务端 `server/tests`（2015）全绿；两端 `build`（含 `tsc --noEmit`）通过。
+* "模型 → 工具"这条链路有**走生产路径**的用例，不是只会调执行器：
+  `apps/excel-addin/src/sdkBridgeScope.test.ts` 从桥的 `execute` 起（真实
+  `executeQueryTableTool` + 真实宿主替身）、`apps/wps-addin/src/wpsSdkBridgeHost.test.ts`
+  从轮询载荷起（真实 `executeQueryTableData`）；另有一条协议侧用例证明
+  `QueryTableArguments.model_validate(...).model_dump()` **不会**把 `sheets`/`range` 丢掉
+  （pydantic `extra="ignore"` 是这类"字段静默消失"的老地方）。
+* 范围验收的数字本身就是判别点：四张表**都放有可求和的第二列**，
+  只查 `来源!A1:B5` 必须是 **15**（多读一张就是 315），来源只有「来源」、无缺字段告警、
+  `complete=true`、`truncated=false`；不绑定则**回错误码**而不是扫四张表。
+* **未做真机**：本轮没有打开真实工作簿；真机最短步骤见 `docs/DEVELOPMENT.md`
+  （四张表都放数字 + `来源!B6=100` 诱饵）。真机通过之前只能算"自动化通过"。
+
+
+## 2026-11-02：结果审阅进入输入框
+
+Excel/WPS 共用 ResultReviewBar 的 inComposer 展示与 resultReviewComposerActive 判据。执行回读后，reviewing 或待清理标记占用 composer-box，替换普通输入；上方不重复显示同一审阅卡与等待提示。澄清回答或 IME 组合输入期间保留原输入与上方审阅入口。双视图、放弃、确认与标记清理仍调用原处理器；确认不重复执行，放弃只使用已验证恢复点。错误提示保持可见，长说明折叠，操作行不随正文滚动。输入草稿与附件仍由父组件状态保存，审阅结束恢复普通输入。工作簿范围条、消息历史、授权与恢复判据不变。原生双端审阅输入框尚待验。
+
+
+## 2026-11-02：授权目标表逐表对比
+
+结果审阅支持多张写入目标表，Excel/WPS 共用 ResultReview 的 comparisonSheets / comparisonSheet 与 compare(key, sheet)。候选表只来自本次执行前快照；切换前复核原任务与授权，先按既有副本关闭保护核实上一份副本已关闭，再打开所选表。关闭失败保留句柄与选择，不再开下一份；排列失败保留已创建副本供重试或收尾。确认/放弃始终处理整次执行，不因所选表缩小范围、不重新执行。
+
+Excel 在首次写入前按各目标表捕获动作矩形，间隙保持空白；对比副本只用缓存值，不执行跨表公式。恢复审阅按原动作索引重建分表快照。WPS 从完整动作快照按表名投影 actions / values / formats，同地址跨表仍按原索引对应，排列时激活所选原表。每次只建立一张表的副本，不复制整本工作簿，不引入未授权表。旧 stageWpsNativeComparison 的写前试算路径仍单表；它不是本次结果审阅路径。快照缺失、复杂动作或宿主缺少能力仍明确报错，不伪造前态。

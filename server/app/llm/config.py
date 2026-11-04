@@ -649,6 +649,7 @@ def model_catalog() -> dict[str, object]:
         options.extend(
             {
                 "id": model,
+                "modelId": model,
                 "label": model,
                 "provider": "model",
                 "available": True,
@@ -673,6 +674,7 @@ def model_catalog() -> dict[str, object]:
         suffix = f" ({model_ordinals[key]})" if model_counts[key] > 1 else ""
         options.append({
             "id": connection.catalog_id,
+            "modelId": connection.model,
             "label": f"{base_label}{suffix}",
             "provider": "model",
             "available": True,
@@ -683,6 +685,7 @@ def model_catalog() -> dict[str, object]:
     if sdk_connection is not None:
         options.append({
             "id": CLAUDE_SDK_CATALOG_ID,
+            "modelId": sdk_connection.model,
             "label": f"Claude Agent SDK · {sdk_connection.model}",
             "provider": "model",
             "available": True,

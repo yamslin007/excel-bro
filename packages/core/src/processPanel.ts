@@ -52,9 +52,9 @@ export function isCompactMessageProcess(log?: {
 /**
  * 这一次渲染该不该展开详细动作区。
  *
- * 只有"正常结束"（`outcome === "completed"`）会自动收起 —— 失败、中断、
+ * 进行中和正常结束默认收起；失败、中断、
  * 取消、等待回答都留着，因为那些情况下用户要看的恰恰是"停在哪一步"。
- * 这条不是风格偏好：把失败原因折起来，用户看到的就只剩一行"执行失败"，
+ * 把失败原因折起来，用户看到的就只剩一行"执行失败"，
  * 然后必须自己想到去点展开。
  */
 export function processPanelExpanded(input: {
@@ -64,7 +64,7 @@ export function processPanelExpanded(input: {
 }): boolean {
   if (input.userChoice === "expanded") return true;
   if (input.userChoice === "collapsed") return false;
-  if (input.live) return true;
+  if (input.live) return false;
   return input.outcome !== "completed";
 }
 

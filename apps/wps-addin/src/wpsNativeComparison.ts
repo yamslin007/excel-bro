@@ -191,6 +191,16 @@ function firstValueDifference(action: WpsPreparedAction, observed: CellValue[][]
   return "回读矩阵尺寸与计划不同。";
 }
 
+function sourceStateEvidence(sources: WpsPreparedPlan["sources"]): string {
+  return JSON.stringify(sources.map((source) => {
+    // coverageOnly records why evidence was captured, not worksheet state.
+    // Rebuilding from sourceSnapshots cannot preserve this provenance flag.
+    const evidence = {...source};
+    delete evidence.coverageOnly;
+    return evidence;
+  }));
+}
+
 function assertOriginalUnchanged(application: WpsApplication, prepared: WpsPreparedPlan): WpsWorkbook {
   assertWpsPreparedPlanUnchanged(prepared);
   const expected: WpsComparisonWorkbookIdentity = {
@@ -208,7 +218,7 @@ function assertOriginalUnchanged(application: WpsApplication, prepared: WpsPrepa
   const checked = prepareWpsPlan(application, indexes, prepared.plan, prepared.sourceSnapshots);
   if (checked.workbookIdentity !== prepared.workbookIdentity ||
       JSON.stringify(checked.actions) !== JSON.stringify(prepared.actions) ||
-      JSON.stringify(checked.sources) !== JSON.stringify(prepared.sources)) {
+      sourceStateEvidence(checked.sources) !== sourceStateEvidence(prepared.sources)) {
     throw new Error("原表或授权范围在预览后发生变化，请重新预览并确认。");
   }
   const confirmed = application.ActiveWorkbook;
@@ -306,10 +316,7 @@ function requestCopyClose(copy: WpsWorkbook): ReviewCopyCloseOutcome {
  * 复制出去。跨表**写入**依旧拒绝 —— 那种计划的副本预览无法自洽。
  */
 function writeSheetOf(prepared: WpsPreparedPlan): WpsAuthorizedSheet {
-  const written = new Set(prepared.actions.map((action) => action.sheetName));
-  if (written.size !== 1) {
-    throw new Error("原生并排审阅当前只支持单张工作表上的写入计划；跨表写入不会复制整本工作簿。");
-  }
+  if (new Set(prepared.actions.map(action => action.sheetName)).size !== 1) throw new Error("原生并排审阅当前只支持单张工作表上的写入计划；请先选择一张目标表。");
   const name = prepared.actions[0].sheetName;
   const authorized = prepared.authorization.sheets.find((sheet) => sheet.name === name);
   if (!authorized) {
@@ -389,11 +396,27 @@ export function captureWpsBeforeResult(application: WpsApplication, prepared: Wp
  * `WpsBeforeResult` 里的值/公式与格式写回副本的目标区域。原表一格不动，
  * 也不靠"临时把原表还原再复制"这种会短暂破坏现场的写法。
  */
+/** Project all parallel snapshot arrays by the original action index, never by range alone. */
+export function wpsBeforeComparisonForSheet(before: WpsBeforeResult, sheetName?: string): WpsBeforeResult {
+  const names = [...new Set(before.prepared.actions.map(action => action.sheetName))];
+  const selected = sheetName ?? names[0];
+  if (!names.includes(selected) || !before.prepared.authorization.sheets.some(sheet => sheet.name === selected))
+    throw new Error('对比工作表不属于本次授权快照。');
+  const indices = before.prepared.actions.flatMap((action,index) => action.sheetName === selected ? [index] : []);
+  if (indices.some(index => !before.values[index]?.valuesCaptured)) throw new Error('该表执行前快照不完整，未创建对比副本。');
+  return {...before, prepared:{...before.prepared,
+    actions:indices.map(index => before.prepared.actions[index]),
+    plan:{...before.prepared.plan,actions:before.prepared.plan.actions.filter(action => action.sheet === selected)}},
+    values:indices.map(index => before.values[index]), formats:indices.map(index => before.formats[index])};
+}
+
 export function stageWpsBeforeComparison(
   application: WpsApplication,
   before: WpsBeforeResult,
-  reviewFormula?: string
+  reviewFormula?: string,
+  sheetName?: string
 ): WpsNativeComparison {
+  before = wpsBeforeComparisonForSheet(before, sheetName);
   const prepared = before.prepared;
   const writeSheet = writeSheetOf(prepared);
   const active = application.ActiveWorkbook;
@@ -785,6 +808,9 @@ export function rearrangeWpsComparison(
         typeof application.Windows?.CompareSideBySideWith !== "function" || !identityHolds()) return "unavailable";
     application.Windows.ResetPositionsSideBySide?.();
     staged.original.Activate();
+    const targetSheet = staged.original.Worksheets.Item(staged.writeSheet.index);
+    if (targetSheet.Name !== staged.writeSheet.name) return "unavailable";
+    targetSheet.Activate?.();
     if (application.Windows.CompareSideBySideWith(caption) !== true) return "unavailable";
     if (!identityHolds()) return "unavailable";
     // 同步滚动是独立能力：重新排列后尽力恢复，失败只影响联动，不影响排列结论。
