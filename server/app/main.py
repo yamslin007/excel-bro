@@ -179,7 +179,7 @@ from .rule_generator import (
 )
 from .turn_state import TurnStateError, turn_registry
 from .excel_window_layout import excel_window_layout, WindowLayoutError
-from .models import ExcelReviewLayoutPrepareRequest, ExcelReviewLayoutTicket, ExcelReviewLayoutResult, ExcelReviewLayoutArrangeRequest, ExcelReviewPaneMeasurement, ExcelReviewCopyCloseRequest, ExcelReviewCopyCloseResult
+from .models import ExcelReviewLayoutPrepareRequest, ExcelReviewLayoutTicket, ExcelReviewLayoutResult, ExcelReviewLayoutArrangeRequest, ExcelReviewPaneMeasurement, ExcelReviewCopyCloseRequest, ExcelReviewCopyCloseResult, ExcelReviewCopySuspendResult, ExcelReviewCopySelectResult
 from .models import (
     BridgeBindingRequest,
     BridgePollResponse,
@@ -333,6 +333,35 @@ async def arrange_excel_review_layout(payload: ExcelReviewLayoutArrangeRequest, 
     except Exception as exc:
         code = exc.code if isinstance(exc, WindowLayoutError) else "LAYOUT_UNAVAILABLE"
         raise HTTPException(409, detail={"code": code, "message": "自动窗口排列未完成；请手动并排查看。原表未因此写入。", "retryable": False}) from None
+
+
+
+
+@app.post("/api/office/review-layout/suspend", response_model=ExcelReviewCopySuspendResult)
+async def suspend_excel_review_copy(payload: ExcelReviewLayoutPrepareRequest, request: Request):
+    _review_layout_origin(request)
+    try:
+        return await run_in_threadpool(excel_window_layout.view_copy, payload, "suspend")
+    except Exception:
+        raise HTTPException(409, detail={"code": "LAYOUT_SUSPEND_UNAVAILABLE", "message": "未能收起比对窗口，副本仍保留。"}) from None
+
+
+@app.post("/api/office/review-layout/select-sheet", response_model=ExcelReviewCopySelectResult)
+async def select_excel_review_copy_sheet(payload: ExcelReviewLayoutPrepareRequest, request: Request):
+    _review_layout_origin(request)
+    try:
+        return await run_in_threadpool(excel_window_layout.select_copy_sheet, payload)
+    except Exception:
+        raise HTTPException(409, detail={"code": "LAYOUT_SELECT_UNAVAILABLE", "message": "未能核实对应子表，副本仍保留。"}) from None
+
+
+@app.post("/api/office/review-layout/resume", response_model=ExcelReviewLayoutResult)
+async def resume_excel_review_copy(payload: ExcelReviewLayoutPrepareRequest, request: Request):
+    _review_layout_origin(request)
+    try:
+        return await run_in_threadpool(excel_window_layout.view_copy, payload, "resume")
+    except Exception:
+        raise HTTPException(409, detail={"code": "LAYOUT_RESUME_UNAVAILABLE", "message": "未能重新排列已有副本，请核对窗口。"}) from None
 
 
 @app.post("/api/office/review-layout/close", response_model=ExcelReviewCopyCloseResult)
@@ -1002,16 +1031,8 @@ async def check_model_connection(
             supports_vision=request.supportsVision,
             protocol=request.protocol,
         )
-        if request.purpose == "agent":
-            from .claude_sdk_agent import check_sdk_connection
-            await check_sdk_connection(connection)
-            message = "SDK Agent 连接测试通过：模型与受控工具已完成往返。"
-        else:
-            if connection.adapter != "openai_compatible":
-                raise ModelNotAvailableError("独立公式需要 OpenAI 兼容接口；此连接配置为 Anthropic 协议。")
-            await test_model_connection(connection)
-            message = "独立公式接口连接测试通过；本次未验证 SDK Agent。"
-        return TestModelConnectionResponse(ok=True, message=message, testedFor=request.purpose)
+        await test_model_connection(connection)
+        return TestModelConnectionResponse(ok=True, message="连接测试通过，模型已正常回复。")
     except ModelNotAvailableError as error:
         raise service_error(400, "MODEL_CONNECTION_INCOMPATIBLE", str(error), retryable=False) from error
     except ModelConnectionNotFoundError as error:
@@ -2524,7 +2545,6 @@ def _planning_pause_payload(
         if isinstance(connection, dict)
         and str(connection.get("catalogModelId", ""))
         and str(connection.get("catalogModelId", "")) != record.current_model_id
-        and connection.get("agentAvailable") is not False
         and (not requires_vision or connection.get("supportsVision") is True)
     ]
     # 可继续 = 有可续跑的检查点现场 + 未达累计活跃执行总时限。

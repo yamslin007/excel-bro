@@ -5,22 +5,20 @@
   scrollbar-width: auto;
 }
 
-/* Reserve equal gutters so a visible scrollbar never shifts centered messages. */
+/* Both hosts reserve only the scrollbar side, following the Excel layout. */
 @supports (scrollbar-gutter: stable both-edges) {
-  .chat-shell .message-stream { scrollbar-gutter: stable both-edges; }
+  .chat-shell .message-stream { scrollbar-gutter: stable; }
 }
 
-/* Excel: keep the navigation beside the scrollbar while freeing horizontal space. */
-.chat-shell:not(.wps-chat-shell) .message-stream {
+/* Keep both hosts' navigation beside the scrollbar while freeing horizontal space. */
+.chat-shell .message-stream {
   scrollbar-gutter: stable;
   padding-left: 6px;
   padding-right: 12px;
 }
-.chat-shell:not(.wps-chat-shell) .message-stream::-webkit-scrollbar { width: 10px; }
-.chat-shell:not(.wps-chat-shell) .message-stream::-webkit-scrollbar-button { width: 10px; }
-.chat-shell:not(.wps-chat-shell) .conversation-navigation { right: 10px; }
-.chat-shell:not(.wps-chat-shell) .conversation-navigation[data-expanded="false"] { width: 4px; }
-.chat-shell:not(.wps-chat-shell) .conversation-navigation[data-expanded="false"] .conversation-navigation-ticks > button { padding: 0; }
+.chat-shell .conversation-navigation { right: 10px; }
+.chat-shell .conversation-navigation[data-expanded="false"] { width: 4px; }
+.chat-shell .conversation-navigation[data-expanded="false"] .conversation-navigation-ticks > button { padding: 0; }
 .chat-shell:not(.wps-chat-shell) .composer { padding-left: 4px; padding-right: 4px; }
 
 .chat-shell .message-stream::-webkit-scrollbar,
@@ -81,6 +79,10 @@
   width: 0;
   height: 0;
 }
+
+/* Message scrollbar geometry is shared; inner process/input scrollbars stay 14px. */
+.chat-shell .message-stream::-webkit-scrollbar { width: 10px; }
+.chat-shell .message-stream::-webkit-scrollbar-button { width: 10px; }
 
 /* Extend only the regular message field into the right padding of the composer. */
 .chat-shell .composer-box:not(.is-answering):not(.is-reviewing) > textarea {

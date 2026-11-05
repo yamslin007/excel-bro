@@ -185,7 +185,10 @@ describe("Excel actual composer: message first", () => {
     fireEvent.click(logo);
     expect(view.getByRole('menuitemcheckbox').getAttribute('aria-checked')).toBe('false');
     fireEvent.click(view.getByRole('menuitem', { name: /^壁纸/ }));
-    expect(view.container.querySelector('.theme-panel.open')).not.toBeNull();
+    expect(document.querySelector('.appearance-dialog')).not.toBeNull();
+    expect(document.querySelector('.appearance-preview')).not.toBeNull();
+    fireEvent.click(view.getByRole('button', { name: '关闭壁纸设置' }));
+    expect(document.querySelector('.appearance-dialog')).toBeNull();
     expect(vi.mocked(understandMessage)).not.toHaveBeenCalled();
   });
 
@@ -204,6 +207,20 @@ describe("Excel actual composer: message first", () => {
     expect(picker()?.textContent).toBe("model-two");
     expect(localStorage.getItem("excel-bro.model.v2")).toBe("connection:two");
     expect(vi.mocked(understandMessage)).not.toHaveBeenCalled();
+  });
+
+  it.each(["openai", "anthropic"])("routes %s connections despite legacy Agent capability metadata", async (protocol) => {
+    const model = { id: `connection:generic-${protocol}`, modelId: "custom-model", label: "自定义接口", provider: "model" as const,
+      available: true, supportsVision: false, agentAvailable: false, formulaAvailable: false };
+    vi.mocked(historyApi.listModels).mockResolvedValueOnce({ defaultModelId: model.id, models: [model] });
+    vi.mocked(understandMessage).mockResolvedValue({ kind: "conversation", message: "连接已响应", provider: "model" });
+    const view = render(<App />);
+    await waitFor(() => expect(view.container.querySelector(".model-picker-trigger")?.textContent).toBe("custom-model"));
+    fireEvent.change(view.container.querySelector(".composer textarea")!, { target: { value: "你好" } });
+    fireEvent.click(view.getByRole("button", { name: /^发送$/ }));
+    await waitFor(() => expect(view.container.textContent).toContain("连接已响应"));
+    expect(vi.mocked(understandMessage).mock.calls[0][0].modelId).toBe(model.id);
+    expect(streamAssistantResponse).not.toHaveBeenCalled();
   });
 
   it("history alignment: cancel/confirm deletion preserves other guards and navigation never writes", async () => {

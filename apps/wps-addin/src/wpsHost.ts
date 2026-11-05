@@ -98,8 +98,8 @@ export type WpsWorksheet = {
     Count: number;
     Item(index: number): { Name?: unknown; Range?: WpsRange };
   };
-  /** 无参数复制到新的未保存工作簿；原生并排审阅仅在实机确认支持时使用。 */
-  Copy?(): void;
+  /** 无参数建立未保存副本；指定 After 则复制到该受控副本的末尾。 */
+  Copy?(before?: WpsWorksheet, after?: WpsWorksheet): void;
 };
 
 export type WpsNativeWindow = {

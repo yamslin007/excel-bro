@@ -141,6 +141,8 @@ class ExcelReviewLayoutPrepareRequest(BaseModel):
     workbookPathHash: str = Field(pattern=r"^[0-9a-f]{64}$")
     worksheetNameHash: str = Field(pattern=r"^[0-9a-f]{64}$")
     copySheetName: str = Field(pattern=r"^EB_[0-9a-f]{20}$")
+    # v2 supports the hidden workbook name; v1 identifies legacy nonce-named sheets.
+    copyIdentityVersion: Literal[1, 2] = 1
 
 
 class ExcelReviewPaneMeasurement(BaseModel):
@@ -156,6 +158,15 @@ class ExcelReviewLayoutTicket(BaseModel):
     model_config = ConfigDict(extra="forbid")
     token: str = Field(pattern=r"^[A-Za-z0-9_-]{43}$")
     layoutVersion: Literal[3]
+
+
+class ExcelReviewCopySuspendResult(BaseModel):
+    status: Literal["suspended"] = "suspended"
+    copyRetained: Literal[True] = True
+
+
+class ExcelReviewCopySelectResult(BaseModel):
+    status: Literal["selected"] = "selected"
 
 
 class ExcelReviewLayoutArrangeRequest(BaseModel):
@@ -179,6 +190,7 @@ class ExcelReviewCopyCloseRequest(BaseModel):
     workbookPathHash: str = Field(pattern=r"^[0-9a-f]{64}$")
     worksheetNameHash: str = Field(pattern=r"^[0-9a-f]{64}$")
     copySheetName: str = Field(pattern=r"^EB_[0-9a-f]{20}$")
+    copyIdentityVersion: Literal[1, 2] = 1
 
 
 class ExcelReviewCopyCloseResult(BaseModel):
@@ -2790,12 +2802,12 @@ class SetFormulaModelRequest(BaseModel):
 
 
 class TestModelConnectionRequest(UpsertModelConnectionRequest):
-    # Older clients test only chat connectivity; new clients choose explicitly.
-    purpose: Literal["agent", "formula"] = "formula"
+    # Accepted for old clients only; all requests now test text connectivity.
+    purpose: Literal["connection", "agent", "formula"] = "connection"
 
 
 class TestModelConnectionResponse(BaseModel):
-    testedFor: Literal["agent", "formula"] = "formula"
+    testedFor: Literal["connection", "agent", "formula"] = "connection"
     ok: bool
     message: str
 

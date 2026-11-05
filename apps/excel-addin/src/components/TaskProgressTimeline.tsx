@@ -194,7 +194,8 @@ export function TaskProgressTimeline({
   const expanded = processPanelExpanded({
     live,
     outcome: log.outcome ?? null,
-    userChoice
+    userChoice,
+    awaitingAnswer
   });
   /*
    * 「多显示一些」与「展开/收起」是**两个**意愿，不能共用同一个布尔：

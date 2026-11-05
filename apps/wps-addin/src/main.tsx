@@ -8,6 +8,8 @@ import { ribbon } from "./ribbon";
 import "../../excel-addin/src/styles.css";
 import "./styles.css";
 import "../../excel-addin/src/chatScrollbars.css";
+import "../../excel-addin/src/appearance.css";
+import "../../excel-addin/src/conversation.css";
 
 window.ribbon = ribbon;
 reportDevProbe("bootstrap", {

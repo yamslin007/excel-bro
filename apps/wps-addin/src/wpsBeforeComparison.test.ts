@@ -13,7 +13,7 @@ import { describe, expect, it } from "vitest";
 import type { AnalysisPlan } from "../../excel-addin/src/contracts";
 import type { WpsApplication, WpsRange, WpsWorkbook, WpsWorksheet } from "./wpsHost";
 import { prepareWpsPlan } from "./wpsPlanExecutor";
-import { captureWpsBeforeResult, stageWpsBeforeComparison } from "./wpsNativeComparison";
+import { captureWpsBeforeResult, stageWpsBeforeComparison, wpsBeforeComparisonForSheet } from "./wpsNativeComparison";
 
 type Cell = { value: string | null; formula: string | null; bold: boolean };
 
@@ -295,8 +295,13 @@ describe("执行前副本按快照重建", () => {
         {type:'writeValues' as const,sheet:'结果1',range:'A1',values:[['第一表新值']]},...prepared.plan.actions]}},
       values:[{...before.values[0],values:[['第一表旧值']]},...before.values],formats:[undefined,...before.formats]};
     host.originalCells()[0][0].value='第二表新值';
-    expect(()=>stageWpsBeforeComparison(host.application,combined,undefined,'未授权')).toThrow('授权快照');
-    const copy=stageWpsBeforeComparison(host.application,combined,undefined,'结果2');
+    expect(()=>stageWpsBeforeComparison(host.application,combined,undefined,'未授权')).toThrow('不属于本次执行');
+    expect(()=>wpsBeforeComparisonForSheet(combined,'未授权')).toThrow('授权快照');
+    // 此最小宿主没有整表快照，整本多子表构造必须拒绝，不能用当前值冒充前态。
+    expect(()=>stageWpsBeforeComparison(host.application,combined,undefined,'结果2')).toThrow('缺少完整的执行前子表快照');
+    // 单表投影仍须按原动作索引取值，再由真实重建器写入副本。
+    const selected=wpsBeforeComparisonForSheet(combined,'结果2');
+    const copy=stageWpsBeforeComparison(host.application,selected,undefined,'结果2');
     expect(host.copyCells()[0][0].value).toBe('第二表旧值');
     expect(host.originalCells()[0][0].value).toBe('第二表新值');
     expect(copy.plan.actions).toHaveLength(1);

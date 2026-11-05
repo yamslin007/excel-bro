@@ -101,3 +101,56 @@ it('逐表选择只派发对比请求，忙碌时不允许切换', () => {
   view.rerender(<ResultReviewBar inComposer title="多表" state={{...state,comparing:true,pending:true,comparisonSheets:['结果1','结果2']}} {...actions} onComparisonSheet={onComparisonSheet}/>);
   expect((screen.getByRole('button',{name:'结果2'}) as HTMLButtonElement).disabled).toBe(true);
 });
+
+it('shows manual pane sizing guidance only for an active comparison that needs it', () => {
+  const actions = callbacks();
+  const view = render(<ResultReviewBar inComposer state={state} title="结果" {...actions} paneNeedsResize />);
+  expect(screen.queryByText(/拖动窗格边界/)).toBeNull();
+  view.rerender(<ResultReviewBar inComposer state={{...state,comparing:true}} title="结果" {...actions} paneNeedsResize />);
+  expect(screen.getByText(/拖动窗格边界/)).toBeTruthy();
+  view.rerender(<ResultReviewBar inComposer state={{...state,comparing:true}} title="结果" {...actions} paneNeedsResize={false} />);
+  expect(screen.queryByText(/拖动窗格边界/)).toBeNull();
+});
+
+for (const [host, scope] of [
+  ['Excel', '执行前单元格值、基础格式与合并区域；公式冻结，不包含图表与条件格式。'],
+  ['WPS', '基础格式与列宽已恢复；图表、条件格式来自打开副本时的原表。'],
+]) it(`${host} 常规范围和布局帮助只在默认折叠详情中，错误保持在主操作区`, () => {
+  const actions = callbacks();
+  const { container, rerender } = render(<ResultReviewBar inComposer paneNeedsResize title="多表任务"
+    state={{...state, comparing:true, comparisonHelp:{scope, layout:'可手动排列窗口。'}}} {...actions} />);
+  const scopeNode = screen.getByText(scope);
+  expect(scopeNode.closest('details')?.open).toBe(false);
+  expect(scopeNode.closest('details')?.querySelector('summary')?.textContent).toBe('比对范围');
+  expect(scopeNode.closest('details')?.parentElement?.closest('details')?.open).toBe(false);
+  expect(screen.getByText(/宿主未能自动调窄/).closest('details')?.open).toBe(false);
+  expect(screen.queryByRole('status')).toBeNull();
+  fireEvent.click(screen.getByRole('button',{name:'确认全部变更'}));
+  fireEvent.click(screen.getByRole('button',{name:'放弃全部变更'}));
+  expect(actions.onConfirm).toHaveBeenCalledTimes(1);
+  expect(actions.onDiscard).toHaveBeenCalledTimes(1);
+  for (const notice of ['工作簿身份不匹配', '缺少执行前快照', '切换工作表失败', '恢复失败']) {
+    rerender(<ResultReviewBar inComposer paneNeedsResize title="任务" state={{...state, comparing:true, notice, comparisonHelp:{scope}}} {...actions}/>);
+    expect(screen.getByRole('status').textContent).toBe(notice);
+    expect(screen.getByRole('status').closest('details')).toBeNull();
+  }
+  expect(container.querySelector('.result-review-actions')?.closest('.result-review-composer-scroll')).toBeNull();
+});
+
+it('放弃恢复成功后的独立清理和记账重试不再显示放弃按钮',()=>{
+ const retryCopy=vi.fn(),retryDecision=vi.fn(),actions=callbacks();
+ const view=render(<ResultReviewBar title="任务" state={{...state,phase:'discarded',decisionPending:'discarded',copyCleanup:{count:1,headline:'展示副本未关闭',issues:[{identity:'copy',reason:'identity_lost'}]},notice:'记账失败'}} {...actions} onRetryCopy={retryCopy} onRetryDecision={retryDecision}/>);
+ expect(view.queryByRole('button',{name:'放弃全部变更'})).toBeNull();
+ expect((view.getByRole('button',{name:'重试清理副本'}) as HTMLButtonElement).disabled).toBe(true);
+ fireEvent.click(view.getByRole('button',{name:'重试记录结果'}));
+ expect(retryDecision).toHaveBeenCalledTimes(1);
+ expect(actions.onDiscard).not.toHaveBeenCalled();
+});
+
+it('独立错误清掉 notice 后，副本清理清单仍可见且可重试',()=>{
+ const retryCopy=vi.fn();
+ const view=render(<ResultReviewBar title="已恢复" state={{...state,phase:'discarded',notice:null,copyCleanup:{count:1,headline:'展示副本未关闭',issues:[{identity:'copy',reason:'user_saved'}]}}} {...callbacks()} onRetryCopy={retryCopy}/>);
+ expect(view.getByRole('region',{name:'展示副本清理结果'})).toBeTruthy();
+ fireEvent.click(view.getByRole('button',{name:'重试清理副本'}));
+ expect(retryCopy).toHaveBeenCalledTimes(1);
+});

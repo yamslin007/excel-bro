@@ -20,6 +20,7 @@ import {ConversationUtilityButtons} from './components/ConversationUtilityButton
 import {NewConversationButton} from './components/NewConversationButton';
 import {ModelPickerLabel} from './components/ModelPickerLabel';
 import {ComposerPrimaryButton} from './components/ComposerPrimaryButton';
+import {ComposerPendingBar} from './components/ComposerPendingBar';
 import {ComposerAppMenu} from './components/ComposerAppMenu';
 import {brandLogoUrl} from './brandLogo';
 import PetCompanion from './PetCompanion';
@@ -34,14 +35,28 @@ function ModelPicker(){
 const wps=new URLSearchParams(location.search).has('wps');
 const picker=<button className="scope-trigger" onClick={()=>window.scopeClicks++} aria-label="选择数据范围"><i aria-hidden="true">＋</i><span><small title="公式来源证据验收-很长的工作簿文件名称.xlsx">公式来源证据验收-很长的工作簿文件名称.xlsx</small><span className="scope-sep">|</span><strong>当前表 结果3</strong></span><b>⌃</b></button>;
 window.newChats=0;window.scopeClicks=0;window.backups=0;window.historyOpens=0;
+// 常驻摘要用非 decision 类（默认收起），点击才展开 —— 与真实 pendingNodes 的默认姿态一致。
+const pendingItems=[{id:'recovery',label:'恢复待办 · 还剩 1 步',kind:'recovery'},{id:'status',label:'服务状态',kind:'status'},{id:'notice',label:'历史记录提示',kind:'notice'}];
+const notices=<>
+  <p className="composer-service-status" role="status">服务已就绪</p>
+  <p className="composer-service-status" role="status">历史记录已从云端恢复</p>
+  <p className="composer-service-status" role="status" data-long>{'很长的一句状态提示，用来把详情撑高，验证底部容器先让位而不是把输入框顶出视口。'.repeat(8)}</p>
+</>;
 createRoot(document.getElementById('root')).render(<div className={'chat-shell chat-shell-headerless'+(wps?' wps-chat-shell':'')}>
-<main className="message-stream"><p>当前对话内容</p></main>
-<footer className="composer"><div className="scope-entry-row scope-entry-row-with-new-chat"><NewConversationButton disabled={false} onClick={()=>window.newChats++}/><ConversationUtilityButtons disabled={false} backupCount={2} onBackup={()=>window.backups++} onHistory={()=>window.historyOpens++}/>{wps?<div className="scope-entry-target"><section className="wps-scope-dock"><div className="scope-entry-row">{picker}</div></section></div>:picker}</div><div className="composer-input-region"><div className="composer-box"><textarea rows={1} placeholder="描述你想查询、分析或修改的内容…"/><div className="composer-toolbar"><div className="composer-tools-left"><AppMenu/></div><span className="composer-shortcut-hint">Enter 发送</span><div className="composer-tools-right"><ModelPicker/><ComposerPrimaryButton className="send-button composer-send-button" action={{kind:"send",glyph:"↑",label:"发送",title:"发送这条需求",disabled:false,busy:false,invoke:"send"}} onInvoke={()=>{window.sent=(window.sent||0)+1;}}/></div></div></div></div></footer><PetCompanion busy={false}/></div>);`;
+<main className="message-stream">{Array.from({length:24},(_,i)=><div key={i} className={'conversation-message '+(i===23?'assistant':'system')} data-row={i}><div className="conversation-reading"><p className="message-text">第 {i+1} 条消息，用来把消息区撑到溢出。</p></div></div>)}<div id="last-row" style={{height:24}}>最后一条</div></main>
+<footer className="composer"><ComposerPendingBar items={pendingItems}>{notices}</ComposerPendingBar><div className="composer-dock"><div className="scope-entry-row scope-entry-row-with-new-chat"><NewConversationButton disabled={false} onClick={()=>window.newChats++}/><ConversationUtilityButtons disabled={false} backupCount={2} onBackup={()=>window.backups++} onHistory={()=>window.historyOpens++}/>{wps?<div className="scope-entry-target"><section className="wps-scope-dock"><div className="scope-entry-row">{picker}</div></section></div>:picker}</div><div className="composer-input-region"><div className="composer-box"><textarea rows={1} placeholder="描述你想查询、分析或修改的内容…"/><div className="composer-toolbar"><div className="composer-tools-left"><AppMenu/></div><span className="composer-shortcut-hint">Enter 发送</span><div className="composer-tools-right"><ModelPicker/><ComposerPrimaryButton className="send-button composer-send-button" action={{kind:"send",glyph:"↑",label:"发送",title:"发送这条需求",disabled:false,busy:false,invoke:"send"}} onInvoke={()=>{window.sent=(window.sent||0)+1;}}/></div></div></div></div></div></footer><PetCompanion busy={false}/></div>);`;
 const bundle=await build({stdin:{contents:source,resolveDir:path.join(root,'apps/excel-addin/src'),loader:'tsx'},bundle:true,loader:{'.png':'dataurl','.svg':'dataurl'},plugins:[{name:'fixture-css',setup(build){build.onLoad({filter:/\.css$/},()=>({contents:'',loader:'js'}));}}],write:false,format:'iife',define:{'process.env.NODE_ENV':'"production"'}});
-const css=readFileSync(path.join(root,'apps/excel-addin/src/styles.css'),'utf8')+readFileSync(path.join(root,'apps/excel-addin/src/chatScrollbars.css'),'utf8')+readFileSync(path.join(root,'apps/excel-addin/src/components/composerPrimaryButton.css'),'utf8');
-const wpsCss=readFileSync(path.join(root,'apps/wps-addin/src/styles.css'),'utf8');
+// 样式按真实导入顺序拼（`main.tsx` → chatScrollbars → appearance → conversation；
+// WPS 的 styles.css 插在 excel 的之后）。**新组件的 css 必须加进这里**，否则量到的不是线上那份。
+const readCss=relative=>readFileSync(path.join(root,relative),'utf8');
+const baseCss=readCss('apps/excel-addin/src/styles.css')
+  +readCss('apps/excel-addin/src/components/composerPrimaryButton.css');
+const lateCss=readCss('apps/excel-addin/src/chatScrollbars.css')
+  +readCss('apps/excel-addin/src/appearance.css')
+  +readCss('apps/excel-addin/src/conversation.css');
+const wpsCss=readCss('apps/wps-addin/src/styles.css');
 const file=path.join(out,'fixture.html');
-writeFileSync(file,`<!doctype html><meta charset="utf-8"><style>${css}</style><style id="wps-style"></style><div id="root"></div><script>${bundle.outputFiles[0].text}</script>`);
+writeFileSync(file,`<!doctype html><meta charset="utf-8"><style>html,body,#root{height:100%;margin:0;}*{scroll-behavior:auto !important;}</style><style id="base-style">${baseCss}</style><style id="wps-style"></style><style id="late-style">${lateCss}</style><div id="root"></div><script>${bundle.outputFiles[0].text}</script>`);
 const port=await new Promise(resolve=>{const server=net.createServer();server.listen(0,'127.0.0.1',()=>{const p=server.address().port;server.close(()=>resolve(p));});});
 const url=`file:///${file.replaceAll('\\','/')}`;
 const child=spawn(browser,['--headless=new','--no-first-run','--disable-extensions',`--remote-debugging-port=${port}`,`--user-data-dir=${path.join(out,'profile')}`,url],{stdio:'ignore',windowsHide:true});
@@ -73,6 +88,28 @@ try {
       assert.ok(utilities.every((r,i)=>i===0||(r.left>utilities[i-1].right&&Math.abs(r.top-utilities[0].top)<=1)),JSON.stringify(utilities));
       assert.equal(await evaluate("document.querySelector('.chat-header')"),null);
       assert.equal(await evaluate("document.querySelector('.message-stream').getBoundingClientRect().top"),0);
+      // 底部两层结构：工具栏与输入框在 `.composer-dock` 里紧贴，常驻摘要整个在它上方。
+      const dock=await evaluate(`(()=>{const dock=document.querySelector('.composer-dock'),pending=document.querySelector('.composer-pending'),row=dock.querySelector('.scope-entry-row'),region=dock.querySelector('.composer-input-region'),send=document.querySelector('.composer-primary');const kids=[...dock.children];const a=row.getBoundingClientRect(),b=region.getBoundingClientRect(),p=pending.getBoundingClientRect(),s=send.getBoundingClientRect();return {kids:kids.length,first:kids[0].className,second:kids[1].className,rowBottom:a.bottom,regionTop:b.top,pendingBottom:p.bottom,dockTop:dock.getBoundingClientRect().top,sendLeft:s.left,sendRight:s.right,sendTop:s.top,sendBottom:s.bottom,pageWidth:document.documentElement.scrollWidth};})()`);
+      assert.equal(dock.kids,2,JSON.stringify(dock));
+      assert.ok(dock.first.includes('scope-entry-row')&&dock.second.includes('composer-input-region'),JSON.stringify(dock));
+      assert.ok(Math.abs(dock.rowBottom-dock.regionTop)<=1,`工具栏与输入框之间不许夹别的东西: ${JSON.stringify(dock)}`);
+      assert.ok(dock.pendingBottom<=dock.dockTop+0.5,`常驻摘要必须在输入容器上方: ${JSON.stringify(dock)}`);
+      assert.ok(dock.sendLeft>=0&&dock.sendRight<=width&&dock.sendTop>=0&&dock.sendBottom<=640,`${width}px 发送入口越界: ${JSON.stringify(dock)}`);
+      assert.ok(dock.pageWidth<=width,`${width}px 横向溢出: ${JSON.stringify(dock)}`);
+      // 撑开长待办详情后，输入区仍然完整可见（让位的是摘要，不是输入框）。
+      await evaluate("document.querySelector('.composer-pending-summary').click();new Promise(r=>requestAnimationFrame(()=>requestAnimationFrame(r)))");
+      const openState=await evaluate(`(()=>{const pending=document.querySelector('.composer-pending'),details=document.querySelector('.composer-pending-details'),send=document.querySelector('.composer-primary'),p=pending.getBoundingClientRect(),d=details.getBoundingClientRect(),s=send.getBoundingClientRect();return {open:pending.dataset.pendingOpen,summaryTop:p.top,detailsScrolls:details.scrollHeight>details.clientHeight,detailsBottom:d.bottom,sendTop:s.top,sendBottom:s.bottom,pageWidth:document.documentElement.scrollWidth};})()`);
+      assert.equal(openState.open,'true',JSON.stringify(openState));
+      assert.ok(openState.detailsScrolls,`长详情必须自己滚: ${JSON.stringify(openState)}`);
+      assert.ok(openState.summaryTop>=0,`摘要行被顶出视口: ${JSON.stringify(openState)}`);
+      assert.ok(openState.sendTop>=0&&openState.sendBottom<=640,`展开待办后发送入口越界: ${JSON.stringify(openState)}`);
+      assert.ok(openState.pageWidth<=width,`展开待办后横向溢出: ${JSON.stringify(openState)}`);
+      await evaluate("document.querySelector('.composer-pending-summary').click();new Promise(r=>requestAnimationFrame(()=>requestAnimationFrame(r)))");
+      assert.equal(await evaluate("document.querySelector('.composer-pending').dataset.pendingOpen"),'false');
+      // 消息区独立滚动：滚到底后最后一条不被底部容器盖住。
+      const reach=await evaluate(`(()=>{const stream=document.querySelector('.message-stream');stream.scrollTop=stream.scrollHeight;const last=document.querySelector('#last-row').getBoundingClientRect(),box=stream.getBoundingClientRect();return {scrollable:stream.scrollHeight>stream.clientHeight,lastBottom:last.bottom,boxBottom:box.bottom};})()`);
+      assert.ok(reach.scrollable,`消息区没有独立滚动: ${JSON.stringify(reach)}`);
+      assert.ok(reach.lastBottom<=reach.boxBottom+0.5,`最后一条消息被底部盖住: ${JSON.stringify(reach)}`);
       await evaluate("document.querySelector('.folder-backup-entry').click();document.querySelector('.history-entry').click()");
       assert.equal(await evaluate('window.backups'),[320,400,500].indexOf(width)+1);
       assert.equal(await evaluate('window.historyOpens'),[320,400,500].indexOf(width)+1);

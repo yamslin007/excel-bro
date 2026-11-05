@@ -1,7 +1,37 @@
 import { ReviewSheetPicker } from './ReviewSheetPicker';
 import { useState } from 'react';
 import type { ResultReviewState } from '@excel-bro/core/resultReview';
+import { isCopyCleanupNotice } from '@excel-bro/core/operationFeedback';
 import './resultReviewComposer.css';
+
+/**
+ * 展示副本没清理掉的**独立**面板。
+ *
+ * 「工作簿已恢复 / 已确认变更」是业务结论；这里只说对照用的展示副本还开着。
+ * 副本失败按真实身份去重后给数量，逐份原因可展开，既不暗示恢复失败，
+ * 也不假称全部清理完成。
+ */
+function CopyCleanupBlock({ state }: { state: ResultReviewState }) {
+  const cleanup = state.copyCleanup;
+  if (!cleanup || cleanup.count === 0) return null;
+  return (
+    <section className="result-review-copy-cleanup" aria-label="展示副本清理结果"
+      data-copy-issue-count={cleanup.count}>
+      <strong>{cleanup.headline}</strong>
+      <p>工作簿的结果已按本次执行结论处理；这里只说展示副本未关闭，不代表恢复失败。</p>
+      <details>
+        <summary>查看 {cleanup.count} 份副本的原因</summary>
+        <ul>
+          {cleanup.issues.map((issue) => (
+            <li key={issue.identity}>
+              <span>{issue.label ?? issue.identity}</span>：{issue.reason}
+            </li>
+          ))}
+        </ul>
+      </details>
+    </section>
+  );
+}
 
 /** Keep active answers/IME intact; drafts stay in the parent's state while reviewing. */
 export function resultReviewComposerActive(state: ResultReviewState, answering: boolean, composing: boolean): boolean {
@@ -17,7 +47,7 @@ export function resultReviewComposerActive(state: ResultReviewState, answering: 
  */
 export function resultReviewVisible(state: ResultReviewState): boolean {
   const settled = state.phase === 'confirmed' || state.phase === 'discarded';
-  const needsAttention = state.pending || Boolean(state.markerPending) || Boolean(state.notice);
+  const needsAttention = state.pending || Boolean(state.markerPending) || Boolean(state.decisionPending) || Boolean(state.copyCleanup?.count) || Boolean(state.notice);
   return !(state.phase === 'idle' || (settled && !needsAttention));
 }
 
@@ -30,7 +60,7 @@ export function resultReviewVisible(state: ResultReviewState): boolean {
  */
 export function resultReviewNeedsDecision(state: ResultReviewState): boolean {
   const settled = state.phase === 'confirmed' || state.phase === 'discarded';
-  const needsAttention = state.pending || Boolean(state.markerPending) || Boolean(state.notice);
+  const needsAttention = state.pending || Boolean(state.markerPending) || Boolean(state.decisionPending) || Boolean(state.copyCleanup?.count) || Boolean(state.notice);
   return state.phase === 'reviewing' || (settled && needsAttention);
 }
 
@@ -68,9 +98,10 @@ export function reviewStatusBarSuppressedByRecovery(args: {
 }
 
 /** Kept outside the scrolling conversation so the decision stays reachable. */
-export function ResultReviewBar({ state, title, compareUnavailable, onCompare, onExitComparison, onConfirm, onDiscard, onRetryMarker, onComparisonSheet, inComposer = false }: {
+export function ResultReviewBar({ state, title, compareUnavailable, onCompare, onExitComparison, onConfirm, onDiscard, onRetryMarker, onRetryCopy, onRetryDecision, onComparisonSheet, paneNeedsResize = false, inComposer = false }: {
   state: ResultReviewState; title: string;
   inComposer?: boolean;
+  paneNeedsResize?: boolean;
   onComparisonSheet?(sheet: string): void;
   onExitComparison?(): void;
   /**
@@ -83,6 +114,8 @@ export function ResultReviewBar({ state, title, compareUnavailable, onCompare, o
   onCompare(): void; onConfirm(): void; onDiscard(): void;
   /** 只重试"移除本次标记"：不重新执行、不重新撤销。 */
   onRetryMarker?(): void;
+  onRetryCopy?(): void;
+  onRetryDecision?(): void;
 }) {
   const [hiddenPickerKey, setHiddenPickerKey] = useState<string | null>(null);
   const multipleSheets = (state.comparisonSheets?.length ?? 0) > 1 && Boolean(onComparisonSheet);
@@ -96,7 +129,15 @@ export function ResultReviewBar({ state, title, compareUnavailable, onCompare, o
    * 所以这里收起来；只有"确实没做完"的收尾问题（标记未清、副本未关）才留一条
    * 紧凑提示，并附上它需要的操作。
    */
-  const needsAttention = state.pending || Boolean(state.markerPending) || Boolean(state.notice);
+  const needsAttention = state.pending || Boolean(state.markerPending) || Boolean(state.decisionPending) || Boolean(state.copyCleanup?.count) || Boolean(state.notice);
+  // 副本清理提示已有结构化面板，别再用纯文本把同一句话画第二遍。
+  const plainNotice = state.notice && !isCopyCleanupNotice(state.notice, state.copyCleanup?.headline)
+    ? state.notice : null;
+  const copyCleanup = <>
+    <CopyCleanupBlock state={state} />
+    {state.copyCleanup && onRetryCopy && <button type="button" className="secondary-button" disabled={state.pending || Boolean(state.decisionPending)} onClick={onRetryCopy}>重试清理副本</button>}
+    {state.decisionPending && onRetryDecision && <button type="button" className="secondary-button" disabled={state.pending} onClick={onRetryDecision}>重试记录结果</button>}
+  </>;
   if (!resultReviewVisible(state)) return null;
   if (inComposer) {
     return <section className="result-review-bar result-review-composer" aria-label="本次结果审阅" aria-busy={state.pending}>
@@ -113,10 +154,20 @@ export function ResultReviewBar({ state, title, compareUnavailable, onCompare, o
           <p>{title}</p>
           <p>确认变更只接受当前结果并移除审阅标记，不会再次执行，也不等于保存文件。放弃变更会按已验证恢复点撤销本次修改。</p>
           {state.marked && <p>本次变更区域用浅黄底色或边框标出；修改过填充或边框的区域显示实际效果。</p>}
-          {!compareUnavailable && <p>双视图中的副本展示执行前状态，仅比较本次修改区域。公式采用当时的值，不重新计算；图表、合并和条件格式不作为本次对比依据。</p>}
+          {!compareUnavailable && <details>
+            <summary>比对范围</summary>
+            {state.comparisonHelp?.scope && <p>{state.comparisonHelp.scope}</p>}
+            <p>双视图中的副本展示执行前状态。副本保留到确认或成功放弃，退出双视图后可再次打开。</p>
+          </details>}
+          {state.comparing && (paneNeedsResize || state.comparisonHelp?.layout) && <details>
+            <summary>布局说明</summary>
+            {paneNeedsResize && <p>宿主未能自动调窄聊天窗格，请拖动窗格边界，让原表和副本同时可见。确认和放弃变更仍可使用。</p>}
+            {state.comparisonHelp?.layout && <p>{state.comparisonHelp.layout}</p>}
+          </details>}
         </details>
       </div>
-      {state.notice && <p className="result-review-feedback" role="status">{state.notice}</p>}
+      {plainNotice && <p className="result-review-feedback" role="status">{plainNotice}</p>}
+      {copyCleanup}
       {state.pending && <p className="result-review-feedback" role="status">处理中，请稍候…</p>}
       <div className="result-review-actions">
         {state.phase === 'reviewing' && <>
@@ -131,7 +182,8 @@ export function ResultReviewBar({ state, title, compareUnavailable, onCompare, o
   }
   if (settled) {
     return <section className="result-review-bar is-settled" aria-label="本次结果审阅" aria-busy={state.pending}>
-      {state.notice && <p role="status">{state.notice}</p>}
+      {plainNotice && <p role="status">{plainNotice}</p>}
+      {copyCleanup}
       {state.markerPending && onRetryMarker && (
         <div className="result-review-actions">
           <button type="button" className="secondary-button" disabled={state.pending} onClick={onRetryMarker}>重试清理标记</button>
@@ -144,7 +196,18 @@ export function ResultReviewBar({ state, title, compareUnavailable, onCompare, o
       : state.phase === 'confirmed' ? '已确认变更' : state.phase === 'discarded' ? '已放弃并恢复' : state.phase === 'not_started' ? '未执行' : '本次执行需要核对'}</strong>
     <span>{title}</span>
     {state.phase === 'reviewing' && <>
-      <p>主表已更新。{state.marked ? '变更区域用浅黄底色或边框标出，避免遮住实际格式；同时修改填充与边框的区域直接显示实际效果；' : ''}双视图中的副本展示执行前状态，仅比较本次修改区域。公式采用当时的值，不重新计算；图表、合并与条件格式效果不作为本次对比依据。</p>
+      <details>
+        <summary>查看详情</summary>
+        <p>确认变更只接受当前结果；放弃变更按已验证恢复点撤销本次修改。</p>
+        {!compareUnavailable && <details><summary>比对范围</summary>
+          {state.comparisonHelp?.scope && <p>{state.comparisonHelp.scope}</p>}
+          <p>双视图中的副本展示执行前状态。副本保留到确认或成功放弃，退出双视图后可再次打开。</p>
+        </details>}
+        {state.comparing && (paneNeedsResize || state.comparisonHelp?.layout) && <details><summary>布局说明</summary>
+          {paneNeedsResize && <p>请拖动聊天窗格边界，让原表和副本同时可见。确认和放弃变更仍可使用。</p>}
+          {state.comparisonHelp?.layout && <p>{state.comparisonHelp.layout}</p>}
+        </details>}
+      </details>
       {compareUnavailable && <p role="status">{compareUnavailable}</p>}
       <div className="result-review-actions">
         {!compareUnavailable && <button type="button" className="secondary-button" disabled={state.pending || state.comparing} onClick={onCompare}>双视图对比</button>}
@@ -155,7 +218,8 @@ export function ResultReviewBar({ state, title, compareUnavailable, onCompare, o
     </>}
     {state.phase === 'confirmed' && <p>已接受当前结果并移除审阅标记；保存为工具和撤销入口已开放。确认变更不等于保存磁盘文件。</p>}
     {state.phase === 'discarded' && <p>已按本次执行的恢复点还原主表。</p>}
-    {state.notice && <p role="status">{state.notice}</p>}
+    {plainNotice && <p role="status">{plainNotice}</p>}
+    {copyCleanup}
     {/*
       标记清理失败是**收尾问题**，不是业务失败：单独给一个只清理标记的入口。
       少了它，用户要么以为整件事失败了，要么被迫重新执行一遍。

@@ -199,7 +199,17 @@ vi.mock("./wpsNativeComparison", () => ({
   })),
   compareCommittedWpsResultToCopy: vi.fn(() => "matched"),
   verifyWpsNativeComparison: vi.fn(),
-  discardWpsNativeComparison: vi.fn(() => "closed")
+  discardWpsNativeComparison: vi.fn(() => "closed"),
+  /*
+   * 副本登记/切表适配层后来新增了这些出口；这里的替身只需保证"调用不炸"，
+   * 真实持久化与并排行为由 wpsNativeComparison 自己的单测覆盖。
+   * 缺一个就会在 `ResultReview.closeBefore()` 里抛未处理的拒绝。
+   */
+  suspendWpsComparison: vi.fn(async () => null),
+  switchWpsBeforeComparison: vi.fn(async () => true),
+  activateWpsBeforeComparison: vi.fn(),
+  saveWpsComparisonCopies: vi.fn(async () => {}),
+  loadWpsComparisonCopies: vi.fn(async () => [])
 }));
 
 async function mount(element: React.ReactElement): Promise<HTMLElement> {

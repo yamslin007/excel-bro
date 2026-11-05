@@ -8,6 +8,7 @@ an existing EB answer, local computation rule, or validated preview plan.
 from __future__ import annotations
 
 import asyncio
+import copy
 import json
 import logging
 import os
@@ -258,8 +259,36 @@ async def _close_stream(stream: Any) -> None:
 
 
 async def _result(
-    sdk: Any, prompt: Any, options: Any, timeout: float, *, stop_event: Any | None = None
+    sdk: Any, prompt: Any, options: Any, timeout: float, *, stop_event: Any | None = None,
+    connection: ModelConnection | None = None,
 ) -> str:
+    if connection is not None and connection.adapter == "openai_compatible":
+        from .openai_sdk_transport import openai_sdk_transport
+        async with openai_sdk_transport(connection) as transport:
+            local_options = copy.copy(options)
+            # Bind all internal model-class requests to the user's chosen ID.
+            # Only the temporary bridge credential reaches the SDK subprocess.
+            local_options.env = {**options.env,
+                "ANTHROPIC_BASE_URL": transport.base_url,
+                "ANTHROPIC_API_KEY": transport.token,
+                "ANTHROPIC_AUTH_TOKEN": transport.token,
+                "ANTHROPIC_MODEL": connection.model,
+                "ANTHROPIC_DEFAULT_OPUS_MODEL": connection.model,
+                "ANTHROPIC_DEFAULT_SONNET_MODEL": connection.model,
+                "ANTHROPIC_DEFAULT_HAIKU_MODEL": connection.model,
+                "CLAUDE_CODE_SUBAGENT_MODEL": connection.model,
+                "CLAUDE_CODE_USE_BEDROCK": "0",
+                "CLAUDE_CODE_USE_VERTEX": "0",
+                "CLAUDE_CODE_USE_FOUNDRY": "0",
+                "NO_PROXY": ",".join(filter(None, [os.getenv("NO_PROXY", os.getenv("no_proxy", "")), "127.0.0.1", "localhost"])),
+                "no_proxy": ",".join(filter(None, [os.getenv("NO_PROXY", os.getenv("no_proxy", "")), "127.0.0.1", "localhost"])),
+            }
+            try:
+                return await _result(sdk, prompt, local_options, timeout, stop_event=stop_event)
+            except LLMError:
+                if transport.error is not None:
+                    raise transport.error from None
+                raise
     # Uvicorn's Windows reload/multi-worker mode installs a Selector loop,
     # which has no subprocess transport. Fail before invoking the SDK rather
     # than misreporting NotImplementedError as a model-network failure.
@@ -331,7 +360,7 @@ async def check_sdk_connection(connection: ModelConnection) -> None:
     from .agent_runtime import sdk_agent_connection
 
     connection = sdk_agent_connection(connection)
-    if not connection.api_key:
+    if not connection.api_key and connection.adapter != "openai_compatible":
         raise ModelNotAvailableError("SDK Agent 连接测试需要 API Key；不会借用其他登录身份。")
     sdk = _sdk()
     token = uuid.uuid4().hex
@@ -354,7 +383,7 @@ async def check_sdk_connection(connection: ModelConnection) -> None:
         max_turns=capability_int("modelConnectionTest", "maxTurns"), server=server,
         allowed=["mcp__excel_bro__connection_probe"])
     await _result(sdk, f"Verify connection using token: {token}", options,
-                  capability_float("modelConnectionTest", "timeoutSeconds"))
+                  capability_float("modelConnectionTest", "timeoutSeconds"), connection=connection)
     if not received:
         raise LLMResponseError("模型返回了文本，但未完成 SDK 工具调用；连接尚不能用于表格 Agent。")
 
@@ -371,7 +400,7 @@ async def check_sdk_message_understanding(
     options = _options(sdk, connection, MESSAGE_UNDERSTANDING_PROMPT, max_turns=1)
     timeout = min(capability_float("llm", "timeoutSeconds"), 60.0)
     for attempt in range(2):
-        content = await _result(sdk, prompt, options, timeout)
+        content = await _result(sdk, prompt, options, timeout, connection=connection)
         try:
             return parse_message_understanding(content, request)
         except (ValueError, TypeError, KeyError):
@@ -433,7 +462,7 @@ async def check_sdk_intent(
     options = _options(sdk, connection, INTENT_SYSTEM_PROMPT + TASK_CONTEXT_PROMPT, max_turns=1)
     timeout = min(capability_float("llm", "timeoutSeconds"), 60.0)
     for attempt in range(2):
-        content = await _result(sdk, prompt, options, timeout)
+        content = await _result(sdk, prompt, options, timeout, connection=connection)
         try:
             parsed = _parse_model_response(content, request)
             if parsed.kind == "clarification" and request.clarificationRound >= MAX_CLARIFICATION_ROUNDS:
@@ -922,7 +951,7 @@ async def run_sdk_plan(
             content = await _result(
                 sdk, _image_prompt(prompt, request.images) if request.images else prompt, options,
                 capability_float("taskRecovery", "planningHardWallTimeSeconds"),
-                stop_event=source_stop,
+                stop_event=source_stop, connection=connection,
             )
         except SourceChangedDuringPlanning:
             # 父阶段也必须如实收尾：停在这一步的是"来源变了"，不是模型失败，

@@ -2850,7 +2850,17 @@ export function wpsUndoRecordFor(
  * `createdAt` 必须保持**原始执行时间**；这里不刷新它，也不延长任何有效期。
  */
 export function adoptWpsUndoRecord(application: WpsApplication, record: WpsUndoRecord): void {
-  upsertRecord(application, record);
+  // 水合不是一次新执行：更新已有记录不得移到栈顶，补回缺失记录按原执行时间插入。
+  const records = readRecords(application);
+  const existing = records.findIndex(item => item.executionId === record.executionId);
+  if (existing >= 0) {
+    records[existing] = record;
+  } else {
+    const createdAt = Date.parse(record.createdAt);
+    const older = records.findIndex(item => Date.parse(item.createdAt) < createdAt);
+    records.splice(older >= 0 ? older : records.length, 0, record);
+  }
+  writeRecords(application, records);
 }
 
 /**

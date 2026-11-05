@@ -234,6 +234,14 @@ vi.mock("./wpsNativeComparison", async importOriginal => ({
   }),
   // 双视图排列：真实实现要宿主窗口能力；替身只证明"调用过、且没有再次执行计划"。
   rearrangeWpsComparison: vi.fn(() => "arranged"),
+  activateWpsBeforeComparison: vi.fn((_app, copy) => {copy.suspended = false;}),
+  switchWpsBeforeComparison: vi.fn((_app, copy, name) => {
+    const sheet = copy.plan.authorization.sheets.find((sheet: {name: string}) => sheet.name === name);
+    if (!sheet) throw new Error('目标未授权');
+    copy.writeSheet = sheet; copy.suspended = false;
+    return true;
+  }),
+  suspendWpsComparison: vi.fn(() => null),
   compareCommittedWpsResultToCopy: vi.fn(() => "matched"),
   verifyWpsNativeComparison: vi.fn(),
   // 宿主真实返回的是**关闭结果**（不再是 void/抛异常）。
@@ -812,6 +820,52 @@ afterEach(() => {
 });
 
 describe("WPS Excel Bro chat UI", () => {
+  it("allows drafting during a running turn and preserves the draft when the reply arrives", async () => {
+    listModelsMock.mockResolvedValue({ defaultModelId: firstConnection.id, models: [firstConnection] });
+    let finish!: (value: any) => void;
+    vi.mocked(understandMessage).mockImplementationOnce(() => new Promise(resolve => { finish = resolve; }));
+    const { container } = await mount(panel());
+    await until(() => container.querySelector<HTMLButtonElement>(".model-picker-trigger")?.title.includes("当前模型") ?? false, "模型就绪");
+    const textarea = container.querySelector<HTMLTextAreaElement>('textarea[aria-label="给 Excel Bro 发消息"]')!;
+    await type(textarea, "第一条需求"); await submit(textarea);
+    await until(() => vi.mocked(understandMessage).mock.calls.length === 1, "请求开始");
+    expect(textarea.disabled).toBe(false);
+    await type(textarea, "尚未提交的新草稿");
+    await act(async () => finish({ kind: "conversation", message: "首条回复", provider: "model" }));
+    await until(() => textOf(container).includes("首条回复"), "回复结束");
+    expect(textarea.value).toBe("尚未提交的新草稿");
+    expect(understandMessage).toHaveBeenCalledTimes(1);
+    expect(runTurnMock).not.toHaveBeenCalled();
+    expect(registerWpsExecution).not.toHaveBeenCalled();
+  });
+
+  it("running supplement aborts the old request once, retains its intent and ignores late results", async () => {
+    listModelsMock.mockResolvedValue({ defaultModelId: firstConnection.id, models: [firstConnection] });
+    let finish!: (value: any) => void;
+    let oldSignal: AbortSignal | undefined;
+    vi.mocked(understandMessage).mockResolvedValue({ kind: "conversation", message: "已按补充重新理解", provider: "model" });
+    vi.mocked(understandMessage).mockImplementationOnce((_input, signal) => {
+      oldSignal = signal; return new Promise(resolve => { finish = resolve; });
+    });
+    const { container } = await mount(panel());
+    await until(() => container.querySelector<HTMLButtonElement>(".model-picker-trigger")?.title.includes("当前模型") ?? false, "模型就绪");
+    const textarea = container.querySelector<HTMLTextAreaElement>('textarea[aria-label="给 Excel Bro 发消息"]')!;
+    await type(textarea, "只检查公式，不修改工作表"); await submit(textarea);
+    await until(() => vi.mocked(understandMessage).mock.calls.length === 1, "请求开始");
+    await type(textarea, "同时检查空白引用");
+    await act(async () => { textarea.dispatchEvent(new KeyboardEvent("keydown", {key:"Enter",keyCode:229,bubbles:true,cancelable:true})); });
+    expect(understandMessage).toHaveBeenCalledTimes(1);
+    await submit(textarea);
+    await until(() => vi.mocked(understandMessage).mock.calls.length === 2, "补充只发一次");
+    expect(oldSignal?.aborted).toBe(true);
+    expect(vi.mocked(understandMessage).mock.calls[1][0].prompt).toBe("只检查公式，不修改工作表；补充：同时检查空白引用");
+    await act(async () => finish({ kind: "conversation", message: "迟到的旧回复", provider: "model" }));
+    await settle();
+    expect(textOf(container)).not.toContain("迟到的旧回复");
+    expect(understandMessage).toHaveBeenCalledTimes(2);
+    expect(registerWpsExecution).not.toHaveBeenCalled();
+  });
+
   it("history alignment: cancel keeps records; confirm removes only the selected record and preserves other guards", async () => {
     const host = writeRangeHost();
     const key = "excel-bro.wps.chat.v1";
@@ -1237,6 +1291,34 @@ describe("WPS Excel Bro chat UI", () => {
     expect(container.querySelector(".wps-chat-shell")).not.toBeNull();
   });
 
+  /*
+   * 底部结构：工具栏与输入框必须是固定容器里**仅有的两个**子节点，且相邻。
+   * 这条用例挡的是"通知 / 恢复摘要 / 历史反馈又被插回两者之间"——
+   * 那种结构会让工具栏随状态变化被推离输入框（用户实机反馈的现象）。
+   */
+  it("底部固定容器只放工具栏与输入框，通知不夹在两者之间", async () => {
+    listModelsMock.mockResolvedValue({ defaultModelId: firstConnection.id, models: [firstConnection] });
+    const { container } = await mount(panel());
+    await until(() => container.querySelector(".composer-dock") !== null, "底部容器应已渲染");
+    const dock = container.querySelector<HTMLElement>(".composer-dock")!;
+    const children = [...dock.children] as HTMLElement[];
+    expect(children).toHaveLength(2);
+    expect(children[0].className).toContain("scope-entry-row");
+    expect(children[1].className).toContain("composer-input-region");
+    // 相邻：中间没有第三个兄弟节点。
+    expect(children[0].nextElementSibling).toBe(children[1]);
+    for (const selector of [
+      ".composer-action-dock",
+      ".composer-pending",
+      ".composer-service-status",
+      ".recovery-pending-entry",
+      ".task-execution-notice"
+    ]) {
+      const node = container.querySelector(selector);
+      if (node) expect(dock.contains(node), `${selector} 不许出现在 dock 里`).toBe(false);
+    }
+  });
+
   it("keeps header actions icon-only, named and connected to their existing surfaces", async () => {
     listModelsMock.mockResolvedValue({ defaultModelId: firstConnection.id, models: [firstConnection] });
     const { container } = await mount(panel());
@@ -1271,8 +1353,10 @@ describe("WPS Excel Bro chat UI", () => {
     await click(container.querySelector('.composer-app-trigger'));
     expect(container.querySelector('.pet-toggle')?.getAttribute('aria-checked')).toBe('false');
     await click([...container.querySelectorAll<HTMLButtonElement>('.composer-app-menu button')].find(button => button.querySelector('strong')?.textContent === '壁纸') ?? null);
-    expect(container.querySelector('.theme-panel.open')).not.toBeNull();
-    await click(container.querySelector('.theme-panel-header > button'));
+    expect(document.querySelector('.appearance-dialog')).not.toBeNull();
+    expect(document.querySelector('.appearance-preview')).not.toBeNull();
+    await click(document.querySelector('.appearance-header > button'));
+    expect(document.querySelector('.appearance-dialog')).toBeNull();
     await click(container.querySelector('.composer-app-trigger'));
     await click(container.querySelector(".tools-entry"));
     expect(container.querySelector('aside[aria-label="我的工具"]')).not.toBeNull();
@@ -1301,9 +1385,7 @@ describe("WPS Excel Bro chat UI", () => {
     expect(markup).toContain("composer-app-trigger");
     expect(markup).toContain("备份");
     expect(markup).toContain("当前仍可查询");
-    expect(markup).toContain("theme-panel");
-    expect(markup).toContain("预设主题");
-    expect(markup).toContain("自定义背景");
+    expect(markup).not.toContain('role="dialog" aria-modal="true" aria-labelledby="appearance-title"');
     expect(markup).not.toContain("删除工作表");
   });
 
@@ -1560,6 +1642,19 @@ describe("WPS Excel Bro chat UI", () => {
     expect(runTurnMock.mock.calls[0][0].modelId).toBe(secondConnection.id);
     // 旧的 local 记录已被迁移出本地存储。
     expect(localStorage.getItem(MODEL_STORAGE_KEY)).toBe(secondConnection.id);
+  });
+
+  it.each(["openai", "anthropic"])("routes %s connections despite legacy Agent capability metadata", async (protocol) => {
+    const generic = { ...firstConnection, id: `connection:generic-${protocol}`, modelId: "custom-model", label: "自定义接口",
+      agentAvailable: false, formulaAvailable: false };
+    listModelsMock.mockResolvedValue({ defaultModelId: generic.id, models: [generic] });
+    runTurnMock.mockResolvedValue({ kind: "answer", message: "通用连接已响应", resultContext: null, provider: "model" });
+    const { container } = await mount(panel());
+    await until(() => container.querySelector(".model-picker-trigger")?.textContent === "custom-model", "通用模型已选择");
+    await type(container.querySelector("textarea"), "查询已选工作表的记录数");
+    await submit(container.querySelector("textarea"));
+    await until(() => runTurnMock.mock.calls.length === 1, "通用接口收到请求");
+    expect(runTurnMock.mock.calls[0][0].modelId).toBe(generic.id);
   });
 
   it("shows no card for ordinary chat and accepts free text only when clarification is needed", async () => {
@@ -2735,7 +2830,7 @@ describe("WPS Excel Bro chat UI", () => {
     expect(localStorage.getItem("excel-bro.wps.chat.v1")).not.toContain(obsolete);
   });
 
-  it("opens the WPS add-model entry immediately while checking saved connections", async () => {
+  it("opens the WPS model menu with a single 管理模型连接 entry", async () => {
     listModelsMock.mockRejectedValueOnce(new Error("Failed to fetch"));
     listModelsMock.mockResolvedValue({ defaultModelId: null, models: [] });
     getModelSettingsMock.mockResolvedValue({
@@ -2750,19 +2845,18 @@ describe("WPS Excel Bro chat UI", () => {
     const { container } = await mount(panel());
     await until(() => textOf(container).includes("点击添加模型开始"), "应完成首次模型目录读取");
     await click(container.querySelector(".model-picker-trigger"));
-    await click(findButton(container, "＋ 添加模型连接"));
 
-    expect(textOf(container)).toContain("添加模型连接");
-    expect(textOf(container)).not.toContain("正在读取模型连接");
-    expect(textOf(container)).not.toContain("后台暂时不可用");
-    await until(() => getModelSettingsMock.mock.calls.length === 1, "新增表单应异步检查已有连接");
-    expect(textOf(container)).toContain("已检查：这台电脑上暂无已保存的模型连接");
-    expect(listModelsMock).toHaveBeenCalledTimes(2);
+    // 合并后：菜单里只有一个「管理模型连接」入口，不再有独立的「＋ 添加模型连接」。
+    expect(findButton(container, "＋ 添加模型连接")).toBeNull();
+    await click(findButton(container, "管理模型连接"));
+
+    // 打开的是管理面板（列表视图，不等待后台也不直接进新建表单）。
+    expect(textOf(container)).toContain("模型设置");
+    await until(() => getModelSettingsMock.mock.calls.length === 1, "管理入口应读取已有连接");
 
     await click(container.querySelector('.wps-model-settings-header [aria-label="关闭模型设置"]'));
     await click(container.querySelector(".model-picker-trigger"));
-    await click(findButton(container, "管理模型连接"));
-    await until(() => getModelSettingsMock.mock.calls.length === 2, "管理入口也应读取已有连接");
+    expect(findButton(container, "＋ 添加模型连接")).toBeNull();
   });
 
   it("keeps the add form usable when saved-connection discovery fails", async () => {
@@ -2790,9 +2884,9 @@ describe("WPS Excel Bro chat UI", () => {
 
     const { container } = await mount(<Harness />);
 
-    const addButton = findButton(container, "＋ 添加");
-    expect(addButton?.hasAttribute("disabled")).toBe(false);
-    await click(addButton);
+    const addCard = container.querySelector(".settings-first-run");
+    expect(addCard).not.toBeNull();
+    await click(addCard);
 
     // 新建表单不等待后台；读取失败不是“没有已保存连接”。
     await until(
@@ -2868,9 +2962,10 @@ describe("WPS Excel Bro chat UI", () => {
     expect(markup).toContain("添加连接");
     expect(markup).toContain("/function 公式模型");
     expect(markup).toContain("接口协议");
-    expect(markup).toContain("测试用途");
-    expect(markup).toContain("Anthropic 兼容（SDK Agent）");
-    expect(markup).toContain("独立公式测试通过不代表 Agent 可用");
+    expect(markup).not.toContain("测试用途");
+    expect(markup).toContain("Anthropic 兼容");
+    expect(markup).toContain("两种协议均可用于对话和公式");
+    expect(markup).toContain("模型正常回复后即可保存使用");
 
     const existingConnectionMarkup = renderToStaticMarkup(
       <WpsModelSettingsPanel
@@ -3070,10 +3165,10 @@ describe("WPS Excel Bro chat UI", () => {
         onAddConnection={noop}
       />
     );
-    const addButton =
-      markup.match(/<button type="button"([^>]*)>＋ 添加<\/button>/)?.[1] ?? "";
+    const addCardMarkup = markup.match(/settings-first-run/)?.[0] ?? "";
 
-    expect(addButton).not.toContain("disabled");
+    expect(addCardMarkup).toBe("settings-first-run");
+    expect(markup).toContain("添加模型连接");
     expect(markup).toContain("暂时无法连接 Excel Bro 后台");
 
     const editorMarkup = renderToStaticMarkup(
@@ -4721,6 +4816,7 @@ describe("WPS 写入耐久恢复（CAP-03）", () => {
     state?: Record<string, unknown>;
     fullName?: string;
     withHistory?: boolean;
+    expectNoRecord?: boolean;
     /** 在挂载**之前**塞一条现场冲突的恢复点，让只读核对拿到 conflict。 */
     seedUndo?: "conflict";
   } = {}) {
@@ -4770,7 +4866,8 @@ describe("WPS 写入耐久恢复（CAP-03）", () => {
     await until(() => listModelsMock.mock.calls.length > 0 &&
       !container.querySelector(".composer-service-status")?.textContent?.includes("正在读取模型配置"), "应加载模型目录");
     await until(
-      () => container.querySelector(".wps-write-recovery") !== null ||
+      () => (options.expectNoRecord && getWpsExecutionStatusMock.mock.calls.length > 0) ||
+        container.querySelector(".wps-write-recovery") !== null ||
         container.querySelector("[data-recovery-terminal]") !== null ||
         container.querySelector(".recovery-composer") !== null,
       "重载后应出现恢复核对卡、操作区或终态摘要"
@@ -5139,7 +5236,7 @@ describe("WPS 写入耐久恢复（CAP-03）", () => {
    * 反向边界由 core 判据钉住（`executionRecoveryView.test.ts`「未知、阻断、证据不足…不是终态」），
    * 这里只验"两端接线后，界面上确实退出、且摘要落在消息里"。
    */
-  it("旧任务已撤销 → 发普通聊天 → 固定区域不再显示旧恢复卡，只剩消息里的可展开终态摘要", async () => {
+  it.each([true, false])("旧任务已撤销后普通聊天：只有原任务存在时保留摘要（有归属=%s）", async (hasOwner) => {
     const f = await interruptedAfterSecondWrite();
     // 中断已经写了两格；清空计数，只观察"终态摆卡 / 发聊天"这段**不再新增写入**。
     f.writes.length = 0;
@@ -5169,7 +5266,7 @@ describe("WPS 写入耐久恢复（CAP-03）", () => {
               { type: "writeValues", sheetName: "Target", range: "A3:A3" }
             ]
           }
-        }]
+        }].filter(message => hasOwner || message.id !== "m-ver")
       }]
     }));
     // 后端发现仍会按当前工作簿身份把它找回来，但结论是终态（已撤销）。
@@ -5179,12 +5276,13 @@ describe("WPS 写入耐久恢复（CAP-03）", () => {
     getWpsExecutionStatusMock.mockResolvedValue(terminalState as never);
 
     const {container} = await mountPanel();
-    // 终态摘要出现在**消息里**（可展开），而不是固定区域那张可点的恢复卡。
-    await until(() => container.querySelector('[data-recovery-terminal="undone"]') !== null,
-      "已撤销后消息里应留下可展开的终态摘要");
-    const summary = container.querySelector('[data-recovery-terminal="undone"]');
-    expect(summary!.textContent).toContain("已撤销");
-    expect(summary!.textContent).toContain("展开");
+    if (hasOwner) {
+      await until(() => container.querySelector('[data-recovery-terminal="undone"]') !== null,
+        '原任务仍保留可展开撤销记录');
+    } else {
+      await until(() => getWpsExecutionStatusMock.mock.calls.length > 0, '查询旧执行');
+      expect(container.querySelector('[data-recovery-terminal="undone"]')).toBeNull();
+    }
 
     // 固定区域**没有**可点的恢复卡：主视图不是它，主按钮也不承接核对/继续。
     expect(container.querySelector(".wps-write-recovery:not(.is-terminal)")).toBeNull();
@@ -5204,9 +5302,10 @@ describe("WPS 写入耐久恢复（CAP-03）", () => {
     await submit(textarea);
     await until(() => textOf(container).includes("这是一句普通回复"), "普通回复应显示");
     // 旧卡仍在（消息里、可展开），但没有被重新摆回固定区域。
-    expect(container.querySelectorAll('[data-recovery-terminal="undone"]').length).toBeGreaterThan(0);
+    expect(container.querySelectorAll('[data-recovery-terminal="undone"]').length).toBe(hasOwner ? 1 : 0);
     expect(container.querySelector(".wps-write-recovery:not(.is-terminal)")).toBeNull();
     expect(findButton(container, RECOVERY_RESUME)).toBeNull();
+    expect(container.querySelector(".composer-pending")).toBeNull();
     // 一条账本、一个恢复材料都不许删：发现是只读的，终态只是"退出固定区域"。
     expect(f.writes).toEqual([]);
     expect(backendRecovery().ids()).toContain(resumeOperationId);
@@ -6044,7 +6143,7 @@ describe("WPS 写入耐久恢复（CAP-03）", () => {
    * 判据在账本（`review_state`）与发现（`kind: "review"`）：重开只**核验已有结果**，
    * 走 `adoptCompleted` —— 那条路上没有 `prepare`/`execute`，物理上不会重跑计划。
    */
-  it("执行完成但没处理审阅 → 重开窗格后审阅入口回来，且一格都不再写", async () => {
+  it.each(['confirm','discard','changed'] as const)("执行完成但没处理审阅 → 重开窗格后审阅入口回来，且一格都不再写（%s）", async outcome => {
     const f = resumeHost();
     // 三步真的写完并回读（"待审阅"就是这么来的，不是凭 status 猜的）。
     await executeWpsPlan(f.application, f.prepared, undefined, undefined, undefined,
@@ -6090,6 +6189,26 @@ describe("WPS 写入耐久恢复（CAP-03）", () => {
     expect(completeWpsActionMock).not.toHaveBeenCalled();
     expect(finishWpsExecutionMock).not.toHaveBeenCalled();
     expect(claimWpsExecutionResumeMock).not.toHaveBeenCalled();
+
+    if (outcome === 'changed') {
+      f.cells.set('Target!A1', '用户后续修改');
+      await click(findButton(container, '放弃全部变更'));
+      await until(() => textOf(container).includes('未能放弃本次变更'), '后续修改必须阻止恢复');
+      expect([1,2,3].map(i => f.cells.get(`Target!A${i}`))).toEqual(['用户后续修改',20,30]);
+      expect(f.writes).toEqual([]);
+      expect(sendExecutionReview).not.toHaveBeenCalled();
+      expect(findButton(container, '放弃全部变更')).not.toBeNull();
+      return;
+    }
+    if (outcome === 'discard') {
+      await click(findButton(container, '放弃全部变更'));
+      await until(() => vi.mocked(sendExecutionReview).mock.calls.some(call => call[0] === 'wps' && call[1] === resumeOperationId && call[2] === 'discarded'), '重开后放弃应恢复并记录决定：'+textOf(container));
+      expect([1,2,3].map(i => f.cells.get(`Target!A${i}`))).toEqual(['old1','old2','old3']);
+      expect(f.writes.length).toBeGreaterThan(0);
+      expect(startWpsActionMock).not.toHaveBeenCalled();
+      expect(finishWpsExecutionMock).not.toHaveBeenCalled();
+      return;
+    }
 
     // 「确认全部变更」只接受已有结果：不回写、不重跑，只把决定落进账本。
     await click(findButton(container, "确认全部变更"));
@@ -6212,14 +6331,14 @@ describe("WPS 写入耐久恢复（CAP-03）", () => {
   });
 
   it("已完成任务连续重开两次仅查询，不认领、补记或写入", async () => {
-    const {container,host}=await mountRecoveryCard({state:{status:"completed",nextActionIndex:1,totalActions:1}});
-    // 已完成 = 收尾终态：退出可点的恢复卡，只剩一条只读终态摘要（没有核对/补记/清除按钮）。
+    const {container,host}=await mountRecoveryCard({state:{status:"completed",nextActionIndex:1,totalActions:1},expectNoRecord:true});
+    // 已完成 = 收尾终态：退出可点的恢复卡，无所属消息时不向当前对话插入终态摘要（没有核对/补记/清除按钮）。
     expect(container.querySelector(".wps-write-recovery:not(.is-terminal)")).toBeNull();
-    expect(container.querySelector('[data-recovery-terminal="settled"]')).not.toBeNull();
+    expect(container.querySelector('[data-recovery-terminal="settled"]')).toBeNull();
     expect(recoveryButtons(container)).toEqual([]);
-    // 无所属消息时，终态摘要**只出现在消息流里一次**，固定区域（dock）一个像素都不画。
+    // 无所属消息时，终态摘要**不出现在当前消息流**，固定区域（dock）一个像素都不画。
     const terminalInStream = container.querySelectorAll("main.message-stream [data-recovery-terminal]");
-    expect(terminalInStream.length).toBe(1);
+    expect(terminalInStream.length).toBe(0);
     expect(container.querySelector(".composer-action-dock [data-recovery-terminal]")).toBeNull();
     expect(container.querySelectorAll(".composer-action-dock-chip").length).toBe(0);
     unmountMounted(container);
@@ -6227,10 +6346,10 @@ describe("WPS 写入耐久恢复（CAP-03）", () => {
     await until(()=>getWpsExecutionStatusMock.mock.calls.length===2,"second mount queries persisted index");
     await until(()=>!textOf(reopened.container).includes("正在查询服务端写入现场"),"second query settles");
     expect(reopened.container.querySelector(".wps-write-recovery:not(.is-terminal)")).toBeNull();
-    expect(reopened.container.querySelector('[data-recovery-terminal="settled"]')).not.toBeNull();
+    expect(reopened.container.querySelector('[data-recovery-terminal="settled"]')).toBeNull();
     expect(recoveryButtons(reopened.container)).toEqual([]);
-    // 重开（重复发现）不重复追加：终态摘要仍只在消息流出现一次。
-    expect(reopened.container.querySelectorAll("main.message-stream [data-recovery-terminal]").length).toBe(1);
+    // 重开（重复发现）不重复追加：终态摘要仍不注入当前消息流。
+    expect(reopened.container.querySelectorAll("main.message-stream [data-recovery-terminal]").length).toBe(0);
     expect(reopened.container.querySelector(".composer-action-dock [data-recovery-terminal]")).toBeNull();
     expect(host.writes()).toBe(0);
     for(const mutation of [claimWpsExecutionResumeMock,reconcileWpsActionReceiptMock,
@@ -6240,10 +6359,10 @@ describe("WPS 写入耐久恢复（CAP-03）", () => {
   });
 
   it("恢复记录收尾退出 dock 后，新任务进入待审阅仍给确认/放弃（终态退出不误伤审阅入口）", async () => {
-    // 先有：一条已完成的恢复记录（settled 终态，退出固定区域，只留消息流摘要）。
-    const {container} = await mountRecoveryCard({state:{status:"completed",nextActionIndex:1,totalActions:1}});
+    // 先有：一条已完成的恢复记录（settled 终态，退出固定区域，不注入当前消息流）。
+    const {container} = await mountRecoveryCard({state:{status:"completed",nextActionIndex:1,totalActions:1},expectNoRecord:true});
     expect(container.querySelector(".composer-action-dock [data-recovery-terminal]")).toBeNull();
-    expect(container.querySelector("main.message-stream [data-recovery-terminal]")).not.toBeNull();
+    expect(container.querySelector("main.message-stream [data-recovery-terminal]")).toBeNull();
 
     // 再发起一个新任务，执行到待审阅阶段。
     const writePlan = {
@@ -6262,8 +6381,8 @@ describe("WPS 写入耐久恢复（CAP-03）", () => {
     // 待审阅的确认/放弃入口仍在 —— 恢复记录的终态退出没有把它一起清掉。
     expect(findButton(container, "确认全部变更")).not.toBeNull();
     expect(findButton(container, "放弃全部变更")).not.toBeNull();
-    // 恢复终态摘要仍只在消息流里，没有因为新任务被重新摆回固定区域。
-    expect(container.querySelectorAll("main.message-stream [data-recovery-terminal]").length).toBe(1);
+    // 无归属的恢复终态仍不注入消息流，没有因为新任务被重新摆回固定区域。
+    expect(container.querySelectorAll("main.message-stream [data-recovery-terminal]").length).toBe(0);
     expect(container.querySelector(".composer-action-dock [data-recovery-terminal]")).toBeNull();
   });
 
@@ -9339,7 +9458,16 @@ describe("literal range edit without a source read", () => {
     const picker=findButton(review as HTMLElement, 'Sheet2')!;
     await click(picker);
     await until(()=>review.getAttribute('aria-busy') === 'false','切换完成');
-    expect(stageWpsBeforeComparison).toHaveBeenLastCalledWith(expect.anything(),expect.anything(),expect.anything(),'Sheet2');
+    expect(stageWpsBeforeComparison).toHaveBeenCalledTimes(1);
+    expect(host.writes()).toBe(2);
+    const copiesCreated = vi.mocked(stageWpsBeforeComparison).mock.calls.length;
+    await click(findButton(container,'退出双视图'));
+    await until(()=>findButton(container,'双视图对比') !== null,'退出只收起副本');
+    await click(findButton(container,'双视图对比'));
+    await until(()=>review.getAttribute('aria-busy') === 'false','复用副本');
+    await click(findButton(review as HTMLElement, 'Sheet1'));
+    await until(()=>review.getAttribute('aria-busy') === 'false','回到首张副本');
+    expect(stageWpsBeforeComparison).toHaveBeenCalledTimes(copiesCreated);
     expect(host.writes()).toBe(2);
     await click(findButton(container,"确认全部变更"));
     await until(()=>container.querySelector('.result-review-composer') === null,"确认后退出审阅");

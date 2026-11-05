@@ -123,16 +123,19 @@ export class ExcelReviewLayoutVersionError extends Error {
   }
 }
 
-async function reviewLayoutRequest(path: "prepare" | "arrange" | "measure" | "close", body: ExcelReviewCopyCloseRequest | ExcelReviewLayoutPrepareRequest | Pick<ExcelReviewLayoutTicket, 'token'>): Promise<unknown> {
+async function reviewLayoutRequest(path: "prepare" | "arrange" | "measure" | "close" | "suspend" | "resume" | "select-sheet", body: ExcelReviewCopyCloseRequest | ExcelReviewLayoutPrepareRequest | Pick<ExcelReviewLayoutTicket, 'token'>): Promise<unknown> {
   const endpoint = new URL(API_BASE_URL);
   if (!['localhost', '127.0.0.1', '[::1]'].includes(endpoint.hostname) || !['http:', 'https:'].includes(endpoint.protocol)) {
     throw new Error('自动窗口排列仅能连接本机服务，请手动并排查看。');
   }
   const response = await fetch(`${API_BASE_URL}/api/office/review-layout/${path}`, {
-    method: 'POST', headers: {'Content-Type': 'application/json'}, body: JSON.stringify(body),
+    method: 'POST', headers: {'Content-Type': 'application/json'}, body: JSON.stringify('copySheetName' in body ? {...body, copyIdentityVersion: 2} : body),
     signal: AbortSignal.timeout(capabilities.excelWindowLayout.requestTimeoutMs), redirect: 'error'
   });
-  if (!response.ok) throw new Error('自动窗口排列未完成，请重启新版本地服务或手动并排查看。');
+  if (!response.ok) {
+    if (response.status === 404 || response.status === 422) throw new Error('本机服务版本不匹配，请重启新版 Excel Bro 本机服务后再试；对比副本已保留。');
+    throw new Error('未能核实或调整本次对比窗口，副本已保留；请核对原工作簿与对比窗口后再试。');
+  }
   return response.json();
 }
 export async function measureExcelReviewPane(request: ExcelReviewLayoutPrepareRequest): Promise<ExcelReviewPaneMeasurement> {
@@ -164,6 +167,9 @@ export async function prepareExcelReviewLayout(request: ExcelReviewLayoutPrepare
 export async function arrangeExcelReviewLayout(ticket: ExcelReviewLayoutTicket): Promise<ExcelReviewLayoutResult> {
   if (ticket.layoutVersion !== 3) throw new ExcelReviewLayoutVersionError();
   const value = await reviewLayoutRequest('arrange', {token: ticket.token});
+  return validateReviewLayout(value);
+}
+function validateReviewLayout(value: unknown): ExcelReviewLayoutResult {
   if (value && typeof value === 'object' && (!('layoutVersion' in value) || value.layoutVersion !== 3)) throw new ExcelReviewLayoutVersionError();
   if (!value || typeof value !== 'object' || Object.keys(value).length !== 5 ||
       !('status' in value) || value.status !== 'arranged' ||
@@ -171,6 +177,23 @@ export async function arrangeExcelReviewLayout(ticket: ExcelReviewLayoutTicket):
       !('originalSide' in value) || value.originalSide !== 'right' ||
       !('synchronousScrolling' in value) || typeof value.synchronousScrolling !== 'string' || !['enabled', 'different_instance', 'unavailable'].includes(value.synchronousScrolling)) throw new Error('窗口排列结果未核实，请手动并排查看。');
   return value as ExcelReviewLayoutResult;
+}
+export async function setExcelReviewCopyViewing(request: ExcelReviewLayoutPrepareRequest, viewing: boolean) {
+  const value = await reviewLayoutRequest(viewing ? 'resume' : 'suspend', {
+    workbookPathHash: request.workbookPathHash, worksheetNameHash: request.worksheetNameHash, copySheetName: request.copySheetName
+  });
+  if (viewing) return validateReviewLayout(value);
+  if (!value || typeof value !== 'object' || Object.keys(value).length !== 2 ||
+      !('status' in value) || value.status !== 'suspended' || !('copyRetained' in value) || value.copyRetained !== true)
+    throw new Error('未能核实比对窗口已收起，副本仍保留。');
+  return value as import('./contracts').ExcelReviewCopySuspendResult;
+}
+export async function selectExcelReviewCopySheet(request: ExcelReviewLayoutPrepareRequest): Promise<import('./contracts').ExcelReviewCopySelectResult> {
+  const value = await reviewLayoutRequest('select-sheet', {workbookPathHash: request.workbookPathHash,
+    worksheetNameHash: request.worksheetNameHash, copySheetName: request.copySheetName});
+  if (!value || typeof value !== 'object' || Object.keys(value).length !== 1 || !('status' in value) || value.status !== 'selected')
+    throw new Error('未能核实副本已切换到对应子表。');
+  return {status: 'selected'};
 }
 const CLOSE_STATUSES: readonly ExcelReviewCopyCloseStatus[] =
   ['closed', 'already_closed', 'close_unconfirmed', 'user_saved', 'identity_lost', 'ambiguous', 'unsupported', 'failed'];

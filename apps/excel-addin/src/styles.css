@@ -264,17 +264,6 @@ textarea:focus-visible {
   font-size: var(--font-size-subtitle);
 }
 
-.tool-drawer-header > button.drawer-text-action,
-.tool-dialog-title > button.drawer-text-action {
-  width: auto;
-  height: 25px;
-  flex: 0 0 auto;
-  padding: 0 10px;
-  white-space: nowrap;
-  font-size: var(--font-size-caption);
-  cursor: pointer;
-}
-
 .tool-empty {
   display: grid;
   align-content: center;
@@ -2323,6 +2312,15 @@ textarea:focus-visible {
     var(--color-background)
   );
   padding: 12px;
+  cursor: pointer;
+  transition: border-color 0.15s ease, background 0.15s ease;
+}
+.settings-first-run:hover {
+  border-color: var(--color-brand-text);
+}
+.settings-first-run:focus-visible {
+  outline: 2px solid var(--color-brand-text);
+  outline-offset: 1px;
 }
 
 .settings-first-run-icon {
@@ -2633,11 +2631,14 @@ textarea:focus-visible {
 }
 
 .connection-editor > div:first-child button {
-  display: grid;
-  width: 24px;
-  height: 24px;
-  place-items: center;
-  padding: 0;
+  border: 1px solid var(--color-border-strong);
+  border-radius: var(--radius-md);
+  corner-shape: squircle;
+  background: var(--color-background);
+  color: var(--color-text-secondary);
+  padding: 4px 9px;
+  font-size: var(--font-size-caption);
+  cursor: pointer;
 }
 
 .connection-editor label {
@@ -2649,6 +2650,13 @@ textarea:focus-visible {
   color: var(--color-text-secondary);
   font-size: var(--font-size-caption);
   font-weight: 700;
+}
+
+.model-protocol-hint {
+  color: var(--color-text-secondary);
+  font-size: var(--font-size-caption);
+  font-weight: 400;
+  line-height: 1.5;
 }
 
 .connection-editor input:not([type="checkbox"]) {
@@ -5213,7 +5221,22 @@ textarea:focus-visible {
   min-width: 0;
   color: var(--color-text-primary);
   font-size: var(--font-size-caption);
-  line-height: 1.4;
+  line-height: 1.55;
+}
+
+/* Status glyphs keep their centre while pulsing; only their opacity changes. */
+.task-progress-heading .activity-pulse {
+  flex: 0 0 auto;
+  height: 1.55em;
+}
+
+.task-progress-heading .activity-pulse i {
+  animation-name: task-progress-pulse;
+}
+
+@keyframes task-progress-pulse {
+  0%, 100% { opacity: 0.25; }
+  50% { opacity: 1; }
 }
 
 .task-progress-overall {
@@ -5266,6 +5289,18 @@ textarea:focus-visible {
   flex: 0 0 auto;
   align-items: center;
   gap: 6px;
+}
+
+/* The standalone stop button has a top margin; an inline status action must not. */
+.task-progress-actions > button {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  box-sizing: border-box;
+  min-height: 30px;
+  margin: 0;
+  font-family: inherit;
+  line-height: 1.55;
 }
 
 .task-progress-toggle {
@@ -5583,7 +5618,7 @@ textarea:focus-visible {
 
 @media (max-width: 420px) {
   .task-progress-header {
-    align-items: flex-start;
+    align-items: center;
   }
 
   .task-progress-heading {
@@ -6265,8 +6300,9 @@ textarea:focus-visible {
   gap: 7px;
   margin-bottom: 3px;
   border: 1px solid var(--color-border);
+  /* Same radius and corner shape as the recovery/history utility buttons. */
   border-radius: var(--radius-md);
-  corner-shape: squircle;
+  corner-shape: round;
   background: var(--color-surface);
   color: var(--color-text-primary);
   padding: 4px 9px;
@@ -6395,7 +6431,8 @@ textarea:focus-visible {
   z-index: 40;
   display: grid;
   grid-template-rows: minmax(0, 1fr);
-  background: var(--color-background, #ffffff);
+  min-width: 0;
+  min-height: 0;
 }
 
 /* 层里的面板不再是"浮在输入框上方的一张卡"，而是这一层的唯一内容：撑满，内部滚。 */
@@ -6404,7 +6441,11 @@ textarea:focus-visible {
   right: auto;
   bottom: auto;
   left: auto;
+  height: 100%;
+  min-height: 0;
+  min-width: 0;
   max-height: 100%;
+  box-sizing: border-box;
 }
 
 
@@ -11144,4 +11185,45 @@ button.selected > .sheet-checkbox {
 .task-progress-jump:hover,
 .task-progress-inline-action:hover {
   text-decoration: underline;
+}
+
+/* Scope selection has one scroll owner on both hosts. The header and action
+   footer stay in the pane even with a tall composer or a long sheet list. */
+.scope-layer .scope-popover-scroll {
+  display: block;
+  min-width: 0;
+  overscroll-behavior: contain;
+  scrollbar-gutter: stable;
+}
+.scope-layer .scope-popover-scroll > * + * {
+  margin-top: var(--scope-popover-block-gap);
+}
+.scope-layer .workbook-sheet-list,
+.scope-layer .wps-sheet-picker-options,
+.scope-layer .folder-file-list,
+.scope-layer .folder-sheet-list {
+  max-height: none;
+  overflow: visible;
+}
+.scope-layer .scope-popover-header {
+  padding-bottom: 10px;
+  border-bottom: 1px solid var(--color-border);
+}
+.scope-layer .scope-mode-list {
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+}
+.scope-layer .scope-mode-list > :not(button),
+.scope-layer .scope-mode-list > button:nth-of-type(n + 3) {
+  grid-column: 1 / -1;
+}
+.scope-layer .scope-mode-list > button {
+  min-width: 0;
+}
+@media (max-width: 380px) {
+  .scope-layer {
+    inset: 6px;
+  }
+  .scope-layer .scope-mode-list {
+    grid-template-columns: minmax(0, 1fr);
+  }
 }

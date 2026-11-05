@@ -45,7 +45,14 @@ export interface ExcelReviewLayoutPrepareRequest {
   workbookPathHash: string;
   worksheetNameHash: string;
   copySheetName: string;
+  /** Wire name retained for compatibility: this is the internal nonce, not the visible tab label. */
+  copyIdentityVersion?: 1 | 2;
 }
+export interface ExcelReviewCopySuspendResult {
+  status: 'suspended';
+  copyRetained: true;
+}
+export interface ExcelReviewCopySelectResult { status: 'selected' }
 export interface ExcelReviewLayoutTicket { token: string; layoutVersion: 3 }
 export interface ExcelReviewPaneMeasurement {
   /** 原表窗口内容区宽度（Win32 client rect；诊断/兼容用，不用于计算 AI 比例）。 */
@@ -70,6 +77,7 @@ export interface ExcelReviewCopyCloseRequest {
   workbookPathHash: string;
   worksheetNameHash: string;
   copySheetName: string;
+  copyIdentityVersion?: 1 | 2;
 }
 export type ExcelReviewCopyCloseStatus =
   | "closed" | "already_closed" | "close_unconfirmed" | "user_saved"
@@ -952,7 +960,8 @@ export interface ModelSettings {
 }
 
 export type ModelConnectionProtocol = "openai_compatible" | "anthropic";
-export type ModelConnectionPurpose = "agent" | "formula";
+/** Legacy purpose values are accepted only for compatibility with older servers. */
+export type ModelConnectionPurpose = "connection" | "agent" | "formula";
 
 export interface ManagedModelConnection {
   protocol?: ModelConnectionProtocol;
@@ -1006,7 +1015,7 @@ export function assertTestModelConnectionResponse(
   }
   const result = value as Partial<TestModelConnectionResponse>;
   if (result.ok !== true || typeof result.message !== "string" ||
-      (result.testedFor !== undefined && result.testedFor !== "agent" && result.testedFor !== "formula")) {
+      (result.testedFor !== undefined && result.testedFor !== "connection" && result.testedFor !== "agent" && result.testedFor !== "formula")) {
     throw new Error("服务返回的连接测试结果缺少必要字段");
   }
 }

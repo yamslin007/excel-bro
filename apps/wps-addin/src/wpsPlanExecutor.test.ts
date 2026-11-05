@@ -14,6 +14,7 @@ import {
   WPS_SUPPORTED_ACTION_KEYS,
   executeWpsPlan,
   latestWpsUndo,
+  adoptWpsUndoRecord,
   inspectWpsConfirmedResult,
   inspectWpsUndoRecord,
   matrixFingerprintV2,
@@ -188,6 +189,20 @@ describe("WPS guarded plan executor", () => {
     target.application.Version = "12.0";
     const record = await executeWpsPlan(target.application, prepared);
     expect(record.state).toBe("verified");
+    expect(target.values()).toEqual([["新值"]]);
+  });
+
+  it("水合旧恢复材料不越过另一任务，更新已有材料也保留原栈位置", async () => {
+    const target = host([["旧值"]]);
+    const record = await executeWpsPlan(target.application, prepareWpsPlan(target.application, [1], plan([
+      { type: "writeValues", sheet: "明细", range: "A1", values: [["新值"]] }
+    ])));
+    const older = { ...record, executionId: 'older-execution', createdAt: '2020-01-01T00:00:00.000Z' };
+    adoptWpsUndoRecord(target.application, older);
+    expect(latestWpsUndo(target.application)?.executionId).toBe(record.executionId);
+    adoptWpsUndoRecord(target.application, { ...older, error: 'refreshed material' });
+    expect(latestWpsUndo(target.application)?.executionId).toBe(record.executionId);
+    expect(target.storedRecords()).toHaveLength(2);
     expect(target.values()).toEqual([["新值"]]);
   });
 

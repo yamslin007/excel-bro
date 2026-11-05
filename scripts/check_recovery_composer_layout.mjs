@@ -158,7 +158,7 @@ const longFacts = {
 
 function Shell({ id, children, tall }) {
   return (
-    <div className="chat-shell" style={{ display: 'flex', flexDirection: 'column', height: '100vh' }}>
+    <div className={"chat-shell" + (new URLSearchParams(location.search).get("host") === "wps" ? " wps-chat-shell" : "")} style={{ display: 'flex', flexDirection: 'column', height: '100vh' }}>
       <section className="message-stream" style={{ flex: '1 1 auto', overflowY: 'auto', padding: '12px' }}>
         <div className="message-row system">
           <div className="message-content"><p className="message-text">{id}</p></div>
@@ -176,8 +176,9 @@ function Shell({ id, children, tall }) {
 function Harness() {
   const mode = new URLSearchParams(location.search).get("pass") ?? "reconcile";
   if (mode.startsWith('review')) return <Shell id={mode}>
-    <ResultReviewBar inComposer title="三处独立公式写入" state={{
+    <ResultReviewBar inComposer paneNeedsResize title="三处独立公式写入" state={{
       phase: 'reviewing', key: 'layout', executionId: 'layout', pending: false, comparing: true,
+      comparisonHelp: {scope:'执行前静态快照；公式冻结，复杂对象不作为历史依据。',layout:'可手动排列窗口。'},
       comparisonSheets: Array.from({length:8}, (_,i) => '华东区域销售数据季度汇总表' + (i + 1)),
       notice: mode === 'review-long' ? '核对失败，请返回原工作簿后重试。'.repeat(40) : null
     }} onComparisonSheet={() => {}} onCompare={() => {}} onExitComparison={() => {}} onConfirm={() => {}} onDiscard={() => {}} />
@@ -236,7 +237,10 @@ const bundled = await build({
 const cssFiles = [
   "apps/excel-addin/src/styles.css",
   "apps/excel-addin/src/components/resultReviewComposer.css",
-  "apps/excel-addin/src/components/recoveryComposer.css"
+  "apps/excel-addin/src/components/recoveryComposer.css",
+  ...(process.env.PROBE_HOST === "wps" ? ["apps/wps-addin/src/styles.css"] : []),
+  "apps/excel-addin/src/appearance.css",
+  "apps/excel-addin/src/conversation.css"
 ];
 const css = (
   await Promise.all(cssFiles.map((relative) => readFile(path.join(root, relative), "utf8")))
@@ -253,7 +257,7 @@ const pageHtml = `<!doctype html><meta charset="utf-8">
 const probePath = path.join(probeDir, "recovery_composer_layout_probe.html");
 writeFileSync(probePath, pageHtml, "utf8");
 const probeUrl = `file:///${probePath.replaceAll("\\", "/")}`;
-const probeUrlFor = (pass) => `${probeUrl}?pass=${pass}`;
+const probeUrlFor = (pass) => `${probeUrl}?pass=${pass}&host=${process.env.PROBE_HOST ?? "excel"}`;
 
 const browserPath = findBrowser();
 const port = await freePort();

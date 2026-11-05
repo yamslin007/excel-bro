@@ -53,6 +53,16 @@ function sampleLog(): ActivityLog {
 }
 
 describe("TaskProgressTimeline", () => {
+  it("keeps an explicit question compact without hiding pause or recovery controls", () => {
+    const log = { ...sampleLog(), outcome: "awaiting_input" as const };
+    const view = render(<TaskProgressTimeline log={log} awaitingAnswer />);
+    expect(screen.getByRole("button", { name: "查看过程" }).getAttribute("aria-expanded")).toBe("false");
+    expect(view.container.querySelector('.task-progress-heading strong')?.textContent).toContain("等待你的回答");
+    fireEvent.click(screen.getByRole("button", { name: "查看过程" }));
+    expect(screen.getByText("read_range")).toBeTruthy();
+    view.rerender(<TaskProgressTimeline log={log} awaitingAnswer />);
+    expect(screen.getByRole("button", { name: "收起" }).getAttribute("aria-expanded")).toBe("true");
+  });
   it("freezes the entire stopped segment even while backend status is unknown", () => {
     vi.useFakeTimers();
     try {

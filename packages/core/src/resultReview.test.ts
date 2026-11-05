@@ -27,6 +27,141 @@ it('accepts a positive host no-start proof, while an ordinary execution error re
     expect(operations.execute).toHaveBeenCalledTimes(1);
   }
 });
+
+it('退出只收起，切表再回来复用原副本，确认成功才关闭全部副本', async () => {
+  const {review, operations} = setup();
+  operations.comparisonSheets = () => ['A','B'];
+  operations.showBefore = vi.fn(async (_before, _receipt, sheet) => `copy-${sheet}`);
+  operations.activateComparison = vi.fn(async () => {});
+  operations.suspendComparison = vi.fn(async () => null);
+  await review.start('r', operations);
+  await review.compare('r','A');
+  expect(await review.exitComparison('r')).toBe(true);
+  expect(review.getComparisonCopy()).toBeUndefined();
+  expect(operations.closeBefore).not.toHaveBeenCalled();
+  await review.compare('r','A');
+  await review.compare('r','B');
+  await review.compare('r','A');
+  expect(operations.showBefore).toHaveBeenCalledTimes(2);
+  expect(review.getComparisonCopy()).toBe('copy-A');
+  expect(await review.confirm('r')).toBe(true);
+  expect(operations.closeBefore).toHaveBeenCalledWith('copy-A');
+  expect(operations.closeBefore).toHaveBeenCalledWith('copy-B');
+  expect(operations.execute).toHaveBeenCalledTimes(1);
+});
+
+it('多子表共用一个副本，切表不退出或重新排列；持久恢复后仍只清理一次', async () => {
+  const {review, operations, receipt} = setup();
+  operations.comparisonSheets = () => ['A', 'B', 'C'];
+  operations.switchComparison = vi.fn(async () => true);
+  operations.suspendComparison = vi.fn(async () => null);
+  operations.activateComparison = vi.fn(async () => {});
+  operations.saveComparisons = vi.fn(async () => {});
+  await review.start('r', operations);
+  await review.compare('r', 'A');
+  const frames: boolean[] = [];
+  const unsubscribe = review.subscribe(() => frames.push(review.getSnapshot().comparing));
+  await review.compare('r', 'C'); await review.compare('r', 'A');
+  expect(frames.every(Boolean)).toBe(true);
+  unsubscribe();
+  expect(operations.showBefore).toHaveBeenCalledTimes(1);
+  expect(operations.activateComparison).toHaveBeenCalledTimes(1);
+  expect(operations.suspendComparison).not.toHaveBeenCalled();
+  expect(operations.saveComparisons).toHaveBeenCalledTimes(1);
+  await review.exitComparison('r'); await review.compare('r', 'B');
+  expect(operations.closeBefore).not.toHaveBeenCalled();
+  expect(operations.showBefore).toHaveBeenCalledTimes(1);
+  const restored = setup().review;
+  operations.loadComparisons = async () => [['A', 'copy']];
+  await restored.adoptCompleted('restored', 'before', receipt, operations);
+  expect(await restored.compare('restored', 'C')).toBe(true);
+  expect(operations.showBefore).toHaveBeenCalledTimes(1);
+  expect(await restored.confirm('restored')).toBe(true);
+  expect(operations.closeBefore).toHaveBeenCalledTimes(1);
+  expect(operations.execute).toHaveBeenCalledTimes(1);
+});
+
+it('多子表切换失败保留副本与审阅，不新建副本或重复执行', async () => {
+  const {review, operations} = setup();
+  operations.comparisonSheets = () => ['A', 'C'];
+  operations.suspendComparison = vi.fn(async () => null);
+  operations.switchComparison = vi.fn(async () => {throw new Error('副本目标缺失');});
+  await review.start('r', operations); await review.compare('r', 'A');
+  expect(await review.compare('r', 'C')).toBe(false);
+  expect(review.getSnapshot()).toMatchObject({phase: 'reviewing', comparisonSheet: 'A', notice: '副本目标缺失'});
+  expect(review.getComparisonCopy()).toBe('copy');
+  expect(operations.showBefore).toHaveBeenCalledTimes(1);
+  expect(operations.closeBefore).not.toHaveBeenCalled();
+  expect(operations.execute).toHaveBeenCalledTimes(1);
+});
+
+it('旧逐表副本升级为一份多子表副本，旧句柄不丢失且只在决定成功后清理', async () => {
+  const {review, operations, receipt} = setup();
+  operations.comparisonSheets = () => ['A','B','C'];
+  operations.loadComparisons = async () => [['A','legacy-A'], ['B','legacy-B']];
+  operations.suspendComparison = vi.fn(async () => null);
+  operations.switchComparison = vi.fn(async copy => copy === 'copy');
+  operations.saveComparisons = vi.fn(async () => {});
+  await review.adoptCompleted('r', 'before', receipt, operations);
+  await review.compare('r', 'A'); await review.compare('r', 'C');
+  expect(operations.showBefore).toHaveBeenCalledTimes(1);
+  expect(operations.closeBefore).not.toHaveBeenCalled();
+  expect(operations.saveComparisons).toHaveBeenCalledWith(receipt, expect.arrayContaining([
+    ['A','copy'], ['B','legacy-B'], [expect.stringMatching(/^__legacy__:/),'legacy-A']
+  ]));
+  await review.confirm('r');
+  expect(operations.closeBefore).toHaveBeenCalledTimes(3);
+  expect(operations.closeBefore).toHaveBeenCalledWith('legacy-A');
+  expect(operations.closeBefore).toHaveBeenCalledWith('legacy-B');
+  expect(operations.closeBefore).toHaveBeenCalledWith('copy');
+  expect(operations.execute).not.toHaveBeenCalled();
+});
+
+it('恢复或审阅落账失败保留副本；重试落账不重复恢复，成功才清理', async () => {
+  const {review, operations} = setup();
+  operations.suspendComparison = vi.fn(async () => null);
+  const restore = vi.fn(async () => {}), settle = vi.fn(async () => {});
+  operations.restore = restore; operations.settle = settle;
+  await review.start('r',operations); await review.compare('r');
+  restore.mockRejectedValueOnce(new Error('现场变化'));
+  expect(await review.discard('r')).toBe(false);
+  expect(operations.closeBefore).not.toHaveBeenCalled();
+  settle.mockRejectedValueOnce(new Error('离线'));
+  await review.discard('r');
+  expect(operations.closeBefore).not.toHaveBeenCalled();
+  expect(await review.retryDecision('r')).toBe(true);
+  expect(restore).toHaveBeenCalledTimes(2);
+  expect(operations.closeBefore).toHaveBeenCalledTimes(1);
+});
+
+it('重开审阅接回所有已保留副本，不重建或执行；未查看的副本也在确认后清理', async () => {
+  const {review, operations, receipt} = setup();
+  operations.comparisonSheets = () => ['A','B'];
+  operations.suspendComparison = async () => null;
+  operations.activateComparison = vi.fn(async () => {});
+  operations.loadComparisons = async () => [['A','retained-A'], ['B','retained-B']];
+  operations.saveComparisons = vi.fn(async () => {});
+  await review.adoptCompleted('restored','before',receipt,operations);
+  expect(await review.compare('restored','B')).toBe(true);
+  expect(operations.activateComparison).toHaveBeenCalledWith('retained-B');
+  expect(operations.showBefore).not.toHaveBeenCalled();
+  expect(operations.execute).not.toHaveBeenCalled();
+  await review.confirm('restored');
+  expect(operations.closeBefore).toHaveBeenCalledWith('retained-A');
+  expect(operations.closeBefore).toHaveBeenCalledWith('retained-B');
+  expect(operations.saveComparisons).toHaveBeenLastCalledWith(receipt, []);
+});
+
+it('旧副本身份读不到只阻止重新比对，不抹掉审阅和放弃入口', async () => {
+  const {review, operations, receipt} = setup();
+  operations.loadComparisons = async () => { throw new Error('旧副本身份无法核实'); };
+  await review.adoptCompleted('restored','before',receipt,operations);
+  expect(review.getSnapshot().phase).toBe('reviewing');
+  expect(await review.compare('restored')).toBe(false);
+  expect(operations.showBefore).not.toHaveBeenCalled();
+  expect(await review.discard('restored')).toBe(true);
+  expect(operations.restore).toHaveBeenCalledTimes(1);
+});
 describe('标记清理失败是可重试状态，不是业务失败', () => {
   it('刷新后新原型方法可处理保留状态的旧实例，安全关闭原副本', async () => {
     const {review, operations} = setup();
@@ -538,4 +673,134 @@ describe('adoptCompleted 的恢复路径（刷新后重建审阅）', () => {
       })
     ).toBe(true);
   });
+});
+
+it('exposes only the active comparison to pane sizing, releasing it on exit and settlement', async () => {
+  const {review, operations} = setup();
+  expect(review.getComparisonCopy()).toBeUndefined();
+  await review.start('r', operations);
+  expect(review.getComparisonCopy()).toBeUndefined();
+  await review.compare('r');
+  expect(review.getComparisonCopy()).toBe('copy');
+  await review.exitComparison('r');
+  expect(review.getComparisonCopy()).toBeUndefined();
+  await review.compare('r');
+  expect(review.getComparisonCopy()).toBe('copy');
+  await review.confirm('r');
+  expect(review.getComparisonCopy()).toBeUndefined();
+  expect(operations.execute).toHaveBeenCalledTimes(1);
+});
+
+describe('展示副本清理失败：按真实副本身份去重，不冒充恢复失败', () => {
+  function multiCopySetup() {
+    const built = setup();
+    built.operations.comparisonSheets = () => ['A', 'B'];
+    built.operations.showBefore = vi.fn(async (_before, _receipt, sheet) => `copy-${sheet}`);
+    built.operations.suspendComparison = vi.fn(async () => null);
+    built.operations.activateComparison = vi.fn(async () => {});
+    built.operations.saveComparisons = vi.fn(async () => {});
+    // 两份不同副本、同一句错误文本。副本身份由宿主给出（真实 nonce），不是错误文本。
+    built.operations.copyIdentity = (copy) => `session-1:${copy}`;
+    built.operations.closeBefore = vi.fn(async () => '窗口仍在');
+    return built;
+  }
+
+  it('相同错误文本来自两份副本 ⇒ 仍算两份，提示只出现一次', async () => {
+    const { review, operations } = multiCopySetup();
+    await review.start('r', operations);
+    await review.compare('r', 'A');
+    await review.compare('r', 'B');
+    expect(await review.confirm('r')).toBe(true);
+    const snapshot = review.getSnapshot();
+    expect(snapshot.phase).toBe('confirmed');
+    expect(snapshot.copyCleanup?.count).toBe(2);
+    expect(snapshot.copyCleanup?.issues.map((issue) => issue.identity)).toEqual([
+      'session-1:copy-A', 'session-1:copy-B'
+    ]);
+    expect(snapshot.copyCleanup?.headline).toContain('展示副本未清理');
+    expect(snapshot.notice).toContain('窗口仍在（2 份）');
+    expect(snapshot.notice?.match(/窗口仍在/g)).toHaveLength(1);
+    expect(snapshot.notice).not.toContain('恢复失败');
+  });
+
+  it('多个收尾入口重复触发也只更新同一份清单，不会越拼越长', async () => {
+    const { review, operations } = multiCopySetup();
+    await review.start('r', operations);
+    await review.compare('r', 'A');
+    await review.compare('r', 'B');
+    await review.confirm('r');
+    const first = review.getSnapshot().notice;
+    expect(await review.settleExternally('execution-1')).toBe(true);
+    expect(review.getSnapshot().copyCleanup?.count).toBe(2);
+    expect(review.getSnapshot().notice).toBe(first);
+    expect(review.getSnapshot().notice?.match(/窗口仍在/g)).toHaveLength(1);
+  });
+
+  it('副本真的关掉之后清掉清单，且不动其他提示', async () => {
+    const { review, operations } = multiCopySetup();
+    await review.start('r', operations);
+    await review.compare('r', 'A');
+    await review.compare('r', 'B');
+    await review.confirm('r');
+    vi.mocked(operations.closeBefore).mockResolvedValue(null);
+    expect(await review.settleExternally('execution-1')).toBe(true);
+    expect(review.getSnapshot().copyCleanup).toBeNull();
+    expect(review.getSnapshot().notice).toBeNull();
+  });
+
+  it('业务结论与副本清理分开：确认成功仍为 confirmed', async () => {
+    const { review, operations } = multiCopySetup();
+    await review.start('r', operations);
+    await review.compare('r', 'A');
+    expect(await review.confirm('r')).toBe(true);
+    expect(review.getSnapshot().phase).toBe('confirmed');
+    expect(operations.execute).toHaveBeenCalledTimes(1);
+  });
+});
+
+it('常规范围和布局帮助独立于操作错误，重试和切表不重放写入', async () => {
+  const {review,operations}=setup();
+  operations.comparisonSheets=()=>['A','B'];
+  operations.switchComparison=vi.fn(async()=>true);
+  operations.comparisonHelp=()=>({scope:'静态快照',layout:'手动排列'});
+  operations.comparisonNotice=()=>null;
+  await review.start('help',operations);
+  await review.compare('help','A');
+  expect(review.getSnapshot()).toMatchObject({notice:null,comparisonHelp:{scope:'静态快照',layout:'手动排列'}});
+  vi.mocked(operations.switchComparison!).mockRejectedValueOnce(new Error('切表身份异常'));
+  expect(await review.compare('help','B')).toBe(false);
+  expect(review.getSnapshot().notice).toBe('切表身份异常');
+  expect(operations.execute).toHaveBeenCalledTimes(1);
+});
+
+it('同一工作簿登记多个子表只关闭一次，失败重试绝不再次恢复', async () => {
+ const {review,operations,receipt}=setup();
+ operations.suspendComparison=async()=>null;
+ operations.copyIdentity=()=> 'owned-workbook';
+ operations.loadComparisons=async()=>[['结果1','copy'],['结果2','copy'],['结果3','copy']];
+ operations.saveComparisons=vi.fn(async()=>{});
+ operations.closeBefore=vi.fn(async()=> 'identity_lost' as string|null);
+ await review.adoptCompleted('discard-copy','before',receipt,operations);
+ const first=review.discard('discard-copy');
+ expect(await review.discard('discard-copy')).toBe(false);
+ expect(await first).toBe(true);
+ expect(review.getSnapshot()).toMatchObject({phase:'discarded',copyCleanup:{count:1}});
+ expect(operations.restore).toHaveBeenCalledTimes(1);
+ expect(operations.closeBefore).toHaveBeenCalledTimes(1);
+ vi.mocked(operations.closeBefore).mockResolvedValue(null);
+ expect(await review.retryCopyCleanup('discard-copy')).toBe(true);
+ expect(operations.closeBefore).toHaveBeenCalledTimes(2);
+ expect(operations.restore).toHaveBeenCalledTimes(1);
+ expect(review.getSnapshot()).toMatchObject({phase:'discarded',comparing:false,copyCleanup:null});
+});
+it('副本登记清理失败不把恢复成功改为放弃失败',async()=>{
+ const {review,operations}=setup();
+ operations.suspendComparison=async()=>null;
+ const save=vi.fn(async()=>{}); operations.saveComparisons=save;
+ await review.start('registry',operations); await review.compare('registry');
+ save.mockRejectedValueOnce(new Error('登记存储失败'));
+ expect(await review.discard('registry')).toBe(true);
+ expect(review.getSnapshot()).toMatchObject({phase:'discarded',copyCleanup:{count:1}});
+ expect(await review.retryCopyCleanup('registry')).toBe(true);
+ expect(operations.restore).toHaveBeenCalledTimes(1);
 });

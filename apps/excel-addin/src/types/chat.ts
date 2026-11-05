@@ -71,10 +71,18 @@ export interface FunctionPreview {
   externalFiles?: string[];
 }
 
+/** 归属到某次执行的操作反馈。类型来自共享层，两端不另写一份。 */
+export type ChatMessageFeedback = import("@excel-bro/core/operationFeedback").OperationFeedbackRecord;
+
 export interface ChatMessage {
   id: string;
   role: MessageRole;
   text?: string;
+  /**
+   * 非空 = 这是一条短操作反馈，渲染时按 `executionId` 挂到对应执行记录下面，
+   * 不再单独占一行。不同执行身份绝不合并（`groupOperationFeedback` 是唯一判据）。
+   */
+  feedback?: ChatMessageFeedback | null;
   attachmentNames?: string[];
   plan?: AnalysisPlan;
   resultContext?: ResultContext;

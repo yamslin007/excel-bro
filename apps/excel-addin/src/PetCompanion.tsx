@@ -4,10 +4,11 @@ import { brandLogoUrl } from "./brandLogo";
 
 interface PetCompanionProps {
   busy: boolean;
+  onHide(): void;
 }
 
 // EB logo 作为浮动助手；点击展开技巧，显示开关位于 EB 菜单。
-export default function PetCompanion({ busy }: PetCompanionProps) {
+export default function PetCompanion({ busy, onHide }: PetCompanionProps) {
   const [tipIndex, setTipIndex] = useState(() =>
     Math.floor(Math.random() * PET_TIPS.length)
   );
@@ -21,9 +22,10 @@ export default function PetCompanion({ busy }: PetCompanionProps) {
         type="button"
         className="pet-avatar"
         onClick={() => setOpen((current) => !current)}
+        onDoubleClick={() => { setOpen(false); onHide(); }}
         aria-label={open ? "收起技巧" : "查看技巧"}
         aria-expanded={open}
-        title={open ? "收起技巧" : "查看一条 Excel 技巧"}
+        title={open ? "收起技巧；双击隐藏助手" : "查看一条 Excel 技巧；双击隐藏助手"}
       >
         <img className="pet-brand-logo" src={brandLogoUrl} alt="EB 助手" draggable={false} />
       </button>

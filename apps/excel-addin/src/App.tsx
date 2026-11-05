@@ -1,3 +1,5 @@
+import { ConversationMessage } from "./components/ConversationMessage";
+import { ClarificationMessageIntro } from "./components/ClarificationMessageIntro";
 import { ConversationUtilityButtons } from "./components/ConversationUtilityButtons";
 import { ComposerAppMenu } from "./components/ComposerAppMenu";
 import { HistoryDeleteDialog } from "./components/HistoryDeleteDialog";
@@ -37,7 +39,7 @@ import { resultRefFaultTarget, resultRefFaultVisible } from "@excel-bro/core/res
 import { bindRecoveryProbe, interruptRecoveryProbe, settleRecoveryProbe, RecoveryProbeCancelledError } from "@excel-bro/core/recoveryProbe";
 import { prepareFormulaSourceEvidence } from './excelFormulaSourceEvidence';
 import { prepareExcelValueCopies } from './excelValueCopyPlan';
-import { TaskExecutionNotice } from "./components/TaskExecutionNotice";
+import { TaskExecutionNotice, taskExecutionNoticeText } from "./components/TaskExecutionNotice";
 import { ComposerPrimaryButton } from "./components/ComposerPrimaryButton";
 import { acceptsPlanningReplay, planningReceivedSequence, waitForPlanning } from "@excel-bro/core/planningReplay";
 import {
@@ -70,16 +72,26 @@ import {
 } from "./components/WorksheetCheckpointCard";
 import { ModelConnectionProtocolFields } from "./components/ModelConnectionProtocolFields";
 import {
+  Fragment,
   useEffect,
   useLayoutEffect,
   useMemo,
   useRef,
   useState,
   useSyncExternalStore,
+  type ReactNode,
 } from "react";
+import { ComposerPendingBar } from "./components/ComposerPendingBar";
+import { ExecutionFeedbackSummary } from "./components/ExecutionFeedbackSummary";
+import { groupOperationFeedback } from "@excel-bro/core/operationFeedback";
+import type { ComposerPendingItem } from "@excel-bro/core/composerPending";
+import { currentActionShortLabel } from "@excel-bro/core/currentActionCard";
+import { isHistoryStorageNoticeVisible } from "./components/HistoryStorageNotice";
 import { ResultReview, ReviewNotStartedError } from '@excel-bro/core/resultReview';
 import { ResultReviewBar, resultReviewComposerActive, resultReviewNeedsDecision, resultReviewVisible, reviewStatusBarSuppressedByRecovery } from './components/ResultReviewBar';
-import { excelRecoveryBeforeResult, excelBeforeComparisonSheets, captureExcelBeforeResult, showExcelBeforeResult, closeExcelNativeComparison, type ExcelBeforeResult } from './excelNativeComparison';
+import { excelBeforeComparisonSheets, captureExcelBeforeResult, showExcelBeforeResult, closeExcelNativeComparison, suspendExcelBeforeComparison, activateExcelBeforeComparison, switchExcelBeforeComparison, type ExcelBeforeResult } from './excelNativeComparison';
+import { saveReviewBefore, loadReviewBefore, deleteReviewBefore } from './utils/reviewBeforeStore';
+import { saveExcelComparisonCopies, loadExcelComparisonCopies } from './excelNativeComparison';
 import { markExcelResult, clearExcelResultMarks, recoverExcelResultMarks, type ExcelResultMarks } from './resultReviewMarkers';
 import type { PlanExecutionResult, ExecutionUndoSnapshot } from './contracts';
 import type { HostWriteAudit } from '@excel-bro/core/hostWriteAudit';
@@ -274,7 +286,6 @@ import {
 import { formulaExternalFileNames, fuzzyLookupMatch } from "./formulaSafety";
 import {
   currentModelCallCount,
-  exportDiagnosticReport,
   recordDiagnosticEvent
 } from "./diagnostics";
 import {
@@ -1025,7 +1036,7 @@ export default function App() {
    *
    * 标记只存在于工作簿的条件格式里，内存里的会话对象随刷新消失；没有这一步，
    * 那些边框会一直留在表上，而加载项既不认识它们也不敢按区域批量删。
-   * 认领只依据持久记录里的"规则 id + 本次随机公式"，对不上的规则一律不碰。
+   * 优先核对规则 id + 完整随机公式；id 缺失时仅接受原区域内唯一完整公式匹配。
    */
   const recoveredMarks = useRef(false);
   useEffect(() => {
@@ -1048,7 +1059,7 @@ export default function App() {
    */
   const settledLoggedRef = useRef<string | null>(null);
   useEffect(() => {
-    const { phase, key } = resultReviewState;
+    const { phase, key, executionId } = resultReviewState;
     if (!key || (phase !== 'confirmed' && phase !== 'discarded')) return;
     const stamp = `${key}:${phase}`;
     if (settledLoggedRef.current === stamp) return;
@@ -1057,16 +1068,53 @@ export default function App() {
       role: 'assistant',
       text: phase === 'confirmed'
         ? '已确认变更：已接受当前结果并移除本次审阅标记；保存为工具与撤销入口可用。'
-        : '已放弃并恢复：主表已按本次恢复点还原。'
+        : '已放弃并恢复：主表已按本次恢复点还原。',
+      /*
+       * 收尾反馈归到**这次执行**的记录下面，不再在消息流末尾单独占一大块。
+       * 拿不到执行身份就不填：宁可保留成一条普通消息，也不能挂错任务。
+       */
+      feedback: executionId ? {
+        executionId,
+        kind: phase === 'confirmed' ? 'confirmed' : 'discarded',
+        text: phase === 'confirmed' ? '已确认变更' : '已放弃并恢复：工作簿已按恢复点还原。'
+      } : undefined
     });
-  }, [resultReviewState.phase, resultReviewState.key]);
+  }, [resultReviewState.phase, resultReviewState.key, resultReviewState.executionId]);
+
+  /*
+   * 展示副本没清理掉 → 也归到本次执行记录下面。按「执行身份 + 真实副本身份集合」
+   * 去重：同一次执行的同一批副本只写一条反馈，不同执行各写各的。
+   * 文案只说展示副本，不碰"工作簿已恢复"这个业务结论。
+   */
+  const copyCleanupLoggedRef = useRef<string | null>(null);
+  useEffect(() => {
+    const cleanup = resultReviewState.copyCleanup;
+    const executionId = resultReviewState.executionId;
+    if (!cleanup || cleanup.count === 0 || !executionId) {
+      copyCleanupLoggedRef.current = null;
+      return;
+    }
+    const stamp = `${executionId}:${cleanup.issues.map((issue) => issue.identity).sort().join('|')}`;
+    if (copyCleanupLoggedRef.current === stamp) return;
+    copyCleanupLoggedRef.current = stamp;
+    appendMessage({
+      role: 'system',
+      text: cleanup.headline,
+      feedback: {
+        executionId,
+        kind: 'copy_cleanup_failed',
+        text: cleanup.headline,
+        issues: cleanup.issues
+      }
+    });
+  }, [resultReviewState.copyCleanup, resultReviewState.executionId]);
   const worksheetCheckpoint = useWorksheetCheckpoint("excel");
   const [deletionCandidate, setDeletionCandidate] = useState<{ id: string; plan: AnalysisPlan; identity: string; authorization: string[]; conversationId: string } | null>(null);
   const issuedDeletions = useRef(new Set<string>());
   const [resultCandidate, setResultCandidate] = useState<{ id: string; plan: AnalysisPlan; authorization: string[]; identity: string; conversationId: string } | null>(null);
   const resultMessages = useRef(new Set<string>());
   const resultLive = useRef({ messages, workbookIdentity: '', authorization: '', conversationId: '', sourceMode: '' as string });
-  const resultUndo = useRef<(id: string) => Promise<boolean>>(async () => false);
+  const resultUndo = useRef<(id: string, snapshot: ExecutionUndoSnapshot | null) => Promise<boolean>>(async () => false);
   // 只有用户主动点「重新排列」才会自增；AI 窗格据此重建自适应状态机并重套默认比例。
   // 消息更新、流式输出、回读、保存工具都不改它 —— 用户摆好的布局不会被反复抢回。
   const reviewPaneRearm = 0;
@@ -1273,8 +1321,11 @@ export default function App() {
     composerHeight, setComposerHeight,
     comparisonPaneNeedsResize,
     togglePetVisibility
-  } = useUIState(excelReviewBlocksNewCopy(nativeComparison.review) || nativeComparison.pending,
-    excelReviewBlocksNewCopy(nativeComparison.review) ? nativeComparison.review?.session : undefined, reviewPaneRearm);
+  } = useUIState(
+    resultReviewState.comparing || (resultReviewState.phase === 'reviewing' && resultReviewState.pending) ||
+      excelReviewBlocksNewCopy(nativeComparison.review) || nativeComparison.pending,
+    resultReview.getComparisonCopy() ??
+      (excelReviewBlocksNewCopy(nativeComparison.review) ? nativeComparison.review?.session : undefined), reviewPaneRearm);
 
   const themeApi = useTheme();
 
@@ -1891,6 +1942,7 @@ export default function App() {
     ensureUndoSnapshot,
     clearUndoSnapshot,
     undoLastExecution,
+    undoReviewedExecution,
     undoExecutionTo
   } = useUndoSnapshot({
     isBusy: status !== 'idle' || nativeComparison.pending,
@@ -1902,8 +1954,8 @@ export default function App() {
         text
       });
     },
-    onAfterUndo: () => { void scan(); },
-    onRestored: (snapshot) => {
+    onAfterUndo: async () => { await scan(); },
+    onRestored: async (snapshot) => {
       /*
        * 留痕：用户确实把这次执行**撤回**了（单元格已回到执行前）。
        *
@@ -1926,7 +1978,7 @@ export default function App() {
        * `settleExternally` 只同步状态、不再次恢复；在 `discard()` 自己的
        * 恢复流程里因为 `pending` 在位会被它自己挡掉，不会重复处理副本。
        */
-      if (snapshot.executionId) void resultReview.settleExternally(snapshot.executionId);
+      if (snapshot.executionId) await resultReview.settleExternally(snapshot.executionId);
       setMessages((current) => {
         const marking = markWorkbookExecutionUndone(current, snapshot);
         /*
@@ -1945,10 +1997,7 @@ export default function App() {
       });
     }
   });
-  resultUndo.current = async executionId => {
-    if (undoStack.at(-1)?.executionId !== executionId) throw new Error('本次执行不是当前恢复栈顶，未撤销其他任务。');
-    return (await undoExecutionTo(executionId)) === true;
-  };
+  resultUndo.current = undoReviewedExecution;
   useEffect(() => {
     if (!deletionCandidate || busy || deletionCandidate.conversationId !== chatHistory.activeConversationId || issuedDeletions.current.has(deletionCandidate.id)) return;
     const candidate = deletionCandidate;
@@ -2010,7 +2059,7 @@ export default function App() {
         }
         return captureExcelBeforeResult(executionPlan, candidate.authorization);
       },
-      execute: async () => {
+      execute: async before => {
         let observed: PlanExecutionResult | null = null;
         const succeeded = await runPlan(executionPlan, undefined, false, false, undefined,
           { plan: executionPlan, authorization: candidate.authorization, workbookIdentity: candidate.identity,
@@ -2019,6 +2068,8 @@ export default function App() {
           operationId => { reviewExecutionOperationIdRef.current = { key: candidate.id, operationId }; });
         const result = observed as PlanExecutionResult | null;
         if (!succeeded || !result) throw new Error('执行未完成，请查看执行记录和恢复入口；不会自动重试。');
+        if (result.undoSnapshot?.executionId && !await saveReviewBefore('office', candidate.identity, result.undoSnapshot.executionId, candidate.authorization, before))
+          appendMessage({ role: 'system', text: '执行前快照保留在当前窗格；本机持久存储不可用，刷新后可能无法重新打开完整比对。' });
         return { executionId: result.undoSnapshot?.executionId ?? '', verified: result.verification.status === 'verified',
           undoable: result.undoSnapshot?.postStateCoverage === 'complete', undo: result.undoSnapshot ?? null };
       },
@@ -2026,10 +2077,16 @@ export default function App() {
       clearMarker: clearExcelResultMarks,
       comparisonSheets: excelBeforeComparisonSheets,
       showBefore: (before, _receipt, sheet) => showExcelBeforeResult(before, candidate.identity, executionPlan, candidate.authorization, sheet),
+      comparisonHelp: copy => ({ scope: copy.comparisonScope, layout: copy.comparisonLayoutHelp }),
       comparisonNotice: copy => copy.comparisonNotice ?? null,
+      suspendComparison: suspendExcelBeforeComparison,
+      saveComparisons: (receipt, copies) => saveExcelComparisonCopies(candidate.identity, receipt.executionId, copies),
+      activateComparison: activateExcelBeforeComparison,
+      switchComparison: switchExcelBeforeComparison,
+      copyIdentity: copy => copy.copySheetName,
       closeBefore: async copy => {
         const outcome = await closeExcelNativeComparison(copy);
-        return outcome === 'closed' || outcome === 'already_closed' ? null : '执行前对比副本仍保留，请手动核对；原表不会被关闭。';
+        return outcome === 'closed' || outcome === 'already_closed' ? null : `展示副本未关闭（${outcome}${copy.closeFailure ? `：${copy.closeFailure}` : ""}），可重试清理。`;
       },
       restore: async receipt => {
         /*
@@ -2039,7 +2096,7 @@ export default function App() {
          */
         revertedByDiscard.current = receipt.executionId;
         try {
-          if (!(await resultUndo.current(receipt.executionId))) throw new Error('恢复未成功，当前结果仍保留。');
+          if (!(await resultUndo.current(receipt.executionId, receipt.undo))) throw new Error('恢复未通过完整回读；可能已有部分恢复，请保留现场核对。');
         } catch (error) {
           revertedByDiscard.current = null;
           throw error;
@@ -2056,6 +2113,7 @@ export default function App() {
        */
       settle: async (receipt, decision) => {
         await sendExecutionReview("office", receipt.executionId, decision);
+        await deleteReviewBefore('office', candidate.identity, receipt.executionId).catch(() => undefined);
       },
       accepted: () => markPlanVerified(candidate.plan.id)
     });
@@ -3432,7 +3490,8 @@ export default function App() {
       const facts = {...resultLive.current};
       setResumedReviewTitle(completed.plan.title);
       await resultReview.adoptCompleted(`recovered:${completed.operationId}`,
-        undo ? excelRecoveryBeforeResult(completed.plan, undo, completed.authorizedSheetNames) : {comparisonUnavailable:'恢复记录不可用。'},
+        await loadReviewBefore<ExcelBeforeResult>('office', completed.workbookIdentity, completed.operationId, completed.authorizedSheetNames) ??
+          {comparisonUnavailable:'这次中断执行没有保留完整的执行前表快照；局部恢复点仍可用于放弃，但不能作为整表双视图。'},
         {executionId:completed.operationId,verified:result.verification.status === 'verified',
           undoable:undo?.postStateCoverage === 'complete',undo}, {
           isCurrent: () => currentOfficeWorkbookIdentity() === completed.workbookIdentity &&
@@ -3443,13 +3502,22 @@ export default function App() {
           clearMarker: clearExcelResultMarks,
           comparisonSheets: excelBeforeComparisonSheets,
           showBefore: (before, _receipt, sheet) => showExcelBeforeResult(before, completed.workbookIdentity, completed.plan, completed.authorizedSheetNames, sheet),
-          comparisonNotice: copy => copy.comparisonNotice ?? '恢复对比展示原始单元格值及公式文本；不重算公式，不作为原始格式对比。',
-          closeBefore: async copy => {
+          comparisonHelp: copy => ({ scope: copy.comparisonScope, layout: copy.comparisonLayoutHelp }),
+      comparisonNotice: copy => copy.comparisonNotice ?? null,
+          suspendComparison: suspendExcelBeforeComparison,
+          saveComparisons: (receipt, copies) => saveExcelComparisonCopies(completed.workbookIdentity, receipt.executionId, copies),
+          activateComparison: activateExcelBeforeComparison,
+          switchComparison: switchExcelBeforeComparison,
+          copyIdentity: copy => copy.copySheetName,
+      closeBefore: async copy => {
             const outcome = await closeExcelNativeComparison(copy);
-            return outcome === 'closed' || outcome === 'already_closed' ? null : '执行前副本仍保留，请手动核对。';
+            return outcome === 'closed' || outcome === 'already_closed' ? null : `展示副本未关闭（${outcome}${copy.closeFailure ? `：${copy.closeFailure}` : ""}），可重试清理。`;
           },
           restore: async receipt => {
-            if (!(await resultUndo.current(receipt.executionId))) throw new Error('恢复未成功，当前结果仍保留。');
+            revertedByDiscard.current = receipt.executionId;
+            try {
+              if (!(await resultUndo.current(receipt.executionId, receipt.undo))) throw new Error('恢复未通过完整回读；可能已有部分恢复，请保留现场核对。');
+            } catch (reason) { revertedByDiscard.current = null; throw reason; }
           },
           validateResult: async receipt => {
             if (!receipt.undo) throw new Error('恢复记录不可用。');
@@ -4116,9 +4184,10 @@ export default function App() {
      * 迟到的读数不许画到已经换了的现场上。
      */
     const recorded = state.authorizedSheetNames;
+    const savedBefore = await loadReviewBefore<ExcelBeforeResult>('office', state.workbookIdentity, state.operationId, recorded);
     const adopted = await resultReview.adoptCompleted(
       `restored-review:${state.operationId}`,
-      undo ? excelRecoveryBeforeResult(state.plan, undo, recorded) : { comparisonUnavailable: "这次执行没有可用的执行前快照，双视图不可用。" },
+      savedBefore ?? { comparisonUnavailable: "这次执行没有保留完整的执行前表快照，无法提供整表双视图；仍可审阅当前结果或使用已验证恢复点放弃。" },
       {
         executionId: state.operationId,
         verified: verdict.canConfirm,
@@ -4140,16 +4209,23 @@ export default function App() {
         comparisonSheets: excelBeforeComparisonSheets,
         showBefore: (before, _receipt, sheet) =>
           showExcelBeforeResult(before, state.workbookIdentity, state.plan, recorded, sheet),
-        comparisonNotice: copy => copy.comparisonNotice ?? null,
-        closeBefore: async copy => {
+        comparisonHelp: copy => ({ scope: copy.comparisonScope, layout: copy.comparisonLayoutHelp }),
+      comparisonNotice: copy => copy.comparisonNotice ?? null,
+        suspendComparison: suspendExcelBeforeComparison,
+        loadComparisons: receipt => loadExcelComparisonCopies(state.workbookIdentity, receipt.executionId),
+        saveComparisons: (receipt, copies) => saveExcelComparisonCopies(state.workbookIdentity, receipt.executionId, copies),
+        activateComparison: activateExcelBeforeComparison,
+        switchComparison: switchExcelBeforeComparison,
+        copyIdentity: copy => copy.copySheetName,
+      closeBefore: async copy => {
           const outcome = await closeExcelNativeComparison(copy);
-          return outcome === "closed" || outcome === "already_closed" ? null : "执行前对比副本仍保留，请手动核对。";
+          return outcome === 'closed' || outcome === 'already_closed' ? null : `展示副本未关闭（${outcome}${copy.closeFailure ? `：${copy.closeFailure}` : ""}），可重试清理。`;
         },
         restore: async receipt => {
           if (!verdict.canDiscard) throw new Error(verdict.limitations.discard ?? "这次执行缺少可用的恢复材料，不能放弃变更。");
           revertedByDiscard.current = receipt.executionId;
           try {
-            if (!(await resultUndo.current(receipt.executionId))) throw new Error("恢复未成功，当前结果仍保留。");
+            if (!(await resultUndo.current(receipt.executionId, receipt.undo))) throw new Error("恢复未通过完整回读；可能已有部分恢复，请保留现场核对。");
           } catch (error) {
             revertedByDiscard.current = null;
             throw error;
@@ -4166,6 +4242,7 @@ export default function App() {
          */
         settle: async (receipt, decision) => {
           await sendExecutionReview("office", receipt.executionId, decision);
+          await deleteReviewBefore('office', state.workbookIdentity, receipt.executionId).catch(() => undefined);
         },
         accepted: () => markPlanVerified(state.plan.id)
       },
@@ -11086,13 +11163,15 @@ export default function App() {
    */
   const reviewComposerMode = resultReviewComposerActive(resultReviewState, answeringClarification, composerComposing);
   const reviewBarNode = (
-    <ResultReviewBar inComposer={reviewComposerMode} state={resultReviewState} title={resumedReviewTitle || resultCandidate?.plan.title || ''}
+    <ResultReviewBar inComposer={reviewComposerMode} paneNeedsResize={comparisonPaneNeedsResize} state={resultReviewState} title={resumedReviewTitle || resultCandidate?.plan.title || ''}
       compareUnavailable={reviewCompareUnavailable(resultCandidate, resultReviewState.key)}
       onComparisonSheet={sheet => void resultReview.compare(resultReviewState.key ?? '', sheet)}
       onCompare={() => void resultReview.compare(resultReviewState.key ?? '')}
       onExitComparison={() => void ResultReview.prototype.exitComparison.call(resultReview, resultReviewState.key ?? '')}
       onConfirm={() => void resultReview.confirm(resultReviewState.key ?? '')}
       onDiscard={() => void resultReview.discard(resultReviewState.key ?? '')}
+      onRetryCopy={() => void resultReview.retryCopyCleanup(resultReviewState.key ?? '')}
+      onRetryDecision={() => void resultReview.retryDecision(resultReviewState.key ?? '')}
       onRetryMarker={() => void resultReview.retryMarkerCleanup(resultReviewState.key ?? '')} />
   );
 
@@ -11103,6 +11182,12 @@ export default function App() {
    * 每条都印一次"Excel Bro"就会读成三件事；本判据让一段回复只有一个抬头。
    * 两端读同一份：WPS 侧 `WpsAgentPanel.tsx` 同步调用，不另写"行为相似"的副本。
    */
+  /*
+   * 短操作反馈（已撤销 / 已放弃并恢复 / 副本清理失败）按 **executionId** 挂回它
+   * 自己的执行记录。判据在共享层 `groupOperationFeedback`：找不到执行身份的消息
+   * 照旧单独渲染，不同执行身份绝不因为挨得近就合并。
+   */
+  const feedbackGrouping = groupOperationFeedback(messages);
   const messageRowChrome = messageRowPresentation(messages.map((message) => ({
     role: message.role,
     text: message.text,
@@ -11111,11 +11196,13 @@ export default function App() {
     processLog: message.activityLog,
     /*
      * 与下面渲染时的跳过条件**逐字一致**：正在作答的澄清问卷由输入框接管，
-     * 这一行不画。判据若把它算作可见行，作者名会让给一条看不见的消息。
+     * 已经归属到执行记录的短反馈也不再单独占一行。判据若把这两类算作可见行，
+     * 作者名会让给一条看不见的消息。
      */
     skipped: Boolean(
-      answeringClarification && activeClarificationMessage?.id === message.id
-      && message.clarification?.status === "pending" && !message.clarification.localMapping
+      (answeringClarification && activeClarificationMessage?.id === message.id
+        && message.clarification?.status === "pending" && !message.clarification.localMapping)
+      || feedbackGrouping.suppressed.has(message.id)
     )
   })));
 
@@ -11182,6 +11269,100 @@ export default function App() {
     </ComposerAppMenu>
   );
 
+  /*
+   * 底部结构（**只有这两层**）：
+   *   `.composer-pending` —— 全部通知 / 状态 / 恢复摘要 / 历史反馈，一行紧凑摘要 + 可展开；
+   *   `.composer-dock`    —— 工具栏 + 输入框，**两者紧贴，中间不许再插任何东西**。
+   *
+   * 旧结构把这些提示逐条散在工具栏与 `.composer-input-region` 之间，于是每来一条
+   * "副本仍保留 / 另有 1 项"就把工具栏从输入框旁边推开一次。现在底部高度只随
+   * "有没有事项"变一次，消息区通过 grid 的 `minmax(0, 1fr)` 正常让出空间。
+   */
+  const pendingNodes: Array<{ item: ComposerPendingItem; node: ReactNode }> = [];
+  const pushPending = (item: ComposerPendingItem, node: ReactNode | null | false) => {
+    if (node === null || node === false || node === undefined) return;
+    pendingNodes.push({ item, node });
+  };
+  pushPending(
+    { id: "scope", label: "授权范围待确认", kind: "status" },
+    targetGuard.notice && !contextOpen && <TargetScopeNotice notice={targetGuard.notice} error={targetGuard.error}
+      busy={targetGuard.confirming || scopeCheckingCommit} onOpenScope={() => void openScopePicker()}
+      onRecheck={() => void targetGuard.recheck()}
+      onConfirmOriginal={() => void targetGuard.confirm("original", [])} />
+  );
+  pushPending(
+    { id: "work-directory", label: "设置工作目录", kind: "status" },
+    showWorkDirectoryGuide && <WorkDirectoryGuide busy={busy}
+      onDismiss={dismissWorkDirectoryGuide} onChoose={() => void chooseWorkDirectoryFromGuide()} />
+  );
+  pushPending(
+    { id: "service", label: "服务状态", kind: "status" },
+    Boolean(composerStatusText) && <p className="composer-service-status" role="status">{composerStatusText}</p>
+  );
+  pushPending(
+    { id: "history-storage", label: "对话历史存储", kind: "notice" },
+    isHistoryStorageNoticeVisible(historyStorageStatus) && <HistoryStorageNotice status={historyStorageStatus} />
+  );
+  const reviewStatusBarVisible = !reviewComposerMode && resultReviewVisible(resultReviewState)
+    && !resultReviewNeedsDecision(resultReviewState)
+    && !reviewStatusBarSuppressedByRecovery({
+      recoveryComposerActive: recoveryComposerMode && resultReviewState.phase === "failed" && !resultReviewState.markerPending,
+      reviewExecutionId: resultReviewState.executionId,
+      reviewKey: resultReviewState.key,
+      failedExecution: reviewExecutionOperationIdRef.current,
+      recoveryOperationId: officeRecoveryEntry?.operationId ?? null
+    });
+  pushPending(
+    { id: "review-status", label: "本次执行状态", kind: resultReviewState.phase === "reviewing" ? "decision" : "status" },
+    reviewStatusBarVisible && reviewBarNode
+  );
+  const dockVisible = currentAction.kind === "review" || currentAction.kind === "recovery"
+    || currentAction.others.length > 0;
+  pushPending(
+    {
+      id: "dock",
+      label: currentAction.kind === "review" || currentAction.kind === "recovery"
+        ? currentActionShortLabel(currentAction.kind)
+        : "其他待处理事项",
+      kind: currentAction.kind === "review" ? "decision" : "recovery"
+    },
+    dockVisible && <ComposerActionDock
+      selection={currentAction}
+      onSwitch={setDockPinned}
+      views={{
+        review: reviewComposerMode ? null : reviewBarNode,
+        recovery: recoveryDockVisible ? (
+          <>
+            <OfficeRecoveryChoicesCard choices={officeRecoveryChoices} failure={officeDiscoveryFailure}
+              busy={busy} onSelect={(candidate) => void selectOfficeRecoveryCandidate(candidate)} />
+            {officeRecoveryEntry && officeRecoveryTerminal === null && !recoveryComposerMode && (
+              <OfficeRecoveryPanel card={officeRecoveryEntry.card} busy={busy}
+                undo={officeRecoveryUndoFor(officeRecoveryEntry)}
+                primaryLabel={recoveryFacts ? recoveryComposerPrimaryLabel(recoveryFacts) : ""}
+                onAction={(action) => void runOfficeRecoveryAction(officeRecoveryEntry.row, action)}
+                onReverify={() => void reverifyOfficeRecoveryMessage(officeRecoveryEntry.row)}
+                primaryEntryVisible={recoveryComposerMode || recoveryPendingEntry !== null} />
+            )}
+          </>
+        ) : null
+      }}
+    />
+  );
+  pushPending(
+    { id: "recovery-pending", label: "恢复待办", kind: "recovery" },
+    recoveryPendingEntry && officeRecoveryEntry && <RecoveryPendingEntry
+      entry={recoveryPendingEntry} busy={busy}
+      onReturn={() => setRecoveryComposerChoice({
+        operationId: officeRecoveryEntry.operationId, choice: "recovery"
+      })} />
+  );
+  pushPending(
+    { id: "task-status", label: "任务状态", kind: "status" },
+    !recoveryComposerMode && !reviewComposerMode && Boolean(taskExecutionNoticeText(composerPrimary, resultReviewState.phase === "reviewing")) && <TaskExecutionNotice
+      action={composerPrimary} reviewing={resultReviewState.phase === "reviewing"} />
+  );
+  const composerPendingItems = pendingNodes.map(({ item }) => item);
+
   return (
     <main className="chat-shell chat-shell-headerless">
 
@@ -11241,14 +11422,6 @@ export default function App() {
               <strong>模型设置</strong>
               <span>密钥仅保存在这台电脑的本地服务中</span>
             </div>
-            <button
-              type="button"
-              className="drawer-text-action"
-              onClick={exportDiagnosticReport}
-              title="导出不含原始数据和密钥的诊断 JSON"
-            >
-              导出诊断
-            </button>
             <button onClick={closeSettings} aria-label="关闭">
               ×
             </button>
@@ -11337,21 +11510,36 @@ export default function App() {
                     </section>
                   </>
                 ) : (
-                  <section className="settings-first-run">
-                    <div className="settings-first-run-icon">＋</div>
-                    <div>
-                      <strong>
-                        {hasManagedModels
-                          ? "你的模型连接"
-                          : "从添加第一个模型开始"}
-                      </strong>
-                      <span>
-                        {hasManagedModels
-                          ? "模型和密钥都由下方连接独立管理。"
-                          : "没有预置模型，也不需要先去后端修改配置。填写服务地址、模型 ID 和自己的 API Key 即可。"}
-                      </span>
-                    </div>
-                  </section>
+                  !connectionDraft && (
+                    <section
+                      className="settings-first-run"
+                      role="button"
+                      tabIndex={0}
+                      onClick={() => {
+                        void handleOpenConnectionCreator();
+                      }}
+                      onKeyDown={(event) => {
+                        if (event.key === "Enter" || event.key === " ") {
+                          event.preventDefault();
+                          void handleOpenConnectionCreator();
+                        }
+                      }}
+                    >
+                      <div className="settings-first-run-icon">＋</div>
+                      <div>
+                        <strong>
+                          {hasManagedModels
+                            ? "添加模型连接"
+                            : "从添加第一个模型开始"}
+                        </strong>
+                        <span>
+                          {hasManagedModels
+                            ? "模型和密钥都由下方连接独立管理。"
+                            : "没有预置模型，也不需要先去后端修改配置。填写服务地址、模型 ID 和自己的 API Key 即可。"}
+                        </span>
+                      </div>
+                    </section>
+                  )
                 )}
 
             <section className="connection-settings">
@@ -11362,7 +11550,7 @@ export default function App() {
                   </strong>
                   <span>每个连接使用独立的服务地址、模型和 API Key。</span>
                 </div>
-                {!connectionDraft && (
+                {!connectionDraft && hasEnvironmentModel && (
                   <button
                     type="button"
                     disabled={settingsSaving || !serverOnline}
@@ -11372,89 +11560,6 @@ export default function App() {
                   </button>
                 )}
               </div>
-
-              {(modelSettings?.connections.length ?? 0) === 0 &&
-              !connectionDraft ? (
-                <div className="connection-empty">
-                  还没有额外连接。可以添加 DeepSeek、OpenAI 或其他
-                  OpenAI-compatible 模型。
-                </div>
-              ) : (
-                <div className="connection-list">
-                  {(modelSettings?.connections ?? []).map((connection) => (
-                    <article
-                      className={`connection-card${
-                        effectiveModelId === connection.catalogModelId
-                          ? " current"
-                          : ""
-                      }`}
-                      key={connection.id}
-                    >
-                      <div>
-                        <div className="connection-card-title">
-                          <strong>{connection.label}</strong>
-                          {effectiveModelId === connection.catalogModelId && (
-                            <b>当前使用</b>
-                          )}
-                        </div>
-                        <span>{connection.modelId}{connectionModelSuffix(modelSettings?.connections ?? [], connection.id)}</span>
-                        <small>{connection.baseUrl}</small>
-                          <small>{connection.agentAvailable === false ? connection.agentUnavailableReason : "SDK Agent 可用性请以连接测试为准"}</small>
-                        <small>
-                          Key：
-                          {connection.apiKeyConfigured
-                            ? `已配置 ${connection.apiKeyHint ?? ""}`
-                            : "未配置"}
-                          {connection.supportsVision ? " · 支持图片" : ""}
-                          {modelSettings?.formulaModelId ===
-                          connection.catalogModelId
-                            ? " · /function 公式模型"
-                            : ""}
-                        </small>
-                      </div>
-                      {pendingDeleteConnectionId === connection.id ? (
-                        <div className="connection-card-actions confirm">
-                          <button
-                            type="button"
-                            onClick={() => setPendingDeleteConnectionId(null)}
-                          >
-                            取消
-                          </button>
-                          <button
-                            type="button"
-                            className="delete"
-                            disabled={settingsSaving || settingsTesting}
-                            onClick={() => void removeConnection(connection.id)}
-                          >
-                            确认删除
-                          </button>
-                        </div>
-                      ) : (
-                        <div className="connection-card-actions">
-                          <button
-                            type="button"
-                            disabled={settingsSaving || settingsTesting}
-                            onClick={() => editModelConnection(connection.id)}
-                          >
-                            编辑
-                          </button>
-                          <button
-                            type="button"
-                            className="delete"
-                            disabled={settingsSaving}
-                            onClick={() =>
-                              setPendingDeleteConnectionId(connection.id)
-                            }
-                          >
-                            删除
-                          </button>
-                        </div>
-                      )}
-                    </article>
-                  ))}
-                </div>
-              )}
-
               {connectionDraft && (
                 <div className="connection-editor">
                   <div>
@@ -11463,13 +11568,13 @@ export default function App() {
                     </strong>
                     <button
                       type="button"
+                      disabled={settingsSaving || settingsTesting}
                       onClick={() => {
                         setShowApiKey(false);
                         setConnectionDraft(null);
                       }}
-                      aria-label="关闭连接编辑"
                     >
-                      ×
+                      取消
                     </button>
                   </div>
                   <ModelConnectionProtocolFields draft={connectionDraft} onChange={setConnectionDraft} />
@@ -11650,6 +11755,87 @@ export default function App() {
                   )}
                 </div>
               )}
+
+              {(modelSettings?.connections.length ?? 0) === 0 &&
+              !connectionDraft ? (
+                <div className="connection-empty">
+                  还没有额外连接。可以添加 OpenAI 或 Anthropic 兼容的模型连接。
+                </div>
+              ) : (
+                <div className="connection-list">
+                  {(modelSettings?.connections ?? []).map((connection) => (
+                    <article
+                      className={`connection-card${
+                        effectiveModelId === connection.catalogModelId
+                          ? " current"
+                          : ""
+                      }`}
+                      key={connection.id}
+                    >
+                      <div>
+                        <div className="connection-card-title">
+                          <strong>{connection.label}</strong>
+                          {effectiveModelId === connection.catalogModelId && (
+                            <b>当前使用</b>
+                          )}
+                        </div>
+                        <span>{connection.modelId}{connectionModelSuffix(modelSettings?.connections ?? [], connection.id)}</span>
+                        <small>{connection.baseUrl}</small>
+                        <small>
+                          Key：
+                          {connection.apiKeyConfigured
+                            ? `已配置 ${connection.apiKeyHint ?? ""}`
+                            : "未配置"}
+                          {connection.supportsVision ? " · 支持图片" : ""}
+                          {modelSettings?.formulaModelId ===
+                          connection.catalogModelId
+                            ? " · /function 公式模型"
+                            : ""}
+                        </small>
+                      </div>
+                      {pendingDeleteConnectionId === connection.id ? (
+                        <div className="connection-card-actions confirm">
+                          <button
+                            type="button"
+                            onClick={() => setPendingDeleteConnectionId(null)}
+                          >
+                            取消
+                          </button>
+                          <button
+                            type="button"
+                            className="delete"
+                            disabled={settingsSaving || settingsTesting}
+                            onClick={() => void removeConnection(connection.id)}
+                          >
+                            确认删除
+                          </button>
+                        </div>
+                      ) : (
+                        <div className="connection-card-actions">
+                          <button
+                            type="button"
+                            disabled={settingsSaving || settingsTesting}
+                            onClick={() => editModelConnection(connection.id)}
+                          >
+                            编辑
+                          </button>
+                          <button
+                            type="button"
+                            className="delete"
+                            disabled={settingsSaving}
+                            onClick={() =>
+                              setPendingDeleteConnectionId(connection.id)
+                            }
+                          >
+                            删除
+                          </button>
+                        </div>
+                      )}
+                    </article>
+                  ))}
+                </div>
+              )}
+
             </section>
 
             <section className="connection-settings">
@@ -12377,28 +12563,20 @@ export default function App() {
         onScroll={handleMessageStreamScroll}
       >
         {messages.map((message, messageIndex) => (
-          answeringClarification && activeClarificationMessage?.id === message.id
-            && message.clarification?.status === "pending" && !message.clarification.localMapping ? null :
-          <article
-            className={`message-row ${message.role}${
-              message.staleSourceConfirm ? " stale-source-message" : ""
-            }`}
-            key={message.id}
-            data-message-id={message.id}
-            data-group={messageRowChrome[messageIndex]?.groupStart ? "start" : "continue"}
-          >
-            <div className="message-content">
-              {/*
-                * 署名判据只有一份（`messageRows.ts`）：组内只印一次，
-                * 空过程行让位给结论行，换段或换来源徽标时重新印。
-                * 旧写法在渲染层就地重算，两端各一份，已经漂移过一次。
-                */}
-              {messageRowChrome[messageIndex]?.author && (
-                <span className="message-author">
-                  Excel Bro
-                  {messageAuthorBadge(message) && <em>{messageAuthorBadge(message)}</em>}
-                </span>
-              )}
+          (answeringClarification && activeClarificationMessage?.id === message.id
+            && message.clarification?.status === "pending" && !message.clarification.localMapping)
+            || feedbackGrouping.suppressed.has(message.id) ? null :
+          <ConversationMessage key={message.id} id={message.id} role={message.role}
+            actions={message.text && !message.staleSourceConfirm && !message.feedback ? <MessageCopyButton
+              copied={copiedMessageId === message.id}
+              onClick={() => void copyMessageText(message.id, message.text?.trim() ?? "")}
+            /> : null}
+            groupStart={messageRowChrome[messageIndex]?.groupStart}
+            author={messageRowChrome[messageIndex]?.author} badge={messageAuthorBadge(message)}
+            executionResult={Boolean(message.verification || message.executedPlanId || message.executedExecutionId)}
+            feedback={feedbackGrouping.byAnchor.has(message.id)
+              ? <ExecutionFeedbackSummary records={feedbackGrouping.byAnchor.get(message.id)!} /> : undefined}
+            className={message.staleSourceConfirm ? "stale-source-message" : ""}>
               {message.reused && (
                 <div className="reuse-badge">
                   <span>♻ 复用上次结果（数据未变化）</span>
@@ -12744,32 +12922,7 @@ export default function App() {
                   className={`clarification-card ${message.clarification.status}`}
                   aria-label="确认需求"
                 >
-                  <div className="clarification-heading">
-                    <div>
-                      <span>执行前确认</span>
-                      <strong>
-                        {message.clarification.status === "pending"
-                          ? "需要你确认需求"
-                          : message.clarification.status === "resolving"
-                            ? "正在理解你的补充"
-                          : message.clarification.status === "resolved"
-                            ? "需求已确认"
-                            : message.clarification.status === "invalidated"
-                              ? "数据范围已变化"
-                              : "需求已取消"}
-                      </strong>
-                    </div>
-                    <em>{message.clarification.scopeLabel}</em>
-                  </div>
-                  <p className="clarification-summary">
-                    {message.clarification.summary}
-                  </p>
-                  <strong className="clarification-question">
-                    {message.clarification.question}
-                  </strong>
-                  <span className="clarification-reason">
-                    {message.clarification.reason}
-                  </span>
+                  <ClarificationMessageIntro {...message.clarification} />
 
                   {message.clarification.status === "pending" ? (
                     message.clarification.localMapping ? (
@@ -13632,18 +13785,9 @@ export default function App() {
                     </div>
                   </section>
                 ))}
-              {message.text && !message.staleSourceConfirm && (
-                <div className="message-copy-row">
-                  <MessageCopyButton
-                    copied={copiedMessageId === message.id}
-                    onClick={() =>
-                      void copyMessageText(message.id, message.text?.trim() ?? "")
-                    }
-                  />
-                </div>
-              )}
-            </div>
-          </article>
+
+
+          </ConversationMessage>
         ))}
 
         <div />
@@ -13674,21 +13818,8 @@ export default function App() {
         </div>
       )}
 
-      <footer className="composer">
-        {targetGuard.notice && !contextOpen && <TargetScopeNotice notice={targetGuard.notice} error={targetGuard.error}
-          busy={targetGuard.confirming || scopeCheckingCommit} onOpenScope={() => void openScopePicker()}
-          onRecheck={() => void targetGuard.recheck()}
-          /* 与 WPS 同一套语义：原样确认走同一个处理器，不必先取消勾选。 */
-          onConfirmOriginal={() => void targetGuard.confirm("original", [])}
-        />}
-        {showWorkDirectoryGuide && (
-          <WorkDirectoryGuide
-            busy={busy}
-            onDismiss={dismissWorkDirectoryGuide}
-            onChoose={() => void chooseWorkDirectoryFromGuide()}
-          />
-        )}
         {contextOpen && workbook && (
+          <div className="scope-layer">
           <section className="scope-popover" aria-label="选择数据范围">
               <div className="scope-popover-header">
               <div>
@@ -14173,9 +14304,19 @@ export default function App() {
               count={scopeAdmissionIds.length} checking={scopeAdmission.checking} />}
             {sourceMode === "folder" && scopeConfirmationError && <p role="alert" className="authorized-target-error">{scopeConfirmationError}</p>}
           </section>
+          </div>
         )}
 
-        {composerStatusText && <p className="composer-service-status" role="status">{composerStatusText}</p>}
+      <footer className="composer">
+        {/*
+          常驻待处理事项：**整个输入容器上方**，默认一行紧凑摘要，可展开看详情。
+          通知 / 错误 / 恢复摘要 / 历史执行结果一律住在这里，不进 `.composer-dock`。
+        */}
+        <ComposerPendingBar items={composerPendingItems}>
+          {pendingNodes.map(({ item, node }) => <Fragment key={item.id}>{node}</Fragment>)}
+        </ComposerPendingBar>
+        {/* 固定底部容器：工具栏与输入框是它仅有的两个子节点，紧贴、间距统一。 */}
+        <div className="composer-dock">
         <div className="scope-entry-row scope-entry-row-with-new-chat">
         <NewConversationButton disabled={busy} onClick={handleNewChat} />
           <ConversationUtilityButtons disabled={busy} backupCount={undoStack.length + folderUndoStack.length}
@@ -14232,99 +14373,10 @@ export default function App() {
         </div>
 
         {/*
-          对话历史的存储状态提示。四种形态由 `HistoryStorageNotice` 按状态给文案：
-          "保存失败 + 旧记录保留" / "未保存且无旧记录" / "已保存但旧键待清理" / 无提示。
-          不贴异常原文、不含任何历史内容。与"旧记录拦续聊"是两件事，所以不复用
-          上面的 staleCredentials 气泡：那条是针对当前会话能不能续聊。
+          这里开始就是输入区：`.composer-dock` 的第二个子节点。
+          通知、状态、恢复摘要已全部移到上方的 `ComposerPendingBar`，
+          工具栏与输入框之间不再有任何可插入节点。
         */}
-        <HistoryStorageNotice status={historyStorageStatus} />
-
-        {/*
-          只是**状态**的审阅栏（未执行 / 正在执行 / 需要核对）单独排在这里：
-          它没有决定可做，不该参与"谁是主视图"的竞争，但也不能因此消失。
-
-          **重复收起**（2026-11-02）：一次执行写到一半失败时，输入框里那块恢复操作区
-          （已写入 / 尚未写入 / 检查按钮）已经把这同一件事说清了；这条「本次执行需要核对」
-          状态卡只剩一句"去看恢复入口"的指路，而那扇入口此刻就摆在输入框里。判据在共享层
-          `reviewStatusBarSuppressedByRecovery`：**按执行身份**匹配（`executionId ===
-          operationId`），不是"有任意恢复操作区就收"——换了一条任务的旧告警照旧留着。
-        */}
-        {!reviewComposerMode && resultReviewVisible(resultReviewState) && !resultReviewNeedsDecision(resultReviewState) &&
-          !reviewStatusBarSuppressedByRecovery({
-            recoveryComposerActive: recoveryComposerMode && resultReviewState.phase === "failed" && !resultReviewState.markerPending,
-            reviewExecutionId:
-              resultReviewState.executionId,
-            reviewKey: resultReviewState.key,
-            failedExecution: reviewExecutionOperationIdRef.current,
-            recoveryOperationId: officeRecoveryEntry?.operationId ?? null
-          })
-          ? reviewBarNode
-          : null}
-
-        {/*
-          固定区域 = **一个容器**（`ComposerActionDock`），只展开一块卡。
-
-          改造前这里是三块各自决定出不出现：审阅栏（在 footer 顶部）、发现/恢复卡、
-          当前事项说明。三块可以同时在场，视觉分量还都差不多。现在由容器统一排版：
-          审阅与恢复**同一时刻只展开一块**，另一块退成一枚可点的 chip（显式切换，
-          不是隐藏）；澄清回答区不参与折叠 —— 它贴着输入框，折起来会让输入框在说
-          另一件事（详见组件的注释）。
-
-          这一层是 `.composer`（`<footer>`）的子节点，**不在** `.message-stream`
-          这个滚动容器里：核对成功后追加的日志再怎么把消息区滚到底，也不会把它挤出
-          视口。它绑定的执行由共享选择器（`officeRecoveryEntry`）唯一给出，
-          换簿/换会话后自然跟着变。
-        */}
-        <ComposerActionDock
-          selection={currentAction}
-          onSwitch={setDockPinned}
-          views={{
-            review: reviewComposerMode ? null : reviewBarNode,
-            recovery: recoveryDockVisible ? (
-              <>
-                {/*
-                  发现入口：只在"发现到了但还没决定"或"发现本身失败"时出现。
-                  它不替用户选中任何一条，也不写入；点「核对这一次」之后才会多出一张恢复卡。
-                */}
-                <OfficeRecoveryChoicesCard
-                  choices={officeRecoveryChoices}
-                  failure={officeDiscoveryFailure}
-                  busy={busy}
-                  onSelect={(candidate) => void selectOfficeRecoveryCandidate(candidate)}
-                />
-                {/*
-                  **输入区接管时不画这张卡**（2026-11-02）：标题、结论正文、进度、
-                  下一步说明与输入框里那块操作区逐句重复，用户要先读两遍才知道点哪。
-                  大卡上唯一"操作区承接不了"的是撤销行，它随操作区一起搬进「查看详情」
-                  （见下面 `undo=`）。历史记录一条不少：所属消息里仍有只读执行记录。
-                */}
-                {officeRecoveryEntry && officeRecoveryTerminal === null && !recoveryComposerMode && (
-                  <OfficeRecoveryPanel
-                    card={officeRecoveryEntry.card}
-                    busy={busy}
-                    undo={officeRecoveryUndoFor(officeRecoveryEntry)}
-                    primaryLabel={recoveryFacts ? recoveryComposerPrimaryLabel(recoveryFacts) : ""}
-                    onAction={(action) => void runOfficeRecoveryAction(officeRecoveryEntry.row, action)}
-                    onReverify={() => void reverifyOfficeRecoveryMessage(officeRecoveryEntry.row)}
-                    /*
-                     * 输入区此刻是不是真的摆着那颗主操作：恢复模式，或者退成了那行
-                     * 「恢复待办」入口（点一下就能回来）。两者都不是 ⇒ 输入区归审阅/
-                     * 澄清/在跑这件事，卡面的指路句改说"等上面收尾后出现"。
-                     */
-                    primaryEntryVisible={recoveryComposerMode || recoveryPendingEntry !== null}
-                  />
-                )}
-              </>
-            ) : null
-          }}
-        />
-
-
-        {/*
-          固定区域里"现在最该处理哪件、还有几件在排队"由 `ComposerActionDock`
-          统一排版：它一次只展开一块卡，并给出显式切换入口（不再另起一行说明）。
-        */}
-
         <div
           className={`composer-input-region ${
             draggingImage ? "dragging-image" : ""
@@ -14344,34 +14396,6 @@ export default function App() {
           <div className="composer-resize-handle" {...composerResizeHandleProps}>
             <i />
           </div>
-          {/*
-            恢复待办**让出输入框之后**的那枚紧凑入口（一行，一个按钮）。
-            它只在"有待办、但输入框此刻不该被接管"时出现：有草稿、或用户按了
-            「另提需求」。点它只是把输入框换回恢复操作区 —— 任务、材料、账本一个字不动。
-          */}
-          {recoveryPendingEntry && officeRecoveryEntry && (
-            <RecoveryPendingEntry
-              entry={recoveryPendingEntry}
-              busy={busy}
-              onReturn={() =>
-                setRecoveryComposerChoice({
-                  operationId: officeRecoveryEntry.operationId,
-                  choice: "recovery"
-                })
-              }
-            />
-          )}
-          {/*
-            这一行只讲**输入框里那颗按钮表达不了的状态**，而且句子里明说"右下角"。
-            恢复操作区接管输入框时右下角没有按钮了，这句话就成了指错方向 —— 所以
-            那种情形整行不画（"等待审阅结果"也不会撞上：审阅在等决定时判据不进操作区）。
-          */}
-          {!recoveryComposerMode && !reviewComposerMode && (
-            <TaskExecutionNotice
-              action={composerPrimary}
-              reviewing={resultReviewState.phase === "reviewing"}
-            />
-          )}
           <div
             className={`composer-box${reviewComposerMode ? " is-reviewing" : ""}${answeringClarification ? " is-answering" : ""
               }${recoveryComposerMode ? " is-recovery" : ""}`}
@@ -14600,13 +14624,6 @@ export default function App() {
                         <button
                           type="button"
                           role="menuitem"
-                          onClick={() => void handleOpenConnectionCreator()}
-                        >
-                          ＋ 添加模型连接
-                        </button>
-                        <button
-                          type="button"
-                          role="menuitem"
                           onClick={() => void handleOpenSettings()}
                         >
                           管理模型连接
@@ -14669,6 +14686,7 @@ export default function App() {
             {(reviewComposerMode || recoveryComposerMode) && <div className="composer-utility-toolbar">{composerAppMenu}</div>}
           </div>
         </div>
+        </div>{/* /.composer-dock：工具栏与输入框到此为止，中间没有第三个子节点 */}
         {(import.meta.env.DEV || import.meta.env.VITE_ENABLE_RECOVERY_PROBE === "true") &&
           <RecoveryProbeControl
             identity={resultWorkbookIdentity}
@@ -14699,7 +14717,7 @@ export default function App() {
           cancel={cancelResultRefFault}
         />
       </footer>
-      {petVisible && <PetCompanion busy={busy} />}
+      {petVisible && <PetCompanion busy={busy} onHide={() => setPetVisible(false)} />}
       <ThemePanel
         open={themePanelOpen}
         onClose={() => setThemePanelOpen(false)}

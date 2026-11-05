@@ -1,3 +1,4 @@
+import { RecoveryTerminalRecord } from "./RecoveryTerminalRecord";
 import {
   EXECUTION_RECOVERY_ACTION_LABEL,
   EXECUTION_RECOVERY_ENTRY_HINT,
@@ -262,22 +263,13 @@ export function OfficeRecoveryRecord({
   const terminal = executionRecoveryTerminalReason(card.verdict);
   if (terminal) {
     return (
-      <details
-        className="office-recovery-record is-terminal"
-        aria-label="已结束的恢复记录"
-        data-operation-id={card.operationId}
-        data-recovery-terminal={terminal}
-      >
-        <summary>
-          <strong>{executionRecoveryBadge(card.verdict)}</strong>
-          <span className="office-recovery-record-summary">
-            {executionRecoveryTerminalSummary(card.verdict)}
-          </span>
-        </summary>
+      <RecoveryTerminalRecord className="office-recovery-record" kind={terminal} operationId={card.operationId}
+        title={executionRecoveryBadge(card.verdict)} summary={executionRecoveryTerminalSummary(card.verdict)}>
+
         <p>{executionRecoveryDetail(card.verdict)}</p>
         <p>{executionRecoveryProgress(card.verdict, card)}</p>
         <p>{executionRecoveryNote(card.verdict)}</p>
-      </details>
+      </RecoveryTerminalRecord>
     );
   }
   return (

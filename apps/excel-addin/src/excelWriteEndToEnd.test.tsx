@@ -39,7 +39,7 @@ const RECOVERY_RESUME_BUTTON = /^继续剩余 \d+ 步$/;
 import { act } from "react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import App from "./App";
-import { closeExcelReviewCopy, prepareExcelReviewLayout, arrangeExcelReviewLayout, executeWorksheetDeletion, openWorksheetCheckpoint, restoreWorksheetCheckpoint, confirmWorksheetCheckpointBackup } from "./api";
+import { closeExcelReviewCopy, selectExcelReviewCopySheet, prepareExcelReviewLayout, arrangeExcelReviewLayout, executeWorksheetDeletion, openWorksheetCheckpoint, restoreWorksheetCheckpoint, confirmWorksheetCheckpointBackup } from "./api";
 import { inspectOfficeAuthorizedTarget } from "./officeAuthorizedTarget";
 import { checkIntent, streamAssistantResponse, understandMessage, continuePlanningTask, getPlanningTaskStatus } from "./api";
 import {
@@ -211,6 +211,10 @@ vi.mock("./api", async (importOriginal) => ({
   // 本机窗口排列服务：替身不模拟它，明确拒绝（产品会如实降级为"手动排列"）。
   arrangeExcelReviewLayout: vi.fn(),
   closeExcelReviewCopy: vi.fn(),
+  selectExcelReviewCopySheet: vi.fn(async () => ({status:'selected'})),
+  setExcelReviewCopyViewing: vi.fn(async (_request, viewing) => viewing
+    ? {status:'arranged',layoutVersion:3,copySide:'left',originalSide:'right',synchronousScrolling:'enabled'}
+    : {status:'suspended',copyRetained:true}),
   prepareExcelReviewLayout: vi.fn(async () => {
     throw new Error("test-host: 未提供本机窗口排列服务");
   })
@@ -804,9 +808,8 @@ describe("主表执行结果审阅（真实 App/执行器，宿主与网络替�
     expect(text(reopened)).toContain('从第 3 步继续并完成');
     const writes=contentWrites(host.originalWrites());
     fireEvent.click(reopened.getByRole('button',{name:'双视图对比'}));
-    await waitFor(()=>expect(host.createWorkbookCalls()).toHaveLength(1));
-    const seed=host.seedEntries(0)['xl/worksheets/sheet1.xml'];
-    expect(seed).toContain('-101');expect(seed).toContain('-202');expect(seed).toContain('-303');
+    await waitFor(()=>expect(text(reopened)).toContain('没有保留完整的执行前表快照'));
+    expect(host.createWorkbookCalls()).toHaveLength(0); // Never manufacture a blank "whole sheet" from partial undo data.
     expect(contentWrites(host.originalWrites())).toEqual(writes);
     if(outcome==='confirm') {
       const confirm=reopened.getByRole('button',{name:'确认全部变更'});
@@ -934,8 +937,8 @@ describe("主表执行结果审阅（真实 App/执行器，宿主与网络替�
     await waitFor(() => expect(host.createWorkbookCalls()).toHaveLength(1));
     const seed = host.seedEntries(0)["xl/worksheets/sheet1.xml"];
     expect(seed).not.toContain("<f>");
-    expect(seed).not.toContain("票房");
-    expect(text(view)).toContain("公式采用当时的值，不重新计算");
+    expect(seed).toContain("票房"); // Unchanged context on the authorized target is part of the before image.
+    expect(text(view)).toContain("公式采用执行前的值，不重新计算");
     expect(contentWrites(host.originalWrites())).toHaveLength(writes);
     expect(view.getByRole("button", { name: "确认全部变更" })).toBeTruthy();
     fireEvent.click(view.getByRole("button", { name: "放弃全部变更" }));
@@ -1009,9 +1012,9 @@ describe("主表执行结果审阅（真实 App/执行器，宿主与网络替�
     fireEvent.click(view.getByRole("button", { name: "双视图对比" }));
     await waitFor(() => expect(host.createWorkbookCalls()).toHaveLength(1));
     const xml = host.seedEntries(0)["xl/worksheets/sheet1.xml"];
-    expect(xml).not.toContain("票房");
+    expect(xml).toContain("票房");
     expect(xml).toContain("执行前旧值");
-    expect(xml).not.toContain("不应复制的区域外数据");
+    expect(xml).toContain("不应复制的区域外数据"); // Same authorized sheet; not an unauthorized source sheet.
     expect(xml).toContain('r="E1"');
     expect(xml).not.toContain("<f>");
     expect(xml).not.toContain("上座率");
@@ -1122,8 +1125,10 @@ describe("主表执行结果审阅（真实 App/执行器，宿主与网络替�
   it("放弃调用真正撤销，恢复目标且保留区域外内容", async () => {
     const view = await sendPlan(reviewPlan); await stageReview(view);
     expect(host.cell(SHEET, "G1")).toBe("合计");
+    expect(host.conditionalFormatCount(SHEET)).toBeGreaterThan(0);
     fireEvent.click(view.getByRole("button", { name: "放弃全部变更" }));
     await waitFor(() => expect(text(view)).toContain("已放弃并恢复"));
+    expect(host.conditionalFormatCount(SHEET)).toBe(0);
     expect(host.cell(SHEET, "G1")).toBe("");
     expect(host.cell(SHEET, "E1")).toBe("");
     expect(host.cell(SHEET, "B2")).toBe(1200);
@@ -1504,13 +1509,27 @@ describe("Excel 写侧：三步公式计划自动执行（阻断条件回归）"
     await waitFor(()=>expect(host.createWorkbookCalls()).toHaveLength(1));
     const picker = await view.findByRole('button', {name:'结果一'});
     fireEvent.click(view.getByRole('button', {name:'结果二'}));
-    await waitFor(()=>expect(host.createWorkbookCalls()).toHaveLength(2));
+    await waitFor(()=>expect(selectExcelReviewCopySheet).toHaveBeenCalledTimes(1));
+    expect(host.createWorkbookCalls()).toHaveLength(1);
     expect(host.seedEntries(0)['xl/worksheets/sheet1.xml']).toContain('执行前1');
-    expect(host.seedEntries(1)['xl/worksheets/sheet1.xml']).toContain('执行前2');
-    expect(host.seedEntries(1)['xl/worksheets/sheet1.xml']).not.toContain('执行前1');
-    expect(host.seedEntries(1)['xl/worksheets/sheet1.xml']).not.toContain('980');
+    expect(host.seedEntries(0)['xl/worksheets/sheet2.xml']).toContain('执行前2');
+    expect(host.seedEntries(0)['xl/worksheets/sheet3.xml']).toContain('执行前3');
+    expect(host.seedEntries(0)['xl/workbook.xml']).toContain('<sheet name="结果一"');
+    expect(host.seedEntries(0)['xl/workbook.xml']).toContain('<sheet name="结果二"');
+    expect(host.seedEntries(0)['xl/workbook.xml']).toContain('<sheet name="结果三"');
+    expect(host.seedEntries(0)['xl/workbook.xml']).not.toContain('<sheet name="EB_');
+    expect(host.seedEntries(0)['xl/worksheets/sheet2.xml']).not.toContain('执行前1');
+    expect(host.seedEntries(0)['xl/worksheets/sheet2.xml']).not.toContain('980');
     expect(host.originalWrites()).toHaveLength(written);
     await waitFor(()=>expect((view.getByRole('button', {name:'结果二'}) as HTMLButtonElement).disabled).toBe(false));
+    fireEvent.click(view.getByRole('button', {name:'退出双视图'}));
+    await view.findByRole('button', {name:'双视图对比'});
+    fireEvent.click(view.getByRole('button', {name:'双视图对比'}));
+    await waitFor(()=>expect((view.getByRole('button', {name:'退出双视图'}) as HTMLButtonElement).disabled).toBe(false));
+    fireEvent.click(view.getByRole('button', {name:'结果一'}));
+    await waitFor(()=>expect((view.getByRole('button', {name:'结果一'}) as HTMLButtonElement).disabled).toBe(false));
+    expect(host.createWorkbookCalls()).toHaveLength(1);
+    expect(host.originalWrites()).toHaveLength(written);
     fireEvent.click(view.getByRole('button',{name:'确认全部变更'}));
     await waitFor(()=>expect(view.container.querySelector('.result-review-composer')).toBeNull());
     expect(host.originalWrites()).toHaveLength(written);
@@ -4562,7 +4581,7 @@ describe("Excel 未完成执行：重开后从账本材料撤销已写入的内�
    * 找回审阅，走 `adoptCompleted`（那条路上没有 `prepare`/`execute`，所以重开一次不会
    * 多写一次）。这条用例钉住三件事：入口回来了、内容没被重写、确认只清标记。
    */
-  it("执行完成但没处理审阅 → 重开窗格后审阅入口回来，且一个单元格都不再写", async () => {
+  it.each(['confirm', 'discard', 'changed'] as const)("执行完成但没处理审阅 → 重开窗格后审阅入口回来，且一个单元格都不再写（%s）", async outcome => {
     const { view, ledger } = await runToInterrupted();
     const operationId = ledger.current().operationId;
     await reconcileInFlight(view);
@@ -4647,6 +4666,27 @@ describe("Excel 未完成执行：重开后从账本材料撤销已写入的内�
      * 这是"清理标记 ≠ 用户确认"的可观测证据（标记清理本身是展示层收尾）。
      */
     expect(vi.mocked(sendExecutionReview)).not.toHaveBeenCalled();
+
+    if (outcome !== 'confirm') {
+      if (outcome === 'changed') host.setCell(RESULTS[0], 'B2', '用户后续修改');
+      const beforeDiscard = contentWrites(host.originalWrites()).length;
+      fireEvent.click(reopened.getByRole('button', {name:'放弃全部变更'}));
+      if (outcome === 'discard') {
+        await waitFor(() => expect(sendExecutionReview).toHaveBeenCalledWith('office', operationId, 'discarded'));
+        expect(RESULTS.map(name => host.cell(name, 'B2'))).toEqual(['','','']);
+        expect(contentWrites(host.originalWrites()).length).toBeGreaterThan(beforeDiscard);
+        expect(reopened.queryByRole('button', {name:'放弃全部变更'})).toBeNull();
+      } else {
+        await waitFor(() => expect(text(reopened)).toContain('未能放弃本次变更'));
+        expect(host.cell(RESULTS[0], 'B2')).toBe('用户后续修改');
+        expect(host.cell(RESULTS[1], 'B2')).toBe(FORMULAS[1]);
+        expect(contentWrites(host.originalWrites())).toHaveLength(beforeDiscard);
+        expect(sendExecutionReview).not.toHaveBeenCalled();
+      }
+      expect(vi.mocked(startOfficeAction).mock.calls.length).toBe(actionCalls.start);
+      expect(vi.mocked(finishOfficeExecution).mock.calls.length).toBe(actionCalls.finish);
+      return;
+    }
 
     fireEvent.click(reopened.getByRole("button", { name: "确认全部变更" }));
     await waitFor(() =>
