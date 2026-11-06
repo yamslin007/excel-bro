@@ -1,3 +1,11 @@
+## 2026-11-06：macOS 双宿主安装包
+
+Mac arm64 包同时构建 Excel 与 WPS 前端，共享一个冻结运行时及后端：Excel HTTPS localhost:3000，WPS HTTP 127.0.0.1 使用 capabilities.devServers.wpsPortCandidates 首项（当前 3889），不漂移端口。安装器以桌面用户身份将 Excel manifest 写入 wef，将 WPS ET 插件登记合并到 ~/Library/Containers/com.kingsoft.wpsoffice.mac/Data/.kingsoft/wps/jsaddons/publish.xml；保留其他插件、注释与原配置备份。损坏 XML、实体声明及符号链接拒绝改写；卸载只移除本插件的 name/type 条目，保留用户模型配置。重开 Excel/WPS 后加载入口，WPS 版本须具备 JS 加载项能力。
+
+PyInstaller 显式 collect-all claude_agent_sdk，包含平台原生 CLI；Mac 构建时执行冻结程序 --self-test，检查后端导入、双端资源、CLI --version，再在临时 home 验证注册/卸载，不启动 8765 或操作工作簿。产出 .pkg 及 SHA-256；当前未做 Apple 签名/公证。Windows 的打包/注册流程不在本次变更范围，已有 Excel-only 安装器须单独升级，不能据此宣称 Windows 双宿主安装已完成。
+
+自动化已实现；Mac 双端实际入口显示、安装器权限、沙盒和 Excel/WPS API 兼容性仍待实机验收。具体构建结果见本轮交付。
+
 ## 2026-11-06：本轮提交前验证
 
 本轮打包双端审阅/恢复与副本生命周期、对话与外观、统一模型连接和 SDK 协议适配的代码、测试、配置与文档；不纳入临时目录、运行数据、真实工作簿及测试产物。
@@ -2225,7 +2233,7 @@ Office 加载项清单的 `<Version>` 必须至少为 `1.0.0.0`，并包含顶�
 
 mac 包只能在 macOS 上构建，仓库通过 `.github/workflows/build-mac.yml` 在
 GitHub Actions 上完成：`workflow_dispatch` 手动触发或推送 `v*` 标签，matrix
-同时产出 x86_64（macos-13）和 arm64（macos-14）两个 `.pkg`。本地有 Mac 时也可
+当前产出 arm64（macos-14）`.pkg`，未产出 Intel 包。本地有 Mac 时也可
 直接执行：
 
 ```bash
