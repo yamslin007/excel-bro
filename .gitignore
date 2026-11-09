@@ -24,3 +24,11 @@ model-connections.json
 # 反向变异脚本的取证产物（日志、摘要），不进版本库
 .tmp-mutations/
 .workbuddy/
+
+# Local acceptance scratch scripts, snapshots and pytest run directories.
+/.tmp-*
+/.tmp_*
+/tmp-wps-rows.json
+/server/tests/.tmp-*/
+/server/tests/.tmp_*/
+/server/tests/.pytest_tmp/
