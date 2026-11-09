@@ -4,6 +4,7 @@ import {
   EXECUTION_RECOVERY_ENTRY_HINT,
   EXECUTION_RECOVERY_TITLE,
   executionRecoveryActions,
+  recoveryCanRecheck,
   executionRecoveryBadge,
   executionRecoveryDetail,
   executionRecoveryNote,
@@ -120,10 +121,22 @@ export function OfficeRecoveryPanel({
   primaryLabel,
   onAction,
   onReverify,
-  primaryEntryVisible
+  primaryEntryVisible,
+  onInspectWritten,
+  onContinueLatest,
+  onUndoWritten,
+  latestUnavailable,
+  onSelectSheets,
+  writtenInspection
 }: {
   card: OfficeRecoveryCard;
   busy: boolean;
+  onInspectWritten?: () => void;
+  onContinueLatest?: () => void;
+  onUndoWritten?: () => void;
+  latestUnavailable?:string;
+  onSelectSheets?:()=>void;
+  writtenInspection?: string;
   undo?: OfficeRecoveryUndoNotice;
   /** 主操作此刻叫什么（宿主用同一份 facts 从共享判据算）。指路句里引用它，不另起名字。 */
   primaryLabel: string;
@@ -195,7 +208,13 @@ export function OfficeRecoveryPanel({
           </div>
         )}
       </div>
+      {latestUnavailable && <p>{latestUnavailable}</p>}
+      {writtenInspection && <p role="status" data-written-inspection>{writtenInspection}</p>}
       <div className="office-recovery-panel-actions">
+        {onSelectSheets && <button type="button" className="primary-button" disabled={busy} onClick={onSelectSheets}>选择工作表并继续</button>}
+        {onUndoWritten && <button type="button" className="secondary-button" disabled={busy} onClick={onUndoWritten}>撤销本次已写部分</button>}
+        {onContinueLatest && <button type="button" className="primary-button" disabled={busy} onClick={onContinueLatest}>按最新数据继续</button>}
+        {onInspectWritten && <button type="button" className="secondary-button" disabled={busy} onClick={onInspectWritten}>查看已写部分</button>}
         {/*
           主按钮（核对 / 继续执行）**不在这里**：它在输入框内部那块恢复操作区里，
           用同一份结论、同一个处理器。卡面只留一句"下一步去哪"，以及补记/重读这类
@@ -220,7 +239,7 @@ export function OfficeRecoveryPanel({
               : EXECUTION_RECOVERY_ACTION_LABEL[action]}
           </button>
         ))}
-        {actions.length === 0 && (
+        {actions.length === 0 && recoveryCanRecheck(card.verdict) && (
           /*
            * 没有可执行的写入动作时才给"重新核对（只读）"：用户改正授权、
            * 打开正确的工作簿之后，同一条判据重算结论，按钮自己回来。

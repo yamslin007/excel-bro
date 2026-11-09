@@ -37,6 +37,7 @@ import uuid
 from dataclasses import dataclass, field
 from typing import Any
 
+from .calculated_evidence import input_fingerprint
 from .capabilities import capability_int
 from . import dev_result_ref_fault
 from .local_results import local_results
@@ -335,10 +336,17 @@ def run_prepared_execution(
         return _unavailable_receipt(REASON_EXECUTION_ERROR)
 
     try:
+        inputs = registry.resolve(binding.scope_token,binding.scope,binding.origin,prepared.receipts,charge=False)
+        sources = [{"sheetName": block["source"]["sheetName"], "range": block["source"]["range"],
+                    "valueFingerprint": input_fingerprint(block["values"]),
+                    **({"readKind":"worksheet-used-range","readEvidence":block["source"]["readEvidence"]} if block["source"].get("readEvidence") else {})}
+                   for block in inputs["datasets"]]
+        if any(s.get("readEvidence") for s in sources):
+            sources = [{"readKind":"range",**s} for s in sources]
         registered = local_results.register(
-            binding.task_id, data_result, binding.source_fingerprint
+            binding.task_id, data_result, binding.source_fingerprint, calculation_sources=sources
         )
-    except ValueError:
+    except (ValueError, DatasetRejected):
         return _unavailable_receipt(REASON_EXECUTION_ERROR)
 
     # 开发验收入口（A1-E1）：本条是**该任务的第一条 Python 结果**时，把用户的显式

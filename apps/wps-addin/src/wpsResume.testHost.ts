@@ -152,8 +152,8 @@ export function fixture(options: {
     return {startRow, startColumn, endRow: Math.max(startRow, endRow), endColumn: Math.max(startColumn, endColumn)};
   };
   const sheetNames = names;
-  const sheets: WpsWorksheet[] = sheetNames.map(Name => {
-    const sheet: WpsWorksheet = {Name, ProtectContents: false,
+  const sheets: WpsWorksheet[] = sheetNames.map((Name,index) => {
+    const sheet: WpsWorksheet = {Name, SId: index+101, ProtectContents: false,
       Range: (first: WpsRange | string, last?: WpsRange | string) => makeRange(Name, rectOf(first, last))};
     Object.defineProperty(sheet, "UsedRange", {get: () => makeRange(Name, usedRect(Name))});
     return sheet;
@@ -175,5 +175,5 @@ export function fixture(options: {
     workbookIdentity:"wps-path:c:\\data\\test.xlsx", descriptor:ledger.wpsRecoveryDescriptor(prepared),
     authorizedSheetNames:authorizedIndexes.map(index => sheetNames[index - 1]),totalActions:3,nextActionIndex:2,inFlightActionIndex:null,
     ownerActive:false,canResume:true,requiresReconciliation:false};
-  return {application,prepared,state,cells,writes,storage};
+  return {application,prepared,state,cells,writes,storage,sheets};
 }

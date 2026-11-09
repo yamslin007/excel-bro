@@ -26,7 +26,7 @@ import { getWpsApplication } from "./wpsHost";
 vi.mock("../../excel-addin/src/api", async (importOriginal) => {
   const actual = await importOriginal<typeof import("../../excel-addin/src/api")>();
   const discovery = await import("./wpsPendingDiscovery.testHost");
-  return { ...actual, ...discovery.pendingDiscoveryApiStubs(), understandMessage: vi.fn(async () => ({ kind: "needs_workbook_context", summary: "需要字段结构", provider: "model" })), listModels: vi.fn(), getModelSettings: vi.fn(), validatePlan: vi.fn() };
+  return { ...actual, listWorksheetCheckpoints: vi.fn(async () => []), ...discovery.pendingDiscoveryApiStubs(), understandMessage: vi.fn(async () => ({ kind: "needs_workbook_context", summary: "需要字段结构", provider: "model" })), listModels: vi.fn(), getModelSettings: vi.fn(), validatePlan: vi.fn() };
 });
 vi.mock("./wpsReadonlyAgent", () => ({ runWpsReadonlyTurn: vi.fn() }));
 vi.mock("./wpsHost", async (importOriginal) => {
@@ -248,7 +248,7 @@ async function reopen() {
   document.body.innerHTML = "";
   const reopened = await mount(panel());
   await until(
-    () => reopened.container.querySelector<HTMLButtonElement>(".model-picker-trigger")?.title.includes("当前模型：第一个连接") ?? false,
+    () => Boolean(reopened.container.querySelector(".clarification-card")),
     "重开应加载模型"
   );
   await until(
@@ -260,7 +260,7 @@ async function reopen() {
 
 function recoveryButtons(container: HTMLElement): HTMLButtonElement[] {
   return Array.from(
-    container.querySelectorAll<HTMLButtonElement>(".clarification-recovery-actions button")
+    container.querySelectorAll<HTMLButtonElement>(".task-resume-composer .recovery-composer-actions button")
   );
 }
 
@@ -370,6 +370,12 @@ describe("待答澄清：面板重载后任务仍然可继续", () => {
     // 不得谎称"数据范围已经变化"：重开本身没有给出任何变化证据。
     expect(textOf(reopened)).not.toContain("数据范围已经变化");
 
+    expect(reopened.querySelector(".message-stream .task-resume-composer")).toBeNull();
+    expect(reopened.querySelector(".message-stream .clarification-card button")).toBeNull();
+    expect(reopened.querySelector(".composer-input-region .task-resume-composer")).not.toBeNull();
+    expect(reopened.querySelector(".composer textarea")).toBeNull();
+    expect(reopened.querySelector('button[aria-label="发送"]')).toBeNull();
+    expect(runTurnMock).toHaveBeenCalledTimes(1); // refresh only restores display
     // 三件事分开说：中断原因 / 已保留的信息 / 原表写入状态。
     const facts = Array.from(reopened.querySelectorAll(".clarification-recovery-facts dt"))
       .map((node) => node.textContent);
@@ -382,10 +388,13 @@ describe("待答澄清：面板重载后任务仍然可继续", () => {
 
     // 重新授权并继续 → 触发新的一轮规划，且带的是保留的原需求。
     await click(recoveryButton(reopened, "确认此范围并继续"));
-    await until(() => runTurnMock.mock.calls.length === 2, "继续应发起新的一轮");
-    expect((runTurnMock.mock.calls[1][0] as { prompt: string }).prompt).toBe("帮我处理表格");
-    // 旧卡原位更新为"已继续"，不再摆着可点按钮。
+    await until(() => Boolean(reopened.querySelector(".composer-box .clarification-composer")), "继续后回到原问题回答模式");
+    expect(runTurnMock).toHaveBeenCalledTimes(1);
     expect(recoveryButtons(reopened)).toHaveLength(0);
+    expect(reopened.querySelector(".message-stream .clarification-card button")).toBeNull();
+    await selectOption(reopened, 0);
+    await until(() => runTurnMock.mock.calls.length === 2, "明确回答后才规划原任务");
+    expect((runTurnMock.mock.calls[1][0] as { prompt: string }).prompt).toContain("帮我处理表格");
   });
 
   it("用户显式取消是终态：重开后不会再被摆成可以继续", async () => {
@@ -399,10 +408,10 @@ describe("待答澄清：面板重载后任务仍然可继续", () => {
       () => textOf(reopened).includes("已取消本次澄清"),
       "取消后应显示终态文案"
     );
-    expect(reopened.querySelector(".clarification-recovery-actions")).toBeNull();
+    expect(reopened.querySelector(".task-resume-composer .recovery-composer-actions")).toBeNull();
 
     const again = await reopen();
-    expect(again.querySelector(".clarification-recovery-actions")).toBeNull();
+    expect(again.querySelector(".task-resume-composer .recovery-composer-actions")).toBeNull();
     expect(textOf(again)).toContain("已取消本次澄清");
     expect(runTurnMock).toHaveBeenCalledTimes(1);
   });
@@ -441,15 +450,15 @@ describe("待答澄清：面板重载后任务仍然可继续", () => {
 
     const { container } = await mount(panel());
     await until(
-      () => Boolean(container.querySelector(".clarification-recovery")),
+      () => Boolean(container.querySelector(".task-resume-composer")),
       "应渲染中断卡"
     );
     expect(textOf(container)).toContain("写入状态未知，需要核对");
     expect(textOf(container)).not.toContain("原表未写入");
     // 结果不确定时先核对，不提供"直接重跑"的入口。
     expect(recoveryButtons(container).map((button) => button.textContent)).toEqual([
-      "核对待续跑状态",
-      "取消任务"
+      "取消任务",
+      "核对待续跑状态"
     ]);
   });
 
@@ -487,7 +496,7 @@ describe("待答澄清：面板重载后任务仍然可继续", () => {
 
     const { container } = await mount(panel());
     await until(
-      () => Boolean(container.querySelector(".clarification-recovery")),
+      () => Boolean(container.querySelector(".task-resume-composer")),
       "应渲染中断卡"
     );
     expect(textOf(container)).toContain("需要核对原表");
@@ -500,8 +509,8 @@ describe("待答澄清：面板重载后任务仍然可继续", () => {
     expect(textOf(container)).toContain("写入结果无法确认");
     // 只给核对入口：重开一次不等于"可以重新生成预览并再写一遍"。
     expect(recoveryButtons(container).map((button) => button.textContent)).toEqual([
-      "核对待续跑状态",
-      "取消任务"
+      "取消任务",
+      "核对待续跑状态"
     ]);
     // 也不许出现"重新生成预览"那套说法 —— 那会诱导用户直接再写一遍。
     expect(textOf(container)).not.toContain("重新生成预览");
@@ -536,7 +545,7 @@ describe("待答澄清：面板重载后任务仍然可继续", () => {
       () => container.querySelector<HTMLButtonElement>(".model-picker-trigger")?.title.includes("当前模型：第一个连接") ?? false,
       "重开应加载模型"
     );
-    expect(container.querySelector(".clarification-recovery")).toBeNull();
+    expect(container.querySelector(".task-resume-composer")).toBeNull();
     expect(recoveryButtons(container)).toEqual([]);
     expect(textOf(container)).not.toContain("继续分析");
   });
@@ -548,7 +557,7 @@ describe("待答澄清：面板重载后任务仍然可继续", () => {
 
     const { container } = await mount(panel());
     await until(
-      () => Boolean(container.querySelector(".clarification-recovery")),
+      () => Boolean(container.querySelector(".task-resume-composer")),
       "应渲染中断卡"
     );
     // 前提锚点：点之前一次规划都没有发起，否则下面的负向断言就是空过。
@@ -566,7 +575,7 @@ describe("待答澄清：面板重载后任务仍然可继续", () => {
     expect(textOf(container)).not.toContain("写入前确认");
     // 而且必须保持挂起：卡还在、状态仍是"需要核对原表"，不伪装成已核对/已继续。
     expect(textOf(container)).toContain("需要核对原表");
-    expect(container.querySelector(".clarification-recovery")).not.toBeNull();
+    expect(container.querySelector(".task-resume-composer")).not.toBeNull();
     expect(recoveryButton(container, "核对待续跑状态")).not.toBeNull();
   });
 
@@ -606,11 +615,15 @@ describe("待答澄清：面板重载后任务仍然可继续", () => {
 
     const { container } = await mount(panel());
     await until(
-      () => Boolean(container.querySelector(".clarification-recovery")),
+      () => Boolean(container.querySelector(".task-resume-composer")),
       "应渲染中断卡"
     );
     await click(recoveryButton(container, "重新分析"));
-    await until(() => runTurnMock.mock.calls.length === 1, "继续应发起一轮");
+    await until(() => Boolean(container.querySelector(".composer-box .clarification-composer")), "回到原问题");
+    expect(runTurnMock).not.toHaveBeenCalled();
+    await type(container.querySelector<HTMLTextAreaElement>(".composer textarea"), "只查询");
+    await click(container.querySelector<HTMLButtonElement>('button[aria-label="发送回答"]'));
+    await until(() => runTurnMock.mock.calls.length === 1, "回答后继续原任务");
     await until(
       () => storedTaskResumes().some((item) => item.phase === "answer_submitted"),
       "旧卡的记录应推进到已提交"
@@ -624,7 +637,7 @@ describe("待答澄清：面板重载后任务仍然可继续", () => {
      */
     expect(kept.every((item) => item.taskId === "task-keep")).toBe(true);
     // 已确认信息也必须带过来，否则用户要重答同一个问题。
-    expect(kept.every((item) => (item.confirmations as unknown[]).length === 1)).toBe(true);
+    expect(kept.every((item) => (item.confirmations as unknown[]).some(answer => (answer as { value: string }).value === "按金额汇总"))).toBe(true);
   });
 
   it("没有恢复记录的旧卡片不被冒充成可继续分析", async () => {
@@ -648,7 +661,7 @@ describe("待答澄清：面板重载后任务仍然可继续", () => {
 
     const { container } = await mount(panel());
     await until(() => Boolean(container.querySelector(".clarification-card, .composer-box .clarification-composer")), "应恢复出卡片");
-    expect(container.querySelector(".clarification-recovery")).toBeNull();
+    expect(container.querySelector(".task-resume-composer")).toBeNull();
     expect(textOf(container)).toContain("没有可用的恢复记录");
   });
 });
@@ -667,7 +680,7 @@ describe("已提交答案：断线后不丢答案、不重复询问", () => {
       "断线后应转为可恢复的中断卡"
     );
     await until(
-      () => Boolean(container.querySelector(".clarification-recovery")),
+      () => Boolean(container.querySelector(".task-resume-composer")),
       "应给出恢复卡"
     );
     expect(textOf(container)).toContain("连接中断");
@@ -677,7 +690,7 @@ describe("已提交答案：断线后不丢答案、不重复询问", () => {
     // 重开之后仍然带着这条回答，不需要用户再回答一次同一个问题。
     const reopened = await reopen();
     await until(
-      () => Boolean(reopened.querySelector(".clarification-recovery")),
+      () => Boolean(reopened.querySelector(".task-resume-composer")),
       "重开后恢复卡仍在"
     );
     expect(textOf(reopened)).toContain("已提交的 1 项回答");
@@ -718,7 +731,7 @@ describe("重新授权不是澄清答案", () => {
     }) });
     await type(container.querySelector<HTMLTextAreaElement>('.composer textarea'), "逐行映射，空白不写入");
     await click(container.querySelector<HTMLButtonElement>('button[aria-label="发送回答"]'));
-    await until(() => Boolean(container.querySelector('.clarification-recovery')), "等待重新授权");
+    await until(() => Boolean(container.querySelector('.task-resume-composer')), "等待重新授权");
     expect(runTurnMock).toHaveBeenCalledTimes(1);
     expect(storedTaskResumes().at(-1)?.confirmations).toEqual([
       expect.objectContaining({ value: "逐行映射，空白不写入" })
@@ -750,10 +763,16 @@ describe("重新授权不是澄清答案", () => {
     expect(storedTaskResumes().at(-1)?.confirmations).toHaveLength(2);
     const reopened = await reopen();
     await click(recoveryButton(reopened, "确认此范围并继续"));
-    await until(() => runTurnMock.mock.calls.length === 4, "重开继续");
+    await until(() => Boolean(reopened.querySelector(".composer-box .clarification-composer")), "原问题待答");
+    expect(runTurnMock).toHaveBeenCalledTimes(3);
+    await type(reopened.querySelector<HTMLTextAreaElement>(".composer textarea"), "本题仅查询");
+    await click(reopened.querySelector<HTMLButtonElement>('button[aria-label="发送回答"]'));
+    await until(() => runTurnMock.mock.calls.length === 4, "回答后继续");
     const prompt = runTurnMock.mock.calls[3][0].prompt;
     expect(prompt.match(/补充确认：查询数据/g)).toHaveLength(1);
-    expect(prompt.match(/补充确认：空白保留原值/g)).toHaveLength(1);
+    // Same question ID: a new explicit answer replaces its previous answer, without duplicating other confirmations.
+    expect(prompt.match(/补充确认：空白保留原值/g)).toBeNull();
+    expect(prompt.match(/补充确认：本题仅查询/g)).toHaveLength(1);
   });
   /** 造一条"待继续"的历史：带一道题与一条已确认信息。 */
   function pendingTaskMessage(overrides: {
@@ -813,7 +832,7 @@ describe("重新授权不是澄清答案", () => {
 
     const { container } = await mount(panel());
     await until(
-      () => Boolean(container.querySelector(".clarification-recovery")),
+      () => Boolean(container.querySelector(".task-resume-composer")),
       "应渲染中断卡"
     );
     await click(recoveryButton(container, "重新分析"));
@@ -837,11 +856,12 @@ describe("重新授权不是澄清答案", () => {
 
     const { container } = await mount(panel());
     await until(
-      () => Boolean(container.querySelector(".clarification-recovery")),
+      () => Boolean(container.querySelector(".task-resume-composer")),
       "应渲染中断卡"
     );
     await click(recoveryButton(container, "重新分析"));
-    await until(() => runTurnMock.mock.calls.length === 1, "继续应发起一轮");
+    await until(() => Boolean(container.querySelector(".composer-box .clarification-composer")), "回到原问题");
+    expect(runTurnMock).not.toHaveBeenCalled();
 
     for (const card of storedClarifications()) {
       expect(card.answer).toBeUndefined();
@@ -862,7 +882,7 @@ describe("重新授权不是澄清答案", () => {
 
     const { container } = await mount(panel());
     await until(
-      () => Boolean(container.querySelector(".clarification-recovery")),
+      () => Boolean(container.querySelector(".task-resume-composer")),
       "应渲染中断卡"
     );
     await click(recoveryButton(container, "重新分析"));
@@ -882,7 +902,7 @@ describe("重新授权不是澄清答案", () => {
 
     const { container } = await mount(panel());
     await until(
-      () => Boolean(container.querySelector(".clarification-recovery")),
+      () => Boolean(container.querySelector(".task-resume-composer")),
       "应渲染中断卡"
     );
     await click(recoveryButton(container, "重新分析"));
@@ -937,5 +957,29 @@ describe("隐私边界：恢复记录只带定位、阶段、原需求与用户�
         ].sort()
       );
     }
+  });
+});
+
+
+describe("恢复操作只属于选定的原消息", () => {
+  it("两条中断任务只展示一套按钮，取消选中的任务不取消另一条；刷新不规划", async () => {
+    const one=suspendedWriteMessage({taskId:"task-one",phase:"awaiting_clarification",blocker:"network",resumability:"replan",writeState:"not_written"});
+    const two={...suspendedWriteMessage({taskId:"task-two",phase:"awaiting_clarification",blocker:"network",resumability:"replan",writeState:"not_written"}),id:"m2"};
+    one.clarification.reason="宿主来源读取失败，原因尚待核实";
+    seedHistory([one,two]);getWpsApplicationMock.mockReturnValue(hostStub({sheetNames:["订单"]}).application);
+    const {container}=await mount(panel());
+    await until(()=>Boolean(container.querySelector(".task-resume-composer")),"原任务应接管输入区");
+    expect(container.querySelectorAll(".task-resume-composer")).toHaveLength(1);
+    expect(container.querySelector(".task-resume-composer")?.getAttribute("data-task-id")).toBe("task-two");
+    const select=container.querySelector<HTMLSelectElement>('select[aria-label="选择中断的澄清任务"]')!;
+    await act_(()=>{select.value="m1";select.dispatchEvent(new Event("change",{bubbles:true}));});
+    expect(container.querySelector(".composer-input-region")?.textContent).toContain(one.clarification.reason);
+    expect(container.querySelector(".message-stream .clarification-card button")).toBeNull();
+    await click(recoveryButton(container,"取消任务"));
+    const records=storedTaskResumes();
+    expect(records.find(record=>record.taskId==="task-one")?.resumability).toBe("unavailable");
+    expect(records.find(record=>record.taskId==="task-two")?.resumability).toBe("replan");
+    expect(container.querySelector(".task-resume-composer")?.getAttribute("data-task-id")).toBe("task-two");
+    expect(runTurnMock).not.toHaveBeenCalled();
   });
 });

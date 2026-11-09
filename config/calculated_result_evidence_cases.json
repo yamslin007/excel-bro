@@ -1,0 +1,49 @@
+{
+  "values": [
+    [
+      null,
+      true,
+      false,
+      0,
+      -0.0,
+      1.0,
+      1e-07,
+      1e+20,
+      "测试😀"
+    ]
+  ],
+  "inputFingerprint": "calc:v1:508d987c",
+  "actions": [
+    {
+      "type": "writeValues",
+      "sheet": "Target",
+      "range": "A1:A1",
+      "values": [
+        [
+          5
+        ]
+      ]
+    },
+    {
+      "type": "writeValues",
+      "sheet": "Target",
+      "range": "A2:A2",
+      "values": [
+        [
+          10
+        ]
+      ]
+    },
+    {
+      "type": "writeValues",
+      "sheet": "Target",
+      "range": "A3:A3",
+      "values": [
+        [
+          15
+        ]
+      ]
+    }
+  ],
+  "outputFingerprint": "calc:v1:f05b32f1"
+}

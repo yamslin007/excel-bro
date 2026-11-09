@@ -1,4 +1,5 @@
 import { describe, expect, it } from "vitest";
+import { wpsReconcileVerdict, wpsReconcileActions } from "./wpsExecutionReconcile";
 import type { WpsExecutionState } from "../../excel-addin/src/contracts";
 import type { WpsApplication, WpsRange } from "./wpsHost";
 import { matrixFingerprintV2, wpsFormatEvidenceFingerprint } from "./wpsPlanExecutor";
@@ -9,7 +10,7 @@ const fp = (value: string | null) => matrixFingerprintV2([[value]], [[value]]);
 
 function fixture(values: Record<string, unknown> = { A1: "after", B2: "before" }) {
   const reads: string[] = [];
-  const sheet = (name: string) => ({ Name: name, Range(address: string) {
+  const sheet = (name: string) => ({ Name: name, SId:`fixture-${name}`, Range(address: string) {
     const value = values[address];
     return { Rows: { Count: 1 }, Columns: { Count: 1 },
       get Value2() { reads.push(`${name}!${address}`); return value; },
@@ -23,7 +24,7 @@ function fixture(values: Record<string, unknown> = { A1: "after", B2: "before" }
     workbookIdentity: "wps-path:c:\\data\\test.xlsx", revision: 2, authorizedSheetNames: ["Allowed"],
     ownerActive: false, canResume: true, requiresReconciliation: false,
     nextActionIndex: 1, totalActions: 2, inFlightActionIndex: null,
-    descriptor: { actions: ["A1", "B2"].map((range, actionIndex) => ({
+    descriptor: { targetWorksheetEvidence:{version:1,host:"wps",workbookIdentity:"wps-path:c:\\data\\test.xlsx",targets:[{name:"Allowed",id:"SId:fixture-Allowed"}]}, actions: ["A1", "B2"].map((range, actionIndex) => ({
       actionIndex, type: "writeValues", sheet: "Allowed", range,
       rowCount: 1, columnCount: 1, cellCount: 1, previewFingerprint: fp("before"), expectedFingerprint: fp("after")
     })) }
@@ -174,7 +175,7 @@ function formatFixture(cells: [Partial<FormatCell>, Partial<FormatCell>]) {
     // 1 行 2 列：`Item(1, c)` 就是第 c 格（逐格定位，绝不回退整块）。
     Item: (_row: number, column: number) => cellAt(column - 1)
   } as unknown as WpsRange);
-  const sheet = { Name: "Allowed", Range: () => range };
+  const sheet = { Name: "Allowed", SId:"fixture-Allowed", Range: () => range };
   const application = {
     ActiveWorkbook: {
       Name: "test.xlsx",
@@ -206,6 +207,7 @@ function formatState(
     totalActions: 1,
     inFlightActionIndex: 0,
     descriptor: {
+      targetWorksheetEvidence:{version:1,host:"wps",workbookIdentity:"wps-path:c:\\data\\test.xlsx",targets:[{name:"Allowed",id:"SId:fixture-Allowed"}]},
       actions: [
         {
           actionIndex: 0,
@@ -229,6 +231,19 @@ const BEFORE: Array<Partial<FormatCell>> = [{ bold: false, size: 11 }, { bold: f
 const AFTER: Array<Partial<FormatCell>> = [{ bold: true, size: 14 }, { bold: true, size: 14 }];
 
 describe("格式动作的现场核对：按格式证据指纹判断写前 / 写后 / 都不是", () => {
+  it("写前写后格式相同：真实只读入口停止，不能补记或执行后续步骤", () => {
+    const { application, writes } = formatFixture([{bold:false,size:11}, {bold:false,size:11}]);
+    const state = formatState(BEFORE, BEFORE);
+    const inspected = inspectWpsRecoveryStateDetail(application, state, [1]);
+    expect(inspected.outcome).toBe("unknown");
+    expect(inspected.code).toBe("format_evidence_indistinguishable");
+    const verdict = wpsReconcileVerdict({state,identityMatch:true,localInspection:inspected.outcome,
+      formatEvidenceIndistinguishable: inspected.code === "format_evidence_indistinguishable"});
+    expect(verdict.kind).toBe("insufficient");
+    expect(verdict).toMatchObject({detail:expect.stringContaining("写前与预期写后的格式相同")});
+    expect(wpsReconcileActions(verdict)).toEqual(["dismiss"]);
+    expect(writes()).toBe(0);
+  });
   it("在途动作已是写后 → 已完成，且全程零写入", () => {
     const { application, writes } = formatFixture([{ bold: true, size: 14 }, { bold: true, size: 14 }]);
     expect(inspectWpsRecoveryState(application, formatState(BEFORE, AFTER), [1])).toBe("completed");
@@ -304,15 +319,15 @@ describe("现场核对的原因码：每条失败路径各自可辨", () => {
 
   it("账本登记的表不在当前授权里 → authorized_sheet_not_allowed", () => {
     const { application, state } = fixture();
-    expect(inspectWpsRecoveryStateDetail(application, state, [2]).code).toBe("authorized_sheet_not_allowed");
+    expect(inspectWpsRecoveryStateDetail(application, state, [2]).code).toBe("target_identity_authorization");
   });
 
   it("动作目标表不在当前授权里 → action_sheet_not_allowed", () => {
     const { application, state, reads } = fixture();
     state.descriptor.actions[1].sheet = "Other";
     const detail = inspectWpsRecoveryStateDetail(application, state, [1]);
-    expect(detail.code).toBe("action_sheet_not_allowed");
-    expect(detail.actionIndex).toBe(1);
+    expect(detail.code).toBe("target_identity_binding");
+    expect(detail.phase).toBe("identity");
     // 校验阶段就停住，一个值都没读。
     expect(reads).toEqual([]);
   });
@@ -324,7 +339,7 @@ describe("现场核对的原因码：每条失败路径各自可辨", () => {
     state.authorizedSheetNames = ["Allowed"];
     state.descriptor.actions[0].sheet = "Allowed";
     state.descriptor.actions[1].sheet = "Other";
-    expect(inspectWpsRecoveryStateDetail(application, state, [1, 2]).code).toBe("action_sheet_not_authorized");
+    expect(inspectWpsRecoveryStateDetail(application, state, [1, 2]).code).toBe("target_identity_binding");
   });
 
   it("动作序号错位 → action_index_mismatch", () => {
@@ -404,8 +419,8 @@ describe("现场核对的原因码：每条失败路径各自可辨", () => {
     flickAfterAuthorize(application, { bookVanishes: true });
     const detail = inspectWpsRecoveryStateDetail(application, state, [1]);
     expect(detail.outcome).toBe("unknown");
-    expect(detail.code).toBe("workbook_unreadable");
-    expect(detail.phase).toBe("read");
+    expect(detail.code).toBe("target_identity_unreadable");
+    expect(detail.phase).toBe("identity");
   });
 
   it("Value2/Formula 读回 undefined（宿主未就绪）→ value_read_undefined", () => {
@@ -463,9 +478,9 @@ describe("现场核对的原因码：每条失败路径各自可辨", () => {
     flickAfterAuthorize(application, { itemThrows: true });
     const detail = inspectWpsRecoveryStateDetail(application, state, [1]);
     expect(detail.outcome).toBe("unknown");
-    expect(detail.code).toBe("inspection_threw");
-    expect(detail.phase).toBe("read");
-    expect(detail.errorName).toBe("TypeError");
+    expect(detail.code).toBe("target_identity_unreadable");
+    expect(detail.phase).toBe("identity");
+    expect(detail.errorName).toBeUndefined();
   });
 
   it("正常的两种结论不带原因码（加码不等于给正常路径加噪音）", () => {
@@ -498,7 +513,7 @@ function flickAfterAuthorize(
     (sheets as unknown as { Item: (index: number) => unknown }).Item = (index: number) => {
       if (!authorized) return originalItem(index);
       if (options.itemThrows) throw new TypeError("对象不存在");
-      return options.itemReturns!();
+      return index===1 ? {...options.itemReturns!() as object,SId:"fixture-Allowed"} : originalItem(index);
     };
   }
   if (options.bookVanishes) {

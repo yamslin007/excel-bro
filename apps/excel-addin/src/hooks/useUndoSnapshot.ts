@@ -13,6 +13,7 @@ interface UseUndoSnapshotOptions {
   onAfterUndo?: () => Promise<void> | void;
   onRestored?: (snapshot: ExecutionUndoSnapshot) => Promise<void> | void;
   beforeOperation?: () => Promise<boolean>;
+  beforeSnapshotRestore?: (snapshot:ExecutionUndoSnapshot)=>Promise<void>;
 }
 
 function snapshotCellCount(snapshot: ExecutionUndoSnapshot): number {
@@ -57,7 +58,8 @@ export function useUndoSnapshot({
   onMessage,
   onAfterUndo,
   onRestored,
-  beforeOperation
+  beforeOperation,
+  beforeSnapshotRestore
 }: UseUndoSnapshotOptions) {
   const [undoStack, setUndoStack] = useState<ExecutionUndoSnapshot[]>([]);
   /*
@@ -160,6 +162,7 @@ export function useUndoSnapshot({
       let restored = false;
       try {
         for (const snapshot of targets) {
+          await beforeSnapshotRestore?.(snapshot);
           await undoExecution(snapshot);
           undone += 1;
           await onRestored?.(snapshot);
@@ -184,7 +187,7 @@ export function useUndoSnapshot({
       }
       return restored;
     },
-    [isBusy, onStatusChange, onMessage, onAfterUndo, onRestored, beforeOperation, commitStack]
+    [isBusy, onStatusChange, onMessage, onAfterUndo, onRestored, beforeOperation, beforeSnapshotRestore, commitStack]
   );
 
   /** Discard one reviewed execution. A remounted pane may have no in-memory

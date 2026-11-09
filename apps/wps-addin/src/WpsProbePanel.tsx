@@ -24,6 +24,7 @@ import { admissionItem } from "@excel-bro/core/scopeAdmission";
 import { reportDevProbe } from "./devProbe";
 import { brandLogoUrl } from "../../excel-addin/src/brandLogo";
 import { initializeRestoredTaskPaneWidth } from "./ribbon";
+import type { SourceScopePickerRequest } from '../../excel-addin/src/hooks/useSourceAuthorizationTask';
 import WpsAgentPanel from "./WpsAgentPanel";
 import { loadWpsPinnedSelection, saveWpsPinnedSelection } from "./wpsPinnedSelection";
 import { getWpsApplication, readWpsHostProbe, type WpsHostProbe } from "./wpsHost";
@@ -66,6 +67,7 @@ export default function WpsProbePanel() {
   const [draftIndexes, setDraftIndexes] = useState<number[]>([]);
   const [draftMode, setDraftMode] = useState<"auto" | "manual">("auto");
   const [scopeOpen, setScopeOpen] = useState(false);
+  const [sourceScopePicker, setSourceScopePicker] = useState<SourceScopePickerRequest | null>(null);
   const [sheetSearch, setSheetSearch] = useState("");
   const [scopeConfirming, setScopeConfirming] = useState(false);
   const [scopeError, setScopeError] = useState("");
@@ -412,6 +414,7 @@ export default function WpsProbePanel() {
     setScopeConfirming(true);
     setScopeError("");
     try {
+      if (sourceScopePicker && draftSource !== 'workbook') { setScopeError('原查询只针对当前工作簿。'); return false; }
       if (draftSource === "folder" && draftFolderKeys.length === 0) {
         setFolderScope(null);
         setScopeSource("folder");
@@ -437,6 +440,10 @@ export default function WpsProbePanel() {
       }
       const target = checked?.target ?? (draftIndexes.length === 0 ? await inspectWpsAuthorizedTarget([]) : null);
       if (!isCurrent() || !target) return false;
+      if (sourceScopePicker) {
+        const issue = await sourceScopePicker.beforeCommit(target);
+        if (issue || !isCurrent()) { setScopeError(issue ?? '选择已变化。'); return false; }
+      }
       const nextProbe = runProbe();
       if (nextProbe.status !== "ready") return false;
       const nextMetadata = listWpsWorksheets(getWpsApplication());
@@ -461,6 +468,10 @@ export default function WpsProbePanel() {
       setDraftIndexes(nextIndexes);
       try { saveWpsPinnedSelection(nextMetadata, draftMode, nextIndexes); }
       catch { setScopeError("本次选择已生效，但无法保存；重开后请重新核实范围。"); }
+      if (sourceScopePicker) {
+        sourceScopePicker.committed(target);
+        setSourceScopePicker(null);
+      }
       return true;
     } catch (reason) {
       if (isCurrent()) setScopeError(reason instanceof Error ? reason.message : "暂时无法读取目标身份，请刷新后重试。");
@@ -472,7 +483,8 @@ export default function WpsProbePanel() {
   };
   const immediateScope = useImmediateScopeAuthorization({
     ready: !folderBusy && (admissionIds.length === 0 || admission.canCommit),
-    apply: commitScope
+    apply: commitScope,
+    explicitOnly: Boolean(sourceScopePicker)
   });
 
   const resolveSelectedSheetIndexes = useCallback((): readonly number[] => {
@@ -588,7 +600,7 @@ export default function WpsProbePanel() {
             <div>
               <strong>这次对话使用哪些数据？</strong>
               <span className="scope-authorization-hint" role="status">
-                勾选即授权{scopeConfirming || admission.checking ? " · 正在核对…" : "，取消勾选即撤销"}
+                {sourceScopePicker ? "勾选仅为草稿；确认后继续原查询" : "勾选即授权"}{scopeConfirming || admission.checking ? " · 正在核对…" : sourceScopePicker ? "" : "，取消勾选即撤销"}
               </span>
             </div>
             <button type="button" aria-label="关闭数据范围" onClick={discardScopeEdit}>×</button>
@@ -950,7 +962,7 @@ export default function WpsProbePanel() {
                 >↻</i>
                 {" "}刷新
               </button>
-              <button type="button" className="scope-close" data-scope-pending={immediateScope.pending} onClick={() => immediateScope.request(() => setScopeOpen(false))}>确认</button>
+              <button type="button" className="scope-close" data-scope-pending={immediateScope.pending} onClick={() => immediateScope.request(() => setScopeOpen(false))}>{sourceScopePicker ? '确认并继续查询' : '确认'}</button>
             </div>
           )}
           {folderError && <p role="alert" className="authorized-target-error">{folderError}</p>}
@@ -1009,6 +1021,7 @@ export default function WpsProbePanel() {
               }
             : null
         }
+        onSelectSourceScope={request => { setSourceScopePicker(request); if (!request) { setScopeOpen(false); return; } openScope(); setDraftSource('workbook'); setDraftMode('manual'); setSheetSearch(request.required[0] ?? ''); }}
         onOpenScope={openScope}
         scopeRestored={scopeRestored}
         scopePickerOpen={scopeOpen}
@@ -1017,6 +1030,10 @@ export default function WpsProbePanel() {
           // 用户已经明确确认过一份范围：之后不再是"重载后待确认"的场景。
           setScopeRestored(false);
           const nextMetadata = listWpsWorksheets(getWpsApplication());
+          // This callback follows explicit, verified scope consent. Keep the manual
+          // resolver's metadata baseline together with the selected indexes; this
+          // is session selection state, not durable identity for a writable result.
+          manualScopeMetadata.current = nextMetadata;
           setMetadata(nextMetadata);
           setProbe(runProbe());
           setScopeMode("manual");

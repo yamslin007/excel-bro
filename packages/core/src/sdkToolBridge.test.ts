@@ -32,6 +32,19 @@ const BINDING: SdkBridgeBinding = {
 const OP = "op_" + "1".repeat(32);
 const FP = "a".repeat(64);
 
+it("pins registered purpose from poll before calling the host, refusing a changed or missing purpose",async()=>{
+  const state=applyBridgeProgressEvent(createSdkBridgeState(BINDING),{bridgeTool:{operationId:OP,tool:"query_table"}});
+  const result=await serviceBridgeOnce({...state,pollRequested:true},{
+    poll:async()=>({generation:1,calls:[{...call(),planningGoal:"read_only"}]}),
+    verify:async binding=>{expect(binding.planningGoal).toBe("read_only");return {ok:true};},
+    execute:async binding=>{expect(binding.planningGoal).toBe("read_only");return {kind:"error",errorCode:"host_unavailable"};},
+    receipt:async()=>({status:"accepted",code:null})
+  });
+  expect(result.state.binding?.planningGoal).toBe("read_only");
+  expect(()=>applyBridgePollResponse(result.state,{generation:2,calls:[call()]})).toThrow();
+  expect(()=>applyBridgePollResponse(result.state,{generation:2,calls:[{...call(),planningGoal:"write_preview"}]})).toThrow();
+});
+
 function call(overrides: Partial<Record<string, unknown>> = {}) {
   return {
     operationId: OP,

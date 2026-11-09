@@ -261,3 +261,10 @@ describe("wpsReconcileVerdict 收紧后的判定", () => {
     expect(wpsReconcileActions(verdict)).toEqual(["dismiss"]);
   });
 });
+
+it("missing current authorization names the original sheet without granting it",()=>{
+ const verdict=wpsReconcileVerdict({state:state({status:"failed"}),identityMatch:true,localInspection:"unknown",missingAuthorization:["Original source"]});
+ expect(verdict).toMatchObject({kind:"blocked",reason:"authorization_missing"});
+ expect(verdict).toHaveProperty("detail",expect.stringContaining("Original source"));
+ expect(wpsReconcileActions(verdict)).not.toContain("resume");
+});

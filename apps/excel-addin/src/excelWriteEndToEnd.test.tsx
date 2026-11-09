@@ -1,3 +1,9 @@
+import {continueOfficeCellCopy,claimCellCopyRestore} from "./api";
+import {captureOfficeTargetWorksheets} from "./officeTargetWorksheetIdentity";
+import type {TargetWorksheetEvidence} from "@excel-bro/core/targetWorksheetIdentity";
+import {listWorksheetCheckpoints,worksheetCheckpointStatus} from "./api";
+import {queryRows,queryArguments,queryCall,compileQueryResult,cellCopyRows,cellCopyArguments} from "./queryRecovery.testHost";
+import {calculatedInputFingerprint,calculatedOutputFingerprint,resetCalculatedReads} from "@excel-bro/core/calculatedResultEvidence";
 // @vitest-environment jsdom
 /**
  * Excel 写侧端到端：从真实面板点击，到**真实宿主写入与回读**。
@@ -156,6 +162,8 @@ function targetFor(names: readonly string[] | null) {
 
 vi.mock("./api", async (importOriginal) => ({
   ...(await importOriginal<typeof import("./api")>()),
+  continueOfficeCellCopy:vi.fn(),
+  claimCellCopyRestore:vi.fn(async()=>undefined),
   checkHealth: vi.fn(async () => ({ status: "ok", modelConfigured: true })),
   listModels: vi.fn(async () => ({
     defaultModelId: "claude-agent-sdk",
@@ -203,6 +211,8 @@ vi.mock("./api", async (importOriginal) => ({
   sendExecutionReview: vi.fn(async () => undefined),
   // 工具桥：走真实状态机，只把"网络"换成替身（请求体与回执仍是产品代码拼的）。
   executeWorksheetDeletion: vi.fn(),
+  listWorksheetCheckpoints: vi.fn(async()=>[]),
+  worksheetCheckpointStatus: vi.fn(),
   confirmWorksheetCheckpointBackup: vi.fn(),
   openWorksheetCheckpoint: vi.fn(),
   restoreWorksheetCheckpoint: vi.fn(),
@@ -277,7 +287,9 @@ function officeLedgerState(overrides: Record<string, unknown> = {}) {
   };
 }
 
-beforeEach(() => {
+let historicalTargets:TargetWorksheetEvidence;
+function historicalTargetEvidence(names:readonly string[]) {return {...historicalTargets,workbookIdentity:`url:${BOOK_URL}`,targets:historicalTargets.targets.filter(t=>names.includes(t.name))};}
+beforeEach(async () => {
   BOOK_URL = "https://contoso.sharepoint.com/book.xlsx";
   localStorage.clear();
   vi.clearAllMocks();
@@ -285,6 +297,8 @@ beforeEach(() => {
   resetTrustedSourceReads();
   host = createHost();
   installOfficeTestHost(host);
+  historicalTargets=(await captureOfficeTargetWorksheets({id:"fixture",title:"fixture",summary:"fixture",assumptions:[],warnings:[],
+    actions:[SHEET,TARGET].map(sheet=>({type:"writeValues",sheet,range:"A1",values:[[1]]}))},`url:${BOOK_URL}`,[SHEET,TARGET])).targetWorksheetEvidence!;
   // 账本默认是"登记成功"；需要验证失败路径的用例再逐条覆盖。
   vi.mocked(registerOfficeExecution).mockResolvedValue(officeLedgerState() as never);
   vi.mocked(startOfficeAction).mockResolvedValue(officeLedgerState() as never);
@@ -507,6 +521,7 @@ const BRIDGE_OP = `op_${"7".repeat(32)}`;
 const BRIDGE_FP = "c".repeat(64);
 
 interface PlanTurnOptions {
+  failedAnswer?: {message:string;stopReason:"identity_unavailable"};
   planOrigin?: "literal_range_edit";
   pauseBeforePlan?: boolean;
   probe?: boolean;
@@ -515,7 +530,8 @@ interface PlanTurnOptions {
   /** 弹层里要遍历的表清单（默认 `ALL_SHEETS`）；自定义夹具时传它。 */
   authorizePool?: string[];
   /** 让本轮真的经工具桥读一次宿主，从而产生可信来源记录。 */
-  read?: { scope: "active" | "selected"; sheets?: string[] };
+  read?: { scope: "active" | "selected"; sheets?: string[]; arguments?:import("./contracts").QueryTableArguments };
+  prepare?: {sheet:string;range:string}[];
   /**
    * 计划**返回之前**的一下改动（改源值、改公式文本…）。
    *
@@ -549,14 +565,15 @@ async function sendPlan(
     confirmedPrompt: prompt,
     provider: "model"
   });
-  if (options.read) {
+  const actualQueryCall=options.read?.arguments?queryCall(options.read.arguments as never):null;
+  if (options.read || options.prepare) {
     vi.mocked(pollSdkBridgeTool).mockResolvedValue({
       calls: [
         {
-          operationId: BRIDGE_OP,
-          tool: "query_table",
-          arguments: bridgeQuery(options.read.scope, options.read.sheets),
-          requestFingerprint: BRIDGE_FP,
+          operationId: actualQueryCall?.operationId ?? BRIDGE_OP,
+          tool: options.prepare ? "prepare_python_data" : "query_table",
+          arguments: options.prepare ? {sources:options.prepare} : options.read!.arguments ?? bridgeQuery(options.read!.scope, options.read!.sheets),
+          requestFingerprint: actualQueryCall?.requestFingerprint ?? BRIDGE_FP,
           expiresAt: 0
         }
       ],
@@ -564,7 +581,7 @@ async function sendPlan(
     } as never);
   }
   vi.mocked(streamAssistantResponse).mockImplementation(async (_request, hooks) => {
-    if (options.read) {
+    if (options.read || options.prepare) {
       hooks?.onProgress?.({
         schemaVersion: 1,
         operationId: "turn-bridge-read",
@@ -575,7 +592,7 @@ async function sendPlan(
         status: "progress",
         title: "正在读取授权范围",
         summary: "只在本机读取已授权工作表。",
-        bridgeTool: { operationId: BRIDGE_OP, tool: "query_table" }
+        bridgeTool: { operationId: actualQueryCall?.operationId ?? BRIDGE_OP, tool: options.prepare ? "prepare_python_data" : "query_table" }
       });
       // 等这一次本地查询真的跑完（回执是执行之后发出的）。
       await waitFor(() =>
@@ -585,10 +602,10 @@ async function sendPlan(
       const receipt = vi.mocked(postSdkBridgeReceipt).mock.calls[0]?.[0] as {
         workbookIdentity?: string;
         sourceFingerprint?: string | null;
-        receipt?: { result?: { sourceSheets?: string[] }; errorCode?: string };
+        receipt?: { datasets?:unknown[]; result?: { sourceSheets?: string[] }; errorCode?: string };
       };
       expect(
-        receipt.receipt?.result?.sourceSheets,
+        options.prepare ? receipt.receipt?.datasets : receipt.receipt?.result?.sourceSheets,
         `工具执行记录必须真的读到了表（收到的是 ${JSON.stringify(receipt.receipt)}）`
       ).toBeDefined();
       /*
@@ -610,6 +627,7 @@ async function sendPlan(
       canSwitchModel: false, availableModelConnections: []
     } as never;
     options.beforePlan?.();
+    if (options.failedAnswer) return {kind:"answer",provider:"local",outcome:"failed",...options.failedAnswer};
     return { kind: "plan", provider: "model", plan: plan as never, planOrigin: options.planOrigin };
   });
 
@@ -631,7 +649,8 @@ async function sendPlan(
     target: { value: prompt }
   });
   fireEvent.click(view.getByRole("button", { name: /^发送$/ }));
-  if (options.pauseBeforePlan) await view.findByRole("button", { name: /继续分析/ });
+  if (options.failedAnswer) await waitFor(()=>expect(view.container.textContent).toContain(options.failedAnswer!.message));
+  else if (options.pauseBeforePlan) await view.findByRole("button", { name: /继续分析/ });
   else await waitFor(() => expect(view.container.querySelector(".inline-plan")).not.toBeNull(), { timeout: 4000 });
   return view;
 }
@@ -830,6 +849,15 @@ describe("主表执行结果审阅（真实 App/执行器，宿主与网络替�
   });
 
   it.each(['confirm', 'discard'])('value copy automatically executes three actions before %s', async outcome => {
+    let completedState: Awaited<ReturnType<typeof getOfficeExecutionStatus>>;
+    vi.mocked(finishOfficeExecution).mockImplementation(async(operationId,input)=>{
+      const registration=vi.mocked(registerOfficeExecution).mock.calls.at(-1)![0];
+      completedState={...officeLedgerState(),...registration,operationId,status:"completed",revision:8,
+        inFlightActionIndex:null,nextActionIndex:3,result:input.result} as Awaited<ReturnType<typeof getOfficeExecutionStatus>>;
+      return completedState;
+    });
+    vi.mocked(getOfficeExecutionStatus).mockImplementation(async()=>completedState);
+
     [111,222,333].forEach((v,i)=>host.setCell(SHEET, `B${i+2}`, v));
     [-101,-202,-303].forEach((v,i)=>host.setCell(TARGET, `B${i+2}`, v));
     const plan = {id:'auto-copy-three',title:'三次值复制',summary:'复制到目标表',assumptions:[],warnings:[],
@@ -1763,6 +1791,7 @@ describe("Excel 写侧：中断后先核对再续跑", () => {
       workbookIdentity: `url:${BOOK_URL}`,
       plan: {
         ...liveTargetPlan,
+        targetWorksheetEvidence:historicalTargetEvidence([TARGET]),
         sourceFingerprintSheets: SCOPE,
         sourceDependencySheets: [SHEET]
       },
@@ -1838,10 +1867,10 @@ describe("Excel 写侧：中断后先核对再续跑", () => {
     }
     const beforeWrites = contentWrites(host.originalWrites()).length;
     const originalFirstRow = host.matrix(TARGET, "A1:B1");
-    const plan = { ...liveTargetPlan, sourceFingerprintSheets: SCOPE, sourceDependencySheets: [SHEET],
+    const plan = { ...liveTargetPlan, targetWorksheetEvidence:historicalTargetEvidence([TARGET]), sourceFingerprintSheets: SCOPE, sourceDependencySheets: [SHEET],
       actions: [...liveTargetPlan.actions, { type: "writeFormulas" as const, sheet: TARGET, range: "A3:B3", formulas: [['="丙"', "=600"]] }] };
     pendingIndex();
-    const prior=await reconcileOfficeRangeAction({plan,operationId:OPERATION_ID,
+    const prior=await reconcileOfficeRangeAction({plan,authorizedSheetNames:SCOPE,operationId:OPERATION_ID,
       workbookIdentity:resumeState().workbookIdentity,actionIndex:0,
       before:resumeState().beforeSnapshot!,previous:null});
     expect(prior.outcome).toBe("applied");
@@ -1937,10 +1966,10 @@ describe("Excel 写侧：中断后先核对再续跑", () => {
     host.setCell(TARGET, "B2", "=980", { asFormula: true });
     const beforeWrites = contentWrites(host.originalWrites()).length;
     const originalFirstRow = host.matrix(TARGET, "A1:B1");
-    const plan = { ...liveTargetPlan, sourceFingerprintSheets: SCOPE, sourceDependencySheets: [SHEET],
+    const plan = { ...liveTargetPlan, targetWorksheetEvidence:historicalTargetEvidence([TARGET]), sourceFingerprintSheets: SCOPE, sourceDependencySheets: [SHEET],
       actions: [...liveTargetPlan.actions, { type: "writeFormulas" as const, sheet: TARGET, range: "A3:B3", formulas: [['="丙"', "=600"]] }] };
     pendingIndex();
-    const prior = await reconcileOfficeRangeAction({ plan, operationId: OPERATION_ID,
+    const prior = await reconcileOfficeRangeAction({ plan, authorizedSheetNames:SCOPE, operationId: OPERATION_ID,
       workbookIdentity: resumeState().workbookIdentity, actionIndex: 0,
       before: resumeState().beforeSnapshot!, previous: null });
     let reconciled = false;
@@ -2351,6 +2380,90 @@ describe("Excel 写侧：撤销与同表不重叠的真实支持程度", () => {
 
 
 describe("Excel native worksheet checkpoint routing", () => {
+  it("结构恢复：正式记录找回原消息，刷新不重删且可原地撤销", async () => {
+    const needsConsent=false;
+    BOOK_URL = "file:///C:/work/book.xlsx";
+    host = createHost(); installOfficeTestHost(host);
+    const executedOperationIds: string[] = [];
+    let formalRequest:import("./contracts").WorksheetDeleteCheckpointRequest;
+    vi.mocked(executeWorksheetDeletion).mockImplementation(async req => {
+      expect(req.authorizedSheets).toEqual(expect.arrayContaining(ALL_SHEETS));
+      expect(req.host).toBe("excel");
+      executedOperationIds.push(req.operationId);formalRequest=req;
+      // operationId 由执行时生成（32 位 hex），不是计划 id。
+      expect(req.operationId).toMatch(/^[a-f0-9]{32}$/);
+      if (needsConsent) return { operationId: req.operationId, status: "needs_backup_consent", backupSheets: ["#EB_RULES"], deletedSheets: [], remainingSheets: [], recoveryAvailable: false, message: "请确认额外备份许可" };
+      host.removeSheet(TARGET);
+      return { operationId: req.operationId, status: "completed", deletedSheets: [TARGET], remainingSheets: [SHEET, UNAUTHORIZED_SHEET], recoveryAvailable: true, message: "已核对剩余工作表。" };
+    });
+    vi.mocked(confirmWorksheetCheckpointBackup).mockImplementation(async req => ({ operationId: req.operationId, status: "completed", deletedSheets: [TARGET], remainingSheets: [SHEET, UNAUTHORIZED_SHEET, "#EB_RULES"], recoveryAvailable: true, message: "已核对剩余工作表。" }));
+    vi.mocked(restoreWorksheetCheckpoint).mockImplementation(async (operationId, deleted) => {
+      // 原地撤销真的把表放回原簿（替身宿主上同一份目录），后续断言才不是空转。
+      for (const name of deleted) host.addSheet(name);
+      return {
+        operationId, status: "completed", restoredSheets: [...deleted],
+        failedSheets: [], unverifiedSheets: [], repairedFormulas: 0, repairedNames: 0,
+        limitations: [], message: `已把 ${deleted.length} 张工作表放回原工作簿。`
+      } as never;
+    });
+    const plan = { id: "delete-checkpoint", title: "删除汇总表", summary: "只删除汇总表", assumptions: [], warnings: [], acceptanceCriteria: [], actions: [{ type: "deleteWorksheet", sheet: TARGET }] };
+    let view = await sendPlan(plan, "删除汇总表", { authorize: ALL_SHEETS });
+    if (needsConsent) {
+      const button = await view.findByRole("button", { name: "允许仅本地备份并继续" });
+      expect(confirmWorksheetCheckpointBackup).not.toHaveBeenCalled();
+      fireEvent.click(button);
+    }
+    await waitFor(() => expect(view.container.textContent).toContain("工作表删除已完成"));
+    const receipt={operationId:formalRequest!.operationId,status:"completed" as const,deletedSheets:[TARGET],remainingSheets:[SHEET,UNAUTHORIZED_SHEET],recoveryAvailable:true,message:"已找回全部宿主完成回执；未再次删除。"};
+    vi.mocked(listWorksheetCheckpoints).mockResolvedValue([{...receipt,conversationId:formalRequest!.conversationId!,requestMessageId:formalRequest!.requestMessageId!,workbookIdentity:formalRequest!.workbookIdentity!,createdAt:null,planTitle:"删除汇总表"}]);
+    vi.mocked(worksheetCheckpointStatus).mockResolvedValue(receipt);
+    view.unmount();localStorage.removeItem("excel-bro.worksheet-checkpoints.excel.v1");
+    const before=contentWrites(host.originalWrites()).length;
+    view=render(<App/>);
+    await waitFor(()=>expect(view.container.querySelector(".worksheet-checkpoint-card")).not.toBeNull());
+    expect(worksheetCheckpointStatus).toHaveBeenCalledWith(formalRequest!.operationId);
+    expect(contentWrites(host.originalWrites())).toHaveLength(before);expect(executeWorksheetDeletion).toHaveBeenCalledOnce();
+    expect(view.getByRole("button", { name: "↶ 撤销本次执行" })).toBeTruthy();
+    expect(executeWorksheetDeletion).toHaveBeenCalledOnce();
+    expect(view.queryByRole("button", { name: "执行到 Excel" })).toBeNull();
+    /*
+     * 结果卡必须住在**发起这次删除的那条请求消息**里，而不是聊天底部：
+     *  - 卡片所在的 `.message-row` 同时也是这条请求的计划卡；
+     *  - 消息流最后一行不是删除卡（旧实现把整份检查点列表挂在末尾）。
+     */
+    const undoButton = view.getByRole("button", { name: "↶ 撤销本次执行" });
+    const card = undoButton.closest(".worksheet-checkpoint-card") as HTMLElement;
+    expect(card).not.toBeNull();
+    expect(card.closest(".message-row")?.querySelector(".inline-plan")).not.toBeNull();
+    const stream = view.container.querySelector(".message-stream") as HTMLElement;
+    expect(stream.lastElementChild?.querySelector(".worksheet-checkpoint-card")).toBeNull();
+
+    const rowsBeforeOpen = view.container.querySelectorAll(".message-row").length;
+    fireEvent.click(undoButton);
+    await waitFor(() => expect(restoreWorksheetCheckpoint).toHaveBeenCalledOnce());
+    // 撤销是**原地**做的：对象是这次执行（同一个 operationId），且不再打开任何副本文件。
+    expect(vi.mocked(restoreWorksheetCheckpoint).mock.calls[0][0]).toBe(executedOperationIds.at(-1));
+    expect(vi.mocked(restoreWorksheetCheckpoint).mock.calls[0][1]).toEqual([TARGET]);
+    expect(openWorksheetCheckpoint).not.toHaveBeenCalled();
+    await waitFor(() => expect(view.container.textContent).toContain("已撤销本次删除"));
+    expect(card.textContent).toContain("已恢复 1 张工作表");
+    // 只更新这一张卡：不新增执行过程卡、不新增消息行。
+    expect(view.container.querySelectorAll(".message-row").length).toBe(rowsBeforeOpen);
+    expect(view.container.querySelectorAll(".worksheet-checkpoint-card").length).toBe(1);
+    // 撤销不等于"打开副本"，也不宣称原表被整体还原成某个副本。
+    expect(view.container.textContent).not.toContain("已打开恢复副本");
+    expect(view.container.textContent).not.toContain("已还原");
+    // 成功之后按钮收起（终态），不给第二次点击的机会。
+    expect(view.queryByRole("button", { name: "↶ 撤销本次执行" })).toBeNull();
+    expect(registerOfficeExecution).not.toHaveBeenCalled();
+    expect(executeWorksheetDeletion).toHaveBeenCalledOnce();
+
+    // 新会话不再继承上一段的删除卡（旧实现会把它们继续挂在消息流末尾）。
+    fireEvent.click(view.getByRole("button", { name: "新对话" }));
+    await waitFor(() => expect(view.container.querySelector(".worksheet-checkpoint-card")).toBeNull());
+    expect(executeWorksheetDeletion).toHaveBeenCalledOnce();
+  });
+
   it.each([false, true])("a fresh pure delete plan uses the checkpoint batch, backup consent=%s", async needsConsent => {
     BOOK_URL = "file:///C:/work/book.xlsx";
     host = createHost(); installOfficeTestHost(host);
@@ -3034,6 +3147,7 @@ describe("Excel 未完成执行的发现入口（真实 App / 宿主与网络替
       revision: 3,
       workbookIdentity: identity(),
       plan: {
+        targetWorksheetEvidence:historicalTargetEvidence([TARGET]),
         id: "plan-discovery",
         title: "补两格",
         summary: "写入汇总表",
@@ -3385,6 +3499,437 @@ describe("Excel 未完成执行的发现入口（真实 App / 宿主与网络替
     expect(reopened.container.querySelector(".result-review-bar")?.textContent ?? "").not.toContain("执行未完成");
   });
 
+  it("计算结果三步清空内存与索引后：靠后端发现摆卡，只续剩余动作，再走审阅收尾", async () => {
+    // 与「acceptance entry」同一套服务端状态机：第 2 步写入回读后、完成回执前中断。
+    [111, 222, 333].forEach((value, index) => host.setCell(SHEET, `B${index + 2}`, value));
+    [-101, -202, -303].forEach((value, index) => host.setCell(TARGET, `B${index + 2}`, value));
+    let state: Awaited<ReturnType<typeof getOfficeExecutionStatus>>;
+    vi.mocked(registerOfficeExecution).mockImplementation(async (request) => {
+      state = { ...request, status: "running", revision: 1, nextActionIndex: 0, inFlightActionIndex: null,
+        checkpoint: null, beforeSnapshot: null, canResume: false, requiresReconciliation: false,
+        ownerToken: "owner" } as typeof state;
+      return state;
+    });
+    vi.mocked(startOfficeAction).mockImplementation(async (_id, request) => {
+      state = { ...state, revision: state.revision + 1, inFlightActionIndex: request.actionIndex,
+        beforeSnapshot: request.beforeSnapshot, requiresReconciliation: true };
+      return state;
+    });
+    vi.mocked(completeOfficeAction).mockImplementation(async (_id, request) => {
+      state = { ...state, revision: state.revision + 1, inFlightActionIndex: null,
+        nextActionIndex: request.actionIndex + 1, checkpoint: request.checkpoint, requiresReconciliation: false };
+      return state;
+    });
+    vi.mocked(suspendOfficeExecution).mockImplementation(async () => {
+      state = { ...state, status: "needs_reconciliation", revision: state.revision + 1,
+        ownerToken: undefined, canResume: true };
+      return state;
+    });
+    vi.mocked(getOfficeExecutionStatus).mockImplementation(async () => state);
+    vi.mocked(reconcileOfficeActionReceipt).mockImplementation(async (_id, request) => {
+      expect(request.actionIndex).toBe(1);
+      expect(request.outcome).toBe("applied");
+      state = { ...state, status: "running", revision: state.revision + 1, ownerToken: "new-owner",
+        nextActionIndex: 2, inFlightActionIndex: null, requiresReconciliation: false,
+        checkpoint: request.checkpoint! };
+      return state;
+    });
+    vi.mocked(claimOfficeExecutionResume).mockImplementation(async () => {
+      state = { ...state, status: "running", revision: state.revision + 1, ownerToken: "resume-owner" };
+      return state;
+    });
+    vi.mocked(finishOfficeExecution).mockImplementation(async () => ({ ...state, status: "completed" } as never));
+
+    const plan = {id:"calculated-three",title:"计算三个结果",summary:"来源合计及倍数",assumptions:[],warnings:[],
+      localResultRef:`res_${"a".repeat(32)}`,sourceDependencySheets:[SHEET],
+      calculatedResultEvidence:undefined as import("@excel-bro/core/calculatedResultEvidence").CalculatedResultEvidence | undefined,
+      actions:[2,3,4].map((row,i)=>({type:"writeValues",sheet:TARGET,range:`B${row}`,values:[[666*(i+1)]]})),
+      acceptanceCriteria:[2,3,4].map((row,i)=>({type:"rangeEquals",sheet:TARGET,range:`B${row}`,expected:[[666*(i+1)]]}))};
+    plan.calculatedResultEvidence={version:1,resultRef:plan.localResultRef,resultFingerprint:calculatedOutputFingerprint(plan),
+      sources:[{sheetName:SHEET,range:"B2:B4",valueFingerprint:calculatedInputFingerprint([[111],[222],[333]])}]};
+    const view=await sendPlan(plan,"根据来源合计写三个计算结果",{authorize:[SHEET,TARGET],prepare:[{sheet:SHEET,range:"B2:B4"}],probe:true});
+    await waitFor(() => expect(suspendOfficeExecution).toHaveBeenCalledTimes(1));
+    expect([2, 3, 4].map((row) => host.cell(TARGET, `B${row}`))).toEqual([666, 1332, -303]);
+    expect(state!.nextActionIndex).toBe(1);
+    expect(state!.inFlightActionIndex).toBe(1);
+    const operationId = state!.operationId;
+    const before = contentWrites(host.originalWrites());
+    expect(before).toHaveLength(2);
+
+    /*
+     * 窗格重开**且本机索引不在**：换机器、清缓存、换端口都是这个样子。
+     * 不要求用户手删 localStorage —— 测试直接清掉，真机上是 DEV 面板里那个"模拟本机索引丢失"。
+     */
+    view.unmount(); resetCalculatedReads();
+    state=JSON.parse(JSON.stringify(state!));
+    clearPendingOfficeExecution(operationId);
+    expect(loadPendingOfficeExecution()).toBeNull();
+    vi.mocked(listPendingOfficeExecutions).mockImplementation(async (workbookIdentity) => ({
+      schemaVersion: 1,
+      namespace: "office",
+      workbookIdentity,
+      limit: 20,
+      truncated: false,
+      candidates: [candidate({ operationId, nextActionIndex: 1, inFlightActionIndex: 1,
+        requiresReconciliation: true, status: "needs_reconciliation" })]
+    }) as never);
+
+    const reopened = render(<App />);
+    const reconcileButton = await reopened.findByRole("button", { name: RECOVERY_CHECK_BUTTON });
+    await waitFor(() => expect((reconcileButton as HTMLButtonElement).disabled).toBe(false));
+    /*
+     * 发现只补"挂接记录"，不改授权：续跑读的就是这份索引。
+     *
+     * 授权范围本身**不跨窗格重开持久化**（已提交范围是内存态，重开后回到首读播种的
+     * "跟随当前表"），这是既有产品语义，不是发现改的 —— 所以这里不拿"已固定 2 张表"
+     * 当判据，而是看续跑有没有越过授权边界写出去（下面那两条）。
+     */
+    expect(loadPendingOfficeExecution()?.operationId).toBe(operationId);
+
+    fireEvent.click(reconcileButton);
+    await waitFor(() => expect(reconcileOfficeActionReceipt).toHaveBeenCalledTimes(1));
+    // 核对只补记回执：第 3 步还没跑，这一下不写任何单元格。
+    expect(contentWrites(host.originalWrites()).slice(before.length)).toEqual([]);
+    expect(finishOfficeExecution).not.toHaveBeenCalled();
+    const resumeButton=await reopened.findByRole("button", { name: RECOVERY_RESUME_BUTTON });
+    fireEvent.click(resumeButton);fireEvent.click(resumeButton);
+    await waitFor(() => expect(finishOfficeExecution, text(reopened)).toHaveBeenCalledTimes(1));
+    // 只补第 3 步：第 2 步已经在中断前写完（核对判定 applied），不许重放。
+    expect(contentWrites(host.originalWrites()).slice(before.length).map((write) => write.address)).toEqual(["B4"]);
+    expect([2, 3, 4].map((row) => host.cell(TARGET, `B${row}`))).toEqual([666, 1332, 1998]);
+    expect(vi.mocked(completeOfficeAction).mock.calls.map((call) => call[1].actionIndex)).toEqual([0, 2]);
+    expect(registerOfficeExecution).toHaveBeenCalledTimes(1);
+    expect(loadPendingOfficeExecution()).toBeNull();
+
+    // 审阅收尾：断点续跑的结论与回执都在，且不残留"执行未完成"。
+    await stageReview(reopened);
+    expect(text(reopened)).toContain("从第 3 步继续并完成");
+    expect(reopened.container.querySelector(".result-review-bar")?.textContent ?? "").not.toContain("执行未完成");
+    expect(claimOfficeExecutionResume).toHaveBeenCalledTimes(1);
+    fireEvent.click(reopened.getByRole("button",{name:"放弃全部变更"}));
+    await waitFor(()=>expect([2,3,4].map(row=>host.cell(TARGET,`B${row}`))).toEqual([-101,-202,-303]));
+  });
+
+  it.each(["same","append","missing","cells","cells-source","cells-missing","cells-latest","cells-zero","cells-written-undo","cells-notwritten-undo","cells-ambiguous"] as const)("查询聚合恢复面板 %s：只读核对与来源边界守卫", async mode => {
+    const cells=mode.startsWith("cells");
+    const blocked=mode!=="same" && mode!=="cells";
+    const missing=mode==="missing" || mode==="cells-missing";
+    // 与「acceptance entry」同一套服务端状态机：第 2 步写入回读后、完成回执前中断。
+    (cells?cellCopyRows:queryRows).forEach((row,r)=>row.forEach((value,c)=>host.setCell(SHEET,`${String.fromCharCode(65+c)}${r+1}`,value)));
+    [-101, -202, -303].forEach((value, index) => host.setCell(TARGET, `B${index + 2}`, value));
+    let state: Awaited<ReturnType<typeof getOfficeExecutionStatus>>;
+    vi.mocked(registerOfficeExecution).mockImplementation(async (request) => {
+      state = { ...request, status: "running", revision: 1, nextActionIndex: 0, inFlightActionIndex: null,
+        checkpoint: null, beforeSnapshot: null, canResume: false, requiresReconciliation: false,
+        ownerToken: "owner" } as typeof state;
+      return state;
+    });
+    vi.mocked(startOfficeAction).mockImplementation(async (_id, request) => {
+      state = { ...state, revision: state.revision + 1, inFlightActionIndex: request.actionIndex,
+        beforeSnapshot: request.beforeSnapshot, requiresReconciliation: true };
+      return state;
+    });
+    vi.mocked(completeOfficeAction).mockImplementation(async (_id, request) => {
+      if(request.actionIndex===1)throw new Error("query receipt lost after actual setter");
+      state = { ...state, revision: state.revision + 1, inFlightActionIndex: null,
+        nextActionIndex: request.actionIndex + 1, checkpoint: request.checkpoint, requiresReconciliation: false };
+      return state;
+    });
+    vi.mocked(suspendOfficeExecution).mockImplementation(async () => {
+      state = { ...state, status: "needs_reconciliation", revision: state.revision + 1,
+        ownerToken: undefined, canResume: true };
+      return state;
+    });
+    vi.mocked(getOfficeExecutionStatus).mockImplementation(async () => state);
+    vi.mocked(reconcileOfficeActionReceipt).mockImplementation(async (_id, request) => {
+      expect(request.actionIndex).toBe(1);
+      expect(request.outcome).toBe("applied");
+      state = { ...state, status: "running", revision: state.revision + 1, ownerToken: "new-owner",
+        nextActionIndex: 2, inFlightActionIndex: null, requiresReconciliation: false,
+        checkpoint: request.checkpoint! };
+      return state;
+    });
+    vi.mocked(claimOfficeExecutionResume).mockImplementation(async () => {
+      state = { ...state, status: "running", revision: state.revision + 1, ownerToken: "resume-owner" };
+      return state;
+    });
+    vi.mocked(finishOfficeExecution).mockImplementation(async () => ({ ...state, status: "completed" } as never));
+
+    const plan={} as import("./contracts").AnalysisPlan;
+    const args=cells?{...cellCopyArguments,sheets:[SHEET]}:queryArguments(false,SHEET);
+    const view=await sendPlan(plan,cells?`把「${SHEET}」的B2、B3、B4三格值分别写到「${TARGET}」的B2、B3、B4。保留三个独立单格writeValues动作，不修改其他格或格式。`:"筛选并聚合后写入结果",{authorize:[SHEET,TARGET],read:{scope:"selected",sheets:[SHEET],arguments:args as never},probe:false,beforePlan:()=>{
+      const receipt=vi.mocked(postSdkBridgeReceipt).mock.calls[0][0].receipt.result!;
+      Object.assign(plan,compileQueryResult(args,receipt,"excel-office",`url:${BOOK_URL}`,
+        vi.mocked(postSdkBridgeReceipt).mock.calls[0][0].sourceFingerprint??null,
+        {taskId:vi.mocked(postSdkBridgeReceipt).mock.calls[0][0].taskId,sheets:[SHEET,TARGET],targetSheet:TARGET,targetRange:cells?"B2:B4":"B2:C4",...(cells?{writeLayout:"cells"}:{})}));
+    }});
+    await waitFor(() => expect(suspendOfficeExecution).toHaveBeenCalledTimes(1));
+    expect([2, 3, 4].map((row) => host.cell(TARGET, `B${row}`)),text(view)).toEqual([(plan.actions[0] as any).values[0][0],(plan.actions[1] as any).values[0][0],-303]);
+    expect(state!.nextActionIndex).toBe(1);
+    expect(state!.inFlightActionIndex).toBe(1);
+    const operationId = state!.operationId;
+    const before = contentWrites(host.originalWrites());
+    expect(before).toHaveLength(2);
+
+    /*
+     * 窗格重开**且本机索引不在**：换机器、清缓存、换端口都是这个样子。
+     * 不要求用户手删 localStorage —— 测试直接清掉，真机上是 DEV 面板里那个"模拟本机索引丢失"。
+     */
+    view.unmount(); resetCalculatedReads();
+    state=JSON.parse(JSON.stringify(state!));
+    if(mode==="append") {
+      const range=state.plan.calculatedResultEvidence!.sources[0].range,old=host.matrix(SHEET,range);
+      host.setCell(SHEET,"B5","已完成");expect(host.matrix(SHEET,range)).not.toEqual(old);
+    }
+    if(mode==="cells-source")host.setCell(SHEET,"B3",999);
+    if(["cells-written-undo","cells-notwritten-undo","cells-ambiguous"].includes(mode))host.setCell(SHEET,"B2",901.75);
+    if(mode==="cells-latest")host.setCell(SHEET,"B2",901.75);
+    if(mode==="cells-zero")host.setCell(SHEET,"B4",-303);
+    if(missing)delete state.plan.calculatedResultEvidence!.sources[0].readEvidence;
+
+    clearPendingOfficeExecution(operationId);
+    expect(loadPendingOfficeExecution()).toBeNull();
+    vi.mocked(listPendingOfficeExecutions).mockImplementation(async (workbookIdentity) => ({
+      schemaVersion: 1,
+      namespace: "office",
+      workbookIdentity,
+      limit: 20,
+      truncated: false,
+      candidates: [candidate({ operationId, nextActionIndex: 1, inFlightActionIndex: 1,
+        requiresReconciliation: true, status: "needs_reconciliation" })]
+    }) as never);
+
+    const reopened = render(<App />);
+    if(blocked) {
+      if(mode.startsWith("cells")&&!missing) { await reopened.findByRole("button",{name:RECOVERY_CHECK_BUTTON}); await setAuthorizedScope(reopened,[SHEET,TARGET]); }
+      fireEvent.click(await reopened.findByRole("button",{name:RECOVERY_CHECK_BUTTON}));
+      await waitFor(()=>expect(text(reopened)).toContain(!missing?"计算使用的来源数据已改变":"缺少生成本次计算结果时"));
+      expect(reconcileOfficeActionReceipt).not.toHaveBeenCalled();expect(claimOfficeExecutionResume).not.toHaveBeenCalled();
+      if(mode === "cells-latest" || mode === "cells-zero") {
+        const parent=state!.operationId;
+        vi.mocked(continueOfficeCellCopy).mockImplementation(async(_id,_revision,input,noWrite)=>{
+          expect(_id).toBe(parent);expect(input.taskId).toBe(state!.taskId);
+          state={...state!,...input,parentOperationId:parent,successorOperationId:null,status:"running",revision:1,nextActionIndex:0,inFlightActionIndex:null,
+            beforeSnapshot:null,checkpoint:null,ownerToken:noWrite?undefined:"latest-owner",requiresReconciliation:false,...(noWrite?{status:"completed" as const}: {})};return state;
+        });
+        vi.mocked(completeOfficeAction).mockImplementation(async(_id,request)=>{
+          state={...state!,revision:state!.revision+1,nextActionIndex:request.actionIndex+1,inFlightActionIndex:null,checkpoint:request.checkpoint,requiresReconciliation:false};return state;
+        });
+        fireEvent.click(await reopened.findByRole("button",{name:"按最新数据继续"}));
+        if(mode==="cells-zero"){
+          await waitFor(()=>expect(text(reopened)).toContain("全部目标已符合最新数据"));
+          expect(contentWrites(host.originalWrites())).toHaveLength(2);expect(finishOfficeExecution).not.toHaveBeenCalled();
+          expect(continueOfficeCellCopy).toHaveBeenCalledTimes(1);return;
+        }
+        await waitFor(()=>expect(finishOfficeExecution,text(reopened)).toHaveBeenCalledTimes(1));
+        expect(contentWrites(host.originalWrites()).slice(2).map(w=>w.address)).toEqual(["B2","B4"]);
+        expect([2,3,4].map(r=>host.cell(TARGET,`B${r}`))).toEqual([901.75,-28.75,309.5]);
+        fireEvent.click(await reopened.findByRole("button",{name:"撤销本次更新"}));
+        await waitFor(()=>expect([2,3,4].map(r=>host.cell(TARGET,`B${r}`))).toEqual([17.125,-28.75,-303]));
+        expect(host.cell(SHEET,"B2")).toBe(901.75);expect(reconcileOfficeActionReceipt).not.toHaveBeenCalled();
+        expect(continueOfficeCellCopy).toHaveBeenCalledTimes(1);return;
+      }
+      if(["cells-written-undo","cells-notwritten-undo","cells-ambiguous"].includes(mode)){
+        if(mode==="cells-notwritten-undo")host.setCell(TARGET,"B3",-202);
+        if(mode==="cells-ambiguous")host.setCell(TARGET,"B3",888);
+        fireEvent.click(await reopened.findByRole("button",{name:"查看已写部分"}));
+        if(mode==="cells-ambiguous"){
+          await waitFor(()=>expect(reopened.container.querySelector("[data-written-inspection]")?.textContent).toContain("无法区分"));
+          expect(reopened.queryByRole("button",{name:"撤销本次已写部分"})).toBeNull();expect(contentWrites(host.originalWrites())).toHaveLength(2);return;
+        }
+        const count=mode==="cells-written-undo"?2:1;
+        await waitFor(()=>expect(reopened.container.querySelector("[data-written-inspection]")?.textContent).toContain(`可证明已写 ${count} 步`));
+        const cursor=state.nextActionIndex;
+        fireEvent.click(await reopened.findByRole("button",{name:"撤销本次已写部分"}));
+        await waitFor(()=>expect([2,3,4].map(r=>host.cell(TARGET,`B${r}`))).toEqual([-101,-202,-303]));
+        expect(state.nextActionIndex).toBe(cursor);expect(reconcileOfficeActionReceipt).not.toHaveBeenCalled();
+        expect(contentWrites(host.originalWrites()).slice(2).map(w=>w.address)).toEqual(count===2?["B3","B2"]:["B2"]);
+        expect(host.cell(SHEET,"B2")).toBe(901.75);return;
+      }
+      if(mode === "cells-source") {
+        await waitFor(()=>expect(reopened.container.querySelector(".composer-pending-summary")?.textContent).toContain("来源已变化 · 剩余步骤已停止"));
+        expect(reopened.container.querySelector(".composer-pending")?.getAttribute("data-pending-open")).toBe("true");
+        expect(reopened.container.querySelector('[data-recovery-action="reverify"]')).toBeNull();
+        expect(reopened.container.querySelector(".office-recovery-panel")?.textContent).not.toContain("续跑通过复核");
+        fireEvent.click(await reopened.findByRole("button",{name:"查看已写部分"}));
+        await waitFor(()=>expect(reopened.container.querySelector("[data-written-inspection]")?.textContent).toContain("可证明已写 2 步"));
+        expect(reconcileOfficeActionReceipt).not.toHaveBeenCalled();
+        expect(contentWrites(host.originalWrites())).toHaveLength(2);
+      }
+      expect(contentWrites(host.originalWrites())).toHaveLength(2);return;
+    }
+    const reconcileButton = await reopened.findByRole("button", { name: RECOVERY_CHECK_BUTTON });
+    await waitFor(() => expect((reconcileButton as HTMLButtonElement).disabled).toBe(false));
+    /*
+     * 发现只补"挂接记录"，不改授权：续跑读的就是这份索引。
+     *
+     * 授权范围本身**不跨窗格重开持久化**（已提交范围是内存态，重开后回到首读播种的
+     * "跟随当前表"），这是既有产品语义，不是发现改的 —— 所以这里不拿"已固定 2 张表"
+     * 当判据，而是看续跑有没有越过授权边界写出去（下面那两条）。
+     */
+    expect(loadPendingOfficeExecution()?.operationId).toBe(operationId);
+
+    fireEvent.click(reconcileButton);
+    await waitFor(() => expect(reconcileOfficeActionReceipt).toHaveBeenCalledTimes(1));
+    // 核对只补记回执：第 3 步还没跑，这一下不写任何单元格。
+    expect(contentWrites(host.originalWrites()).slice(before.length)).toEqual([]);
+    expect(finishOfficeExecution).not.toHaveBeenCalled();
+    const resumeButton=await reopened.findByRole("button", { name: RECOVERY_RESUME_BUTTON });
+    fireEvent.click(resumeButton);fireEvent.click(resumeButton);
+    await waitFor(() => expect(finishOfficeExecution, text(reopened)).toHaveBeenCalledTimes(1));
+    // 只补第 3 步：第 2 步已经在中断前写完（核对判定 applied），不许重放。
+    expect(contentWrites(host.originalWrites()).slice(before.length).map((write) => write.address)).toEqual([cells?"B4":"B4:C4"]);
+    expect([2, 3, 4].map((row) => host.cell(TARGET, `B${row}`))).toEqual(plan.actions.map((a:any)=>a.values[0][0]));
+    expect(vi.mocked(completeOfficeAction).mock.calls.map((call) => call[1].actionIndex)).toEqual([0, 1, 2]);
+    expect(registerOfficeExecution).toHaveBeenCalledTimes(1);
+    expect(loadPendingOfficeExecution()).toBeNull();
+
+    // 审阅收尾：断点续跑的结论与回执都在，且不残留"执行未完成"。
+    await stageReview(reopened);
+    expect(text(reopened)).toContain("从第 3 步继续并完成");
+    expect(reopened.container.querySelector(".result-review-bar")?.textContent ?? "").not.toContain("执行未完成");
+    expect(claimOfficeExecutionResume).toHaveBeenCalledTimes(1);
+    fireEvent.click(reopened.getByRole("button",{name:"放弃全部变更"}));
+    await waitFor(()=>expect([2,3,4].map(row=>host.cell(TARGET,`B${row}`))).toEqual([-101,-202,-303]));
+  });
+
+  it.each(["same","append","missing","replacement"] as const)("整表计算恢复面板 %s：只读核对与来源边界守卫", async mode => {
+    // 与「acceptance entry」同一套服务端状态机：第 2 步写入回读后、完成回执前中断。
+    [111, 222, 333].forEach((value, index) => host.setCell(SHEET, `B${index + 2}`, value));
+    [-101, -202, -303].forEach((value, index) => host.setCell(TARGET, `B${index + 2}`, value));
+    let state: Awaited<ReturnType<typeof getOfficeExecutionStatus>>;
+    vi.mocked(registerOfficeExecution).mockImplementation(async (request) => {
+      state = { ...request, status: "running", revision: 1, nextActionIndex: 0, inFlightActionIndex: null,
+        checkpoint: null, beforeSnapshot: null, canResume: false, requiresReconciliation: false,
+        ownerToken: "owner" } as typeof state;
+      return state;
+    });
+    vi.mocked(startOfficeAction).mockImplementation(async (_id, request) => {
+      state = { ...state, revision: state.revision + 1, inFlightActionIndex: request.actionIndex,
+        beforeSnapshot: request.beforeSnapshot, requiresReconciliation: true };
+      return state;
+    });
+    vi.mocked(completeOfficeAction).mockImplementation(async (_id, request) => {
+      state = { ...state, revision: state.revision + 1, inFlightActionIndex: null,
+        nextActionIndex: request.actionIndex + 1, checkpoint: request.checkpoint, requiresReconciliation: false };
+      return state;
+    });
+    vi.mocked(suspendOfficeExecution).mockImplementation(async () => {
+      state = { ...state, status: "needs_reconciliation", revision: state.revision + 1,
+        ownerToken: undefined, canResume: true };
+      return state;
+    });
+    vi.mocked(getOfficeExecutionStatus).mockImplementation(async () => state);
+    vi.mocked(reconcileOfficeActionReceipt).mockImplementation(async (_id, request) => {
+      expect(request.actionIndex).toBe(1);
+      expect(request.outcome).toBe("applied");
+      state = { ...state, status: "running", revision: state.revision + 1, ownerToken: "new-owner",
+        nextActionIndex: 2, inFlightActionIndex: null, requiresReconciliation: false,
+        checkpoint: request.checkpoint! };
+      return state;
+    });
+    vi.mocked(claimOfficeExecutionResume).mockImplementation(async () => {
+      state = { ...state, status: "running", revision: state.revision + 1, ownerToken: "resume-owner" };
+      return state;
+    });
+    vi.mocked(finishOfficeExecution).mockImplementation(async () => ({ ...state, status: "completed" } as never));
+
+    const plan = {id:"calculated-three",title:"计算三个结果",summary:"来源合计及倍数",assumptions:[],warnings:[],
+      localResultRef:`res_${"a".repeat(32)}`,sourceDependencySheets:[SHEET],
+      calculatedResultEvidence:undefined as import("@excel-bro/core/calculatedResultEvidence").CalculatedResultEvidence | undefined,
+      actions:[2,3,4].map((row,i)=>({type:"writeValues",sheet:TARGET,range:`B${row}`,values:[[666*(i+1)]]})),
+      acceptanceCriteria:[2,3,4].map((row,i)=>({type:"rangeEquals",sheet:TARGET,range:`B${row}`,expected:[[666*(i+1)]]}))};
+    let sum=0;
+    const view=await sendPlan(plan,"整表计算三个结果",{authorize:[SHEET,TARGET],prepare:[{sheet:SHEET,range:"used"}],probe:true,beforePlan:()=>{
+      const receipt=vi.mocked(postSdkBridgeReceipt).mock.calls[0][0].receipt.datasets![0];
+      sum=receipt.values.flat().reduce<number>((n,v)=>n+(typeof v==="number"?v:0),0);
+      plan.actions=[2,3,4].map((row,i)=>({type:"writeValues",sheet:TARGET,range:`B${row}`,values:[[sum*(i+1)]]}));
+      plan.acceptanceCriteria=[2,3,4].map((row,i)=>({type:"rangeEquals",sheet:TARGET,range:`B${row}`,expected:[[sum*(i+1)]]}));
+      plan.calculatedResultEvidence={version:2,resultRef:plan.localResultRef,resultFingerprint:calculatedOutputFingerprint(plan),sources:[{
+        sheetName:SHEET,range:receipt.readEvidence!.range,valueFingerprint:calculatedInputFingerprint(receipt.values),readKind:"worksheet-used-range",readEvidence:receipt.readEvidence}]};
+    }});
+    await waitFor(() => expect(suspendOfficeExecution).toHaveBeenCalledTimes(1));
+    expect([2, 3, 4].map((row) => host.cell(TARGET, `B${row}`))).toEqual([sum,sum*2,-303]);
+    expect(state!.nextActionIndex).toBe(1);
+    expect(state!.inFlightActionIndex).toBe(1);
+    const operationId = state!.operationId;
+    const before = contentWrites(host.originalWrites());
+    expect(before).toHaveLength(2);
+
+    /*
+     * 窗格重开**且本机索引不在**：换机器、清缓存、换端口都是这个样子。
+     * 不要求用户手删 localStorage —— 测试直接清掉，真机上是 DEV 面板里那个"模拟本机索引丢失"。
+     */
+    view.unmount(); resetCalculatedReads();
+    state=JSON.parse(JSON.stringify(state!));
+    if(mode==="append") {
+      const range=state.plan.calculatedResultEvidence!.sources[0].range,old=host.matrix(SHEET,range);
+      host.setCell(SHEET,"B21",77);expect(host.matrix(SHEET,range)).toEqual(old);
+    }
+    if(mode==="missing")delete state.plan.calculatedResultEvidence!.sources[0].readEvidence;
+    if(mode==="replacement") {
+      host.removeSheet(TARGET);host.addSheet(TARGET);host.reorderSheet(TARGET,1);
+      [sum,sum*2,-303].forEach((value,i)=>host.setCell(TARGET,`B${i+2}`,value));
+    }
+    clearPendingOfficeExecution(operationId);
+    expect(loadPendingOfficeExecution()).toBeNull();
+    vi.mocked(listPendingOfficeExecutions).mockImplementation(async (workbookIdentity) => ({
+      schemaVersion: 1,
+      namespace: "office",
+      workbookIdentity,
+      limit: 20,
+      truncated: false,
+      candidates: [candidate({ operationId, nextActionIndex: 1, inFlightActionIndex: 1,
+        requiresReconciliation: true, status: "needs_reconciliation" })]
+    }) as never);
+
+    const reopened = render(<App />);
+    if(mode==="replacement") {
+      await waitFor(()=>expect(text(reopened)).toContain("目标工作表「"+TARGET+"」已被替换"));
+      expect(reconcileOfficeActionReceipt).not.toHaveBeenCalled();expect(claimOfficeExecutionResume).not.toHaveBeenCalled();
+      expect(contentWrites(host.originalWrites())).toHaveLength(2);expect(state!.nextActionIndex).toBe(1);return;
+    }
+    if(mode!=="same") {
+      fireEvent.click(await reopened.findByRole("button",{name:RECOVERY_CHECK_BUTTON}));
+      await waitFor(()=>expect(text(reopened)).toContain(mode==="append"?"计算使用的来源数据已改变":"缺少生成本次计算结果时"));
+      expect(reconcileOfficeActionReceipt).not.toHaveBeenCalled();expect(claimOfficeExecutionResume).not.toHaveBeenCalled();
+      expect(contentWrites(host.originalWrites())).toHaveLength(2);return;
+    }
+    const reconcileButton = await reopened.findByRole("button", { name: RECOVERY_CHECK_BUTTON });
+    await waitFor(() => expect((reconcileButton as HTMLButtonElement).disabled).toBe(false));
+    /*
+     * 发现只补"挂接记录"，不改授权：续跑读的就是这份索引。
+     *
+     * 授权范围本身**不跨窗格重开持久化**（已提交范围是内存态，重开后回到首读播种的
+     * "跟随当前表"），这是既有产品语义，不是发现改的 —— 所以这里不拿"已固定 2 张表"
+     * 当判据，而是看续跑有没有越过授权边界写出去（下面那两条）。
+     */
+    expect(loadPendingOfficeExecution()?.operationId).toBe(operationId);
+
+    fireEvent.click(reconcileButton);
+    await waitFor(() => expect(reconcileOfficeActionReceipt).toHaveBeenCalledTimes(1));
+    // 核对只补记回执：第 3 步还没跑，这一下不写任何单元格。
+    expect(contentWrites(host.originalWrites()).slice(before.length)).toEqual([]);
+    expect(finishOfficeExecution).not.toHaveBeenCalled();
+    const resumeButton=await reopened.findByRole("button", { name: RECOVERY_RESUME_BUTTON });
+    fireEvent.click(resumeButton);fireEvent.click(resumeButton);
+    await waitFor(() => expect(finishOfficeExecution, text(reopened)).toHaveBeenCalledTimes(1));
+    // 只补第 3 步：第 2 步已经在中断前写完（核对判定 applied），不许重放。
+    expect(contentWrites(host.originalWrites()).slice(before.length).map((write) => write.address)).toEqual(["B4"]);
+    expect([2, 3, 4].map((row) => host.cell(TARGET, `B${row}`))).toEqual([sum,sum*2,sum*3]);
+    expect(vi.mocked(completeOfficeAction).mock.calls.map((call) => call[1].actionIndex)).toEqual([0, 2]);
+    expect(registerOfficeExecution).toHaveBeenCalledTimes(1);
+    expect(loadPendingOfficeExecution()).toBeNull();
+
+    // 审阅收尾：断点续跑的结论与回执都在，且不残留"执行未完成"。
+    await stageReview(reopened);
+    expect(text(reopened)).toContain("从第 3 步继续并完成");
+    expect(reopened.container.querySelector(".result-review-bar")?.textContent ?? "").not.toContain("执行未完成");
+    expect(claimOfficeExecutionResume).toHaveBeenCalledTimes(1);
+    fireEvent.click(reopened.getByRole("button",{name:"放弃全部变更"}));
+    await waitFor(()=>expect([2,3,4].map(row=>host.cell(TARGET,`B${row}`))).toEqual([-101,-202,-303]));
+  });
+
   it("从没确认过范围（confirmedScope=null）时不误判成撤销：卡可继续，且不动授权", async () => {
     discovery([candidate()]);
     vi.mocked(getOfficeExecutionStatus).mockResolvedValue(executionState() as never);
@@ -3630,7 +4175,7 @@ describe("Excel 未完成执行的发现入口（真实 App / 宿主与网络替
     // 组合中：**同一颗** textarea 原地不动，恢复待办退成一行看得见、点得开的入口。
     expect(view.container.querySelector(".composer-box textarea")).toBe(textarea);
     expect(view.container.querySelector("[data-recovery-composer]")).toBeNull();
-    expect(view.container.querySelector(".recovery-pending-entry")).not.toBeNull();
+    await waitFor(()=>expect(view.container.querySelector(".recovery-pending-entry"),text(view)).not.toBeNull());
 
     // 组合结束、而且没上屏（用户取消了这次输入）：恢复操作区立刻回来，不用再点一次。
     fireEvent.compositionEnd(textarea);
@@ -4581,7 +5126,7 @@ describe("Excel 未完成执行：重开后从账本材料撤销已写入的内�
    * 找回审阅，走 `adoptCompleted`（那条路上没有 `prepare`/`execute`，所以重开一次不会
    * 多写一次）。这条用例钉住三件事：入口回来了、内容没被重写、确认只清标记。
    */
-  it.each(['confirm', 'discard', 'changed'] as const)("执行完成但没处理审阅 → 重开窗格后审阅入口回来，且一个单元格都不再写（%s）", async outcome => {
+  it.each(['confirm', 'discard', 'changed', 'replacement'] as const)("执行完成但没处理审阅 → 重开窗格后审阅入口回来，且一个单元格都不再写（%s）", async outcome => {
     const { view, ledger } = await runToInterrupted();
     const operationId = ledger.current().operationId;
     await reconcileInFlight(view);
@@ -4667,6 +5212,16 @@ describe("Excel 未完成执行：重开后从账本材料撤销已写入的内�
      */
     expect(vi.mocked(sendExecutionReview)).not.toHaveBeenCalled();
 
+    if(outcome === 'replacement') {
+      const name=RESULTS[0],old=host.cell(name,'B2');host.removeSheet(name);host.addSheet(name);host.setCell(name,'B2',old,{asFormula:true});
+      const count=contentWrites(host.originalWrites()).length;
+      fireEvent.click(reopened.getByRole('button',{name:'确认全部变更'}));
+      await waitFor(()=>expect(text(reopened)).toContain('确认未完成'));
+      fireEvent.click(reopened.getByRole('button',{name:'放弃全部变更'}));
+      await waitFor(()=>expect(text(reopened)).toContain('未能放弃本次变更'));
+      expect(text(reopened)).toContain('替换');expect(sendExecutionReview).not.toHaveBeenCalled();
+      expect(contentWrites(host.originalWrites())).toHaveLength(count);return;
+    }
     if (outcome !== 'confirm') {
       if (outcome === 'changed') host.setCell(RESULTS[0], 'B2', '用户后续修改');
       const beforeDiscard = contentWrites(host.originalWrites()).length;
@@ -4699,4 +5254,17 @@ describe("Excel 未完成执行：重开后从账本材料撤销已写入的内�
     // 单元格里还是第一次写进去的那条公式（没被重写成值，也没写第二遍）。
     expect(host.matrix(RESULTS[0], "B2")).toEqual([[FORMULAS[0]]]);
   });
+});
+
+
+it("normal Excel panel presents identity capability stop without clarification, plan registration or cell writes",async()=>{
+  const message="当前宿主未提供来源工作表的稳定身份，无法建立可信来源与恢复材料。";
+  const view=await sendPlan(null,"逐格复制来源到目标",{authorize:[SHEET,TARGET],failedAnswer:{message,stopReason:"identity_unavailable"}});
+  expect(view.container.textContent).toContain(message);
+  expect(view.container.querySelector(".inline-plan")).toBeNull();
+  expect(view.container.querySelector(".clarification-options")).toBeNull();
+  expect(registerOfficeExecution).not.toHaveBeenCalled();
+  expect(startOfficeAction).not.toHaveBeenCalled();
+  expect(host.writes()).toEqual([]);
+  expect(streamAssistantResponse).toHaveBeenCalledTimes(1);
 });

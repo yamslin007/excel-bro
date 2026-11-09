@@ -3,7 +3,7 @@
 The model proposes a *result reference* plus a *target*; this module turns that
 proposal into an executable plan — or refuses. It never executes anything and
 never calls a host setter: the produced plan still goes through the normal
-preview → user confirmation → pre-write review → executor → readback path.
+plan validation → source verification → recovery preparation → execution → readback review path.
 
 Boundaries kept here:
 
@@ -21,12 +21,15 @@ from __future__ import annotations
 import uuid
 from typing import Any
 
+from .calculated_evidence import output_fingerprint
+from openpyxl.utils.cell import range_boundaries, get_column_letter
 from .capabilities import capability_int
 from .local_results import RegisteredResult
 from .models import (
     AnalysisPlan,
     CellValue,
     PlanRequest,
+    ResultWriteLayout,
     _range_dimensions,
 )
 
@@ -115,9 +118,18 @@ def compile_result_plan(
     *,
     target_sheet: str,
     target_range: str,
-    include_header: bool = True,
+    include_header: bool | None = None,
+    write_layout: ResultWriteLayout = "range",
 ) -> AnalysisPlan:
-    """Validate the proposal and build a single-action ``writeValues`` plan."""
+    """Validate the proposal; calculations with exact disjoint inputs use bounded row actions."""
+    if item.planning_goal == "read_only":
+        raise ResultPlanError("readonly_result", "只读查询结果不能直接用于写入；请在写入任务的当前授权下重新读取并建立来源证据。")
+    if write_layout not in ("range", "cells"):
+        raise ResultPlanError("invalid_layout", "不支持的写入动作布局。")
+    if include_header is None:
+        include_header = write_layout != "cells"
+    if write_layout == "cells" and include_header:
+        raise ResultPlanError("header_not_allowed", "逐格取值写入不包含结果表头；请使用 includeHeader=false。")
     if item.source_fingerprint is not None:
         current = request.workbook.sourceFingerprint
         if current is not None and current != item.source_fingerprint:
@@ -127,6 +139,10 @@ def compile_result_plan(
             )
 
     sheet = _resolve_authorized_sheet(request, target_sheet)
+    if write_layout == "cells" and (not item.calculation_sources or not item.query_receipt):
+        raise ResultPlanError("source_evidence_missing", "逐格来源写入缺少本次完整读取收据，请重新从已授权区域读取，不能使用旧结果补造来源。")
+    if write_layout == "cells" and any(_canonical(s["sheetName"]) == _canonical(sheet) for s in item.calculation_sources or []):
+        raise ResultPlanError("unsupported_source_target", "此逐格来源写入分支要求来源与目标位于不同工作表。")
     if _canonical(sheet) in SYSTEM_SHEET_NAMES:
         raise ResultPlanError("unauthorized_scope", "不能写入内部系统表。")
 
@@ -191,6 +207,40 @@ def compile_result_plan(
     sources = [name for name in item.source_sheets if isinstance(name, str) and name.strip()]
     if sources:
         payload["sourceDependencySheets"] = sources
+    if item.calculation_sources and all(_canonical(s["sheetName"]) != _canonical(sheet) for s in item.calculation_sources):
+        # Bounded row chunks make partial output writes recoverable through the
+        # existing action-index/CAS path. One three-row result becomes three actions.
+        left, top, right, _ = range_boundaries(target_range.strip().upper().replace("$", ""))
+        maximum = capability_int("taskRecovery", "calculatedResultMaxActions")
+        chunk = max(1, (len(matrix) + maximum - 1) // maximum)
+        payload["actions"] = [{"type":"writeValues", "sheet":sheet,
+            "range":f"{get_column_letter(left)}{top+i}:{get_column_letter(right)}{top+min(i+chunk,len(matrix))-1}",
+            "values":matrix[i:i+chunk]} for i in range(0,len(matrix),chunk)]
+        payload["calculatedResultEvidence"] = {"version":3 if item.query_receipt else 2 if any(s.get("readEvidence") for s in item.calculation_sources) else 1,
+            **({"queryReceipt":item.query_receipt} if item.query_receipt else {}),"resultRef":item.handle,
+            "resultFingerprint":output_fingerprint(payload["actions"]),"sources":item.calculation_sources}
+    if write_layout == "cells":
+        if matrix_rows * matrix_columns > capability_int("taskRecovery", "calculatedResultMaxActions"):
+            raise ResultPlanError("too_many_actions", "逐格独立动作超过本地恢复限额。")
+        left, top, _, _ = range_boundaries(target_range.strip().upper().replace("$", ""))
+        payload["actions"] = [
+            {"type": "writeValues", "sheet": sheet,
+             "range": f"{get_column_letter(left + col)}{top + row}", "values": [[value]]}
+            for row, values in enumerate(matrix) for col, value in enumerate(values)
+        ]
+        if payload.get("calculatedResultEvidence"):
+            payload["calculatedResultEvidence"]["resultFingerprint"] = output_fingerprint(payload["actions"])
+    if write_layout == "cells" and item.address_preserving and item.calculation_sources and len(item.calculation_sources) == 1:
+        source = item.calculation_sources[0]
+        proof = source.get("readEvidence") or {}
+        sl, st, sr, sb = range_boundaries(source["range"])
+        if proof.get("kind") == "fixed-range" and (sb-st+1, sr-sl+1) == (matrix_rows, matrix_columns):
+            payload["calculatedResultEvidence"]["cellCopy"] = {
+                "version": 1, "taskId": item.task_id,
+                "workbookIdentity": proof["workbookIdentity"], "sourceSheet": source["sheetName"],
+                "sourceSheetId": proof["sheetIdentity"],
+                "mappings": [{"actionIndex": i, "source": f"{get_column_letter(sl+i%matrix_columns)}{st+i//matrix_columns}",
+                              "targetSheet": a["sheet"], "target": a["range"]} for i,a in enumerate(payload["actions"])]}
     return AnalysisPlan.model_validate(payload)
 
 

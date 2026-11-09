@@ -44,6 +44,29 @@ REPO_ROOT = Path(__file__).resolve().parents[2]
 OPERATION = "wps-execution-0001"
 
 
+@pytest.mark.parametrize("kind", ["valid", "missing", "mixed", "broad", "unknown"])
+def test_number_format_package_shared_contract(kind):
+    cases = json.loads((REPO_ROOT / "config/execution_recovery_package_cases.json").read_text(encoding="utf-8"))
+    package = cases["valid"][0]
+    action = cases["numberFormatAction"]
+    package["sourceEvidence"] = {"version": 3, "hostVersion": package["hostVersion"], "sources": []}
+    if kind == "missing":
+        del action["numberFormatRecovery"]
+    if kind == "mixed":
+        package["sourceEvidence"]["version"] = 2
+    if kind == "broad":
+        action["columnCount"], action["cellCount"] = 2, 2
+    if kind == "unknown":
+        action["numberFormatRecovery"]["script"] = "no"
+    package["actions"] = [action]
+    package["planFingerprint"] = recovery_package_plan_fingerprint(package["actions"])
+    if kind == "valid":
+        ExecutionRecoveryPackage.model_validate(package)
+    else:
+        with pytest.raises(ValueError):
+            ExecutionRecoveryPackage.model_validate(package)
+
+
 @pytest.mark.parametrize("case", json.loads((REPO_ROOT / "config/execution_recovery_package_cases.json").read_text(encoding="utf-8"))["formulaActionCases"], ids=lambda case: case["name"])
 def test_formula_action_cases_share_core_contract(case):
     """公式动作的目标矩阵必须按类型二选一，与 TS 侧读同一份样例。
@@ -322,6 +345,41 @@ def test_http_roundtrip_binds_package_to_registered_execution() -> None:
     loaded = restarted.get(f"/api/execution-recovery/{OPERATION}")
     assert loaded.status_code == 200, loaded.text
     assert loaded.json()["packageJson"] == saved["packageJson"]
+
+
+@pytest.mark.parametrize("mode", ["valid", "missing", "replacement", "workbook", "duplicate"])
+def test_target_identity_is_durable_and_bound_to_original_ledger(mode):
+    """Real temporary disk material + real SQLite registration; no live host or user ledger."""
+    client = TestClient(app)
+    descriptor = _descriptor()
+    names = sorted({a["sheet"] for a in descriptor["actions"]})
+    evidence = {"version": 1, "host": "wps", "workbookIdentity": "wps-path:c:/work/report.xlsx",
+                "targets": [{"name": name, "id": f"SId:{i+101}"} for i, name in enumerate(names)]}
+    descriptor["targetWorksheetEvidence"] = evidence
+    response = client.post("/api/wps/executions/register", json={"operationId": OPERATION,
+        "taskId": "task-keep", "confirmed": True, "workbookIdentity": evidence["workbookIdentity"],
+        "authorizedSheetNames": ["来源", "目标"], "descriptor": descriptor})
+    assert response.status_code == 200, response.text
+    package = _package()
+    package["targetWorksheetEvidence"] = json.loads(json.dumps(evidence))
+    if mode == "missing":
+        del package["targetWorksheetEvidence"]
+    elif mode == "replacement":
+        package["targetWorksheetEvidence"]["targets"][0]["id"] = "SId:999"
+    elif mode == "workbook":
+        package["targetWorksheetEvidence"]["workbookIdentity"] = "wps-path:other"
+    elif mode == "duplicate":
+        package["targetWorksheetEvidence"]["targets"].append({"name": "另一张", "id": "SId:101"})
+    saved = _put(client, package=package)
+    if mode != "valid":
+        assert saved.status_code == 422, saved.text
+        assert execution_recovery.status(OPERATION) == "missing"
+        return
+    assert saved.status_code == 200, saved.text
+    reopened = TestClient(app).get(f"/api/execution-recovery/{OPERATION}").json()
+    assert json.loads(reopened["packageJson"])["targetWorksheetEvidence"] == evidence
+    state = TestClient(app).get(f"/api/wps/executions/{OPERATION}").json()
+    assert state["descriptor"]["targetWorksheetEvidence"] == evidence
 
 
 def test_expiry_reservation_failure_returns_readable_cors_error_without_material(monkeypatch):

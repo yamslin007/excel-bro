@@ -1,3 +1,5 @@
+import {readOfficeWholeSheetInput} from "./wholeSheetInput";
+import type {SdkBridgeDatasetReceipt} from "./contracts";
 import type {
   CellValue,
   DataFilter,
@@ -45,6 +47,7 @@ export interface SheetValues {
 }
 
 export type DataToolErrorCode =
+  | "HOST_UNAVAILABLE"
   | "UNSUPPORTED_TOOL"
   | "SCOPE_VIOLATION"
   | "FIELD_NOT_FOUND"
@@ -990,6 +993,8 @@ export async function executeQueryTableTool(
 
 /** ``prepare_python_data`` 的单个来源：授权工作表名 + A1 区域。 */
 export interface PreparePythonDataSource {
+  /** Internal recovery reread; never inferred from a current boundary. */
+  captureIdentity?: boolean;
   sheet: string;
   range: string;
 }
@@ -1006,7 +1011,7 @@ export async function executePreparePythonData(
   sources: PreparePythonDataSource[],
   allowedSheetNames: string[],
   options: QueryToolOptions = {}
-): Promise<{ sourceIndex: number; values: CellValue[][] }[]> {
+): Promise<SdkBridgeDatasetReceipt[]> {
   if (!Array.isArray(sources) || sources.length === 0) {
     throw new DataToolExecutionError(
       "UNSUPPORTED_TOOL",
@@ -1038,6 +1043,7 @@ export async function executePreparePythonData(
   }
 
   const rects = sources.map((source) => {
+    if(source.range==="used") return null;
     const rect = parsePythonPrepareRect(source.range);
     if (!rect) {
       throw new DataToolExecutionError(
@@ -1049,9 +1055,19 @@ export async function executePreparePythonData(
     return rect;
   });
 
+  if(sources.some(s=>s.range==="used"||s.captureIdentity)) {
+    const blocks:SdkBridgeDatasetReceipt[]=[];
+    for(const [sourceIndex,source] of sources.entries()) {
+      if(options.signal?.aborted) throw new DataToolExecutionError("CANCELLED","整表读取已取消",false);
+      const block=source.range==="used"||source.captureIdentity ? await readOfficeWholeSheetInput(source.sheet,allowedSheetNames,options.signal,source.range==="used"?undefined:source.range)
+        : (await executePreparePythonData([source],allowedSheetNames,options))[0];
+      blocks.push({...block,sourceIndex});
+    }
+    return blocks;
+  }
   return Excel.run(async (context) => {
     const worksheets = context.workbook.worksheets;
-    const blocks: { sourceIndex: number; values: CellValue[][] }[] = [];
+    const blocks: SdkBridgeDatasetReceipt[] = [];
     for (let index = 0; index < sources.length; index++) {
       if (options.signal?.aborted) {
         throw new DataToolExecutionError(
@@ -1075,7 +1091,7 @@ export async function executePreparePythonData(
       await context.sync();
       try {
         assertPythonPrepareRectWithin(
-          rects[index],
+          rects[index]!,
           {
             startRow: Number(used.rowIndex ?? 0) + 1,
             startColumn: Number(used.columnIndex ?? 0) + 1

@@ -103,3 +103,12 @@ describe("其余事项：紧凑提示 + 显式切换入口", () => {
     expect(container.querySelector('[data-dock-inplace="recovery"]')).not.toBeNull();
   });
 });
+
+it("中断澄清可以从现有事项选择器返回输入区，审阅入口仍保留", () => {
+ const onSwitch=vi.fn();const selection=selectCurrentAction(all);
+ const view=render(<ComposerActionDock selection={selection} views={views} onSwitch={onSwitch} clarificationSwitchable/>);
+ const button=view.container.querySelector<HTMLButtonElement>('[data-dock-switch="clarification"]')!;
+ button.click();expect(onSwitch).toHaveBeenCalledWith("clarification");
+ const selected=selectCurrentAction(all,"clarification");
+ expect(selected.others).toContain("review");expect(selected.others).toContain("recovery");
+});

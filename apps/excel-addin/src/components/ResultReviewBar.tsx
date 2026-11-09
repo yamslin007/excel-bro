@@ -98,9 +98,10 @@ export function reviewStatusBarSuppressedByRecovery(args: {
 }
 
 /** Kept outside the scrolling conversation so the decision stays reachable. */
-export function ResultReviewBar({ state, title, compareUnavailable, onCompare, onExitComparison, onConfirm, onDiscard, onRetryMarker, onRetryCopy, onRetryDecision, onComparisonSheet, paneNeedsResize = false, inComposer = false }: {
+export function ResultReviewBar({ state, title, compareUnavailable, onCompare, onExitComparison, onConfirm, onDiscard, onRetryMarker, onRetryCopy, onRetryDecision, onComparisonSheet, paneNeedsResize = false, inComposer = false, updateOnly = false }: {
   state: ResultReviewState; title: string;
   inComposer?: boolean;
+  updateOnly?: boolean;
   paneNeedsResize?: boolean;
   onComparisonSheet?(sheet: string): void;
   onExitComparison?(): void;
@@ -152,6 +153,7 @@ export function ResultReviewBar({ state, title, compareUnavailable, onCompare, o
         <details key={state.key}>
           <summary>查看详情</summary>
           <p>{title}</p>
+          {updateOnly && <p>撤销本次更新只还原这次更新的格子到更新前，旧执行已写的其他格子和当前来源保持；不表示整项原任务已撤销。</p>}
           <p>确认变更只接受当前结果并移除审阅标记，不会再次执行，也不等于保存文件。放弃变更会按已验证恢复点撤销本次修改。</p>
           {state.marked && <p>本次变更区域用浅黄底色或边框标出；修改过填充或边框的区域显示实际效果。</p>}
           {!compareUnavailable && <details>
@@ -173,8 +175,8 @@ export function ResultReviewBar({ state, title, compareUnavailable, onCompare, o
         {state.phase === 'reviewing' && <>
           {!compareUnavailable && !state.comparing && <button type="button" className="secondary-button" disabled={state.pending} onClick={() => { setHiddenPickerKey(null); onCompare(); }}>双视图对比</button>}
           {state.comparing && onExitComparison && <button type="button" className="secondary-button" disabled={state.pending} onClick={onExitComparison}>退出双视图</button>}
-          <button type="button" className="secondary-button" disabled={state.pending} onClick={onDiscard}>放弃全部变更</button>
-          <button type="button" className="primary-button" disabled={state.pending} onClick={onConfirm}>确认全部变更</button>
+          <button type="button" className="secondary-button" disabled={state.pending} onClick={onDiscard}>{updateOnly?"撤销本次更新":"放弃全部变更"}</button>
+          <button type="button" className="primary-button" disabled={state.pending} onClick={onConfirm}>{updateOnly?"确认本次更新":"确认全部变更"}</button>
         </>}
         {state.markerPending && onRetryMarker && <button type="button" className="secondary-button" disabled={state.pending} onClick={onRetryMarker}>重试清理标记</button>}
       </div>
@@ -195,6 +197,7 @@ export function ResultReviewBar({ state, title, compareUnavailable, onCompare, o
     <strong>{state.phase === 'executing' ? '正在执行并准备结果' : state.phase === 'reviewing' ? '请查看主表中的执行结果'
       : state.phase === 'confirmed' ? '已确认变更' : state.phase === 'discarded' ? '已放弃并恢复' : state.phase === 'not_started' ? '未执行' : '本次执行需要核对'}</strong>
     <span>{title}</span>
+    {updateOnly && <p>撤销本次更新仅恢复更新前态，不撤回旧执行的其他写入。</p>}
     {state.phase === 'reviewing' && <>
       <details>
         <summary>查看详情</summary>
@@ -212,8 +215,8 @@ export function ResultReviewBar({ state, title, compareUnavailable, onCompare, o
       <div className="result-review-actions">
         {!compareUnavailable && <button type="button" className="secondary-button" disabled={state.pending || state.comparing} onClick={onCompare}>双视图对比</button>}
         {state.comparing && onExitComparison && <button type="button" className="secondary-button" disabled={state.pending} onClick={onExitComparison}>退出双视图</button>}
-        <button type="button" className="secondary-button" disabled={state.pending} onClick={onDiscard}>放弃全部变更</button>
-        <button type="button" className="primary-button" disabled={state.pending} onClick={onConfirm}>确认全部变更</button>
+        <button type="button" className="secondary-button" disabled={state.pending} onClick={onDiscard}>{updateOnly?"撤销本次更新":"放弃全部变更"}</button>
+        <button type="button" className="primary-button" disabled={state.pending} onClick={onConfirm}>{updateOnly?"确认本次更新":"确认全部变更"}</button>
       </div>
     </>}
     {state.phase === 'confirmed' && <p>已接受当前结果并移除审阅标记；保存为工具和撤销入口已开放。确认变更不等于保存磁盘文件。</p>}

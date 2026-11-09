@@ -64,6 +64,60 @@ beforeEach(() => {
 });
 
 describe.each(["excel", "wps-et"] as const)("%s checkpoint attribution", host => {
+  it("lost browser index: formal attribution restores original request, never re-executes",async()=>{
+    const recoveredScope={conversationId:"conv-1",workbookIdentity:host==="wps-et"?"wps-path:c:\\test.xlsx":"url:c:/test.xlsx"};
+    const formal={...receipt,...recoveredScope,requestMessageId:"msg-1",createdAt:null,planTitle:"retain A"};
+    vi.mocked(listWorksheetCheckpoints).mockResolvedValue([formal]);
+    const {result,unmount}=renderHook(()=>useWorksheetCheckpoint(host));
+    await act(async()=>{await result.current.hydrate(recoveredScope);});
+    expect(result.current.entryForMessage("msg-1","conv-1")?.result?.status).toBe("completed");
+    expect(executeWorksheetDeletion).not.toHaveBeenCalled();
+    await act(async()=>{expect(await result.current.execute("old-task",input,{...recoveredScope,requestMessageId:"msg-1"})).toBe(true);});
+    expect(executeWorksheetDeletion).not.toHaveBeenCalled();expect(confirmWorksheetCheckpointBackup).not.toHaveBeenCalled();
+    unmount();localStorage.removeItem(storageKey(host));
+    const reopened=renderHook(()=>useWorksheetCheckpoint(host));
+    await act(async()=>{await reopened.result.current.hydrate(recoveredScope);});
+    expect(reopened.result.current.entryForMessage("msg-1","conv-1")?.result?.status).toBe("completed");
+    expect(executeWorksheetDeletion).not.toHaveBeenCalled();
+  });
+
+  it.each(["conversation","identity","message","legacy"])("formal %s mismatch grants no task ownership",async fault=>{
+    const formal={...receipt,...scope,requestMessageId:"msg-1",createdAt:null,planTitle:null};
+    if(fault==="conversation")formal.conversationId="other";
+    if(fault==="identity")formal.workbookIdentity="url:other";
+    if(fault==="message")formal.requestMessageId="";
+    if(fault==="legacy"){delete (formal as any).workbookIdentity;delete (formal as any).conversationId;}
+    vi.mocked(listWorksheetCheckpoints).mockResolvedValue([formal]);
+    const {result}=renderHook(()=>useWorksheetCheckpoint(host));
+    await act(async()=>{await result.current.hydrate(scope);});
+    expect(result.current.entries).toHaveLength(0);expect(worksheetCheckpointStatus).not.toHaveBeenCalled();expect(executeWorksheetDeletion).not.toHaveBeenCalled();
+  });
+
+  it.each(["partial_or_unknown","failed"] as const)("reopened %s stays stopped; no new operation or resumed consent",async status=>{
+    vi.mocked(listWorksheetCheckpoints).mockResolvedValue([{...receipt,...scope,requestMessageId:"msg-1",createdAt:null,planTitle:null,status}]);
+    vi.mocked(worksheetCheckpointStatus).mockResolvedValue({...receipt,status});
+    const {result}=renderHook(()=>useWorksheetCheckpoint(host));
+    await act(async()=>{await result.current.hydrate(scope);expect(await result.current.execute("old-task",input,context)).toBe(false);});
+    expect(executeWorksheetDeletion).not.toHaveBeenCalled();expect(confirmWorksheetCheckpointBackup).not.toHaveBeenCalled();
+  });
+
+  it("double click while formal discovery is pending dispatches at most one structure request",async()=>{
+    let release!:(x:[])=>void;vi.mocked(listWorksheetCheckpoints).mockImplementation(()=>new Promise(resolve=>{release=resolve;}));
+    vi.mocked(executeWorksheetDeletion).mockImplementation(async req=>({...receipt,operationId:req.operationId}));
+    const {result}=renderHook(()=>useWorksheetCheckpoint(host));let first!:Promise<boolean>;
+    act(()=>{first=result.current.execute("new",input,context);});
+    await expect(result.current.execute("new",input,context)).rejects.toThrow("尚未结束");
+    await act(async()=>{release([]);await first;});
+    expect(executeWorksheetDeletion).toHaveBeenCalledTimes(1);
+  });
+
+  it("a failed discovery never becomes permission to issue a fresh delete ID",async()=>{
+    vi.mocked(listWorksheetCheckpoints).mockRejectedValue(new Error("offline"));
+    const {result}=renderHook(()=>useWorksheetCheckpoint(host));
+    await act(async()=>{await expect(result.current.execute("new",input,context)).rejects.toThrow("未派发新的删除");});
+    expect(executeWorksheetDeletion).not.toHaveBeenCalled();
+  });
+
   it("records conversation, workbook and request message before dispatch; a lost response never deletes twice", async () => {
     vi.mocked(executeWorksheetDeletion).mockImplementation(async req => {
       expect(req.conversationId).toBe("conv-1");

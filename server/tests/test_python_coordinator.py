@@ -111,6 +111,7 @@ def test_successful_run_registers_local_result(monkeypatch):
     assert result["reasonCategory"] == "none"
     assert result["resultHandle"].startswith("res_")
 
+
     # 投影只暴露句柄，不含值。
     projected = python_analysis.project_python_analysis_receipt(result)
     assert projected["status"] == "completed"
@@ -122,6 +123,34 @@ def test_successful_run_registers_local_result(monkeypatch):
     assert item is not None
     assert item.rows == [[10]]  # 1+2+3+4
     assert item.source_sheets == ["Sheet1"]
+
+
+@pytest.mark.parametrize("host_id", ["excel-office", "wps-et"])
+def test_calculated_three_steps_carry_exact_input_receipts(monkeypatch, host_id):
+    """Real registry/coordinator/compiler; isolated runner is a deterministic fixture."""
+    from server.app.models import PlanRequest
+    from server.app.result_plan import compile_result_plan
+    from server.app.calculated_evidence import input_fingerprint, output_fingerprint
+    scope = _scope(host_id=host_id, sources=[dict(sheetId="s1",sheetName="Source",range="A1:A2")])
+    _, receipt = _bind(scope=scope,host_id=host_id,values=[[2],[3]])
+    def runner(**kw):
+        inputs=kw["data_registry"].resolve(kw["scope_token"],kw["scope"],kw["origin"],kw["receipts"])
+        total=sum(v for block in inputs["datasets"] for row in block["values"] for v in row)
+        return {"status":"completed","result":{"kind":"matrix","values":[[total],[total*2],[total*3]]}}
+    monkeypatch.setattr(python_analysis,"run_registered_analysis_internal",runner)
+    result=coord.execute_python_analysis(SimpleNamespace(turnId="task-py"),{"code":"result = ...","datasetHandles":[receipt.datasetHandle]})
+    assert result["status"]=="completed"
+    item=local_results.resolve("task-py",result["resultHandle"])
+    assert item.calculation_sources==[{"sheetName":"Source","range":"A1:A2","valueFingerprint":input_fingerprint([[2],[3]])}]
+    request=PlanRequest.model_validate({"prompt":"write calculated result","hostId":host_id,"workbook":{
+        "name":"w.xlsx","capturedAt":"2026-11-06T00:00:00Z","activeWorksheet":"Source","worksheets":[
+            {"name":name,"usedRange":"A1:A3","rowCount":3,"columnCount":1,"headers":[]} for name in ["Source","Target"]]}})
+    plan=compile_result_plan(item,request,target_sheet="Target",target_range="A1:A3",include_header=False)
+    actions=[a.model_dump(exclude_none=True) for a in plan.actions]
+    assert [(a["range"],a["values"]) for a in actions]==[("A1:A1",[[5]]),("A2:A2",[[10]]),("A3:A3",[[15]])]
+    assert plan.calculatedResultEvidence.resultFingerprint==output_fingerprint(actions)
+    assert plan.calculatedResultEvidence.sources[0].range=="A1:A2"
+
 
 
 def test_result_handle_compiles_to_plan(monkeypatch):

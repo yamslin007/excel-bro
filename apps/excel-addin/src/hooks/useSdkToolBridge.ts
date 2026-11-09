@@ -44,6 +44,7 @@ import {
  * createPorts 时**生效，WPS 不需要它们。
  */
 export interface SdkBridgeHookDependencies extends SdkBridgeHostDependencies {
+  queryFence?: import('../sdkBridgeHost').SdkBridgeExecutionOptions['queryFence'];
   hostId?: BridgeHostId;
   createPorts?: (
     options: SdkBridgeRunOptions,
@@ -164,7 +165,7 @@ export function useSdkToolBridge(
         const ports = (
           dependenciesRef.current.createPorts ??
           ((options_, binding_) =>
-            createSdkBridgeHostPorts(options_, binding_, dependenciesRef.current))
+            createSdkBridgeHostPorts({ ...options_, queryFence: dependenciesRef.current.queryFence }, binding_, dependenciesRef.current))
         )(options, binding);
         let roundFailed = false;
         try {

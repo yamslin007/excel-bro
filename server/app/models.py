@@ -8,6 +8,7 @@ from datetime import datetime
 from typing import Annotated, Any, Literal
 
 from pydantic import (
+    model_serializer,
     BaseModel,
     ConfigDict,
     Field,
@@ -72,12 +73,29 @@ class FolderAdmissionResponse(BaseModel):
     fingerprint: str | None = None
 
 
+class WholeSheetReadEvidence(BaseModel):
+    model_config = ConfigDict(extra="forbid", strict=True)
+    kind: Literal["worksheet-used-range", "fixed-range"]
+    complete: Literal[True]
+    workbookIdentity: str = Field(min_length=5, max_length=4000, pattern=r"^(url:|wps-path:).+")
+    sheetIdentity: str = Field(min_length=1, max_length=160)
+    range: str = Field(pattern=r"^[A-Z]{1,3}[1-9][0-9]{0,6}(?::[A-Z]{1,3}[1-9][0-9]{0,6})?$")
+
+
 class PythonDataSource(BaseModel):
     """Metadata for one exact authorized range; never a file path."""
     model_config = ConfigDict(extra="forbid", strict=True)
-    sheetId: str = Field(min_length=1, max_length=80)
+    readEvidence: WholeSheetReadEvidence | None = None
+    sheetId: str = Field(min_length=1, max_length=160)
     sheetName: str = Field(min_length=1, max_length=31)
     range: str = Field(pattern=r"^[A-Z]{1,3}[1-9][0-9]{0,6}(?::[A-Z]{1,3}[1-9][0-9]{0,6})?$")
+
+
+    @model_serializer(mode="wrap")
+    def serialize_range_source(self, handler):
+        result = handler(self)
+        if self.readEvidence is None: result.pop("readEvidence", None)
+        return result
 
 
 class PythonDataScope(BaseModel):
@@ -769,8 +787,12 @@ class DataCombine(BaseModel):
         return self
 
 
+ResultWriteLayout = Literal["range", "cells"]
+
+
 class QueryTableArguments(BaseModel):
     mode: Literal["rows", "aggregate", "profile"]
+    readSemantics: Literal["table", "cells"] = Field(default="table", description="cells表示按明确矩形地址取原值，不推断表头、不附加工作表列、不筛选或排序；必须mode=rows、hasHeaders=false并指定range。")
     scope: Literal["selected", "active"] = "selected"
     # 源区域有没有表头。null = 由本地按内容判断（既有行为）；false = 无表头，
     # 列名用合成名「列1、列2……」，**所有行都是数据（含首行）**；true = 首行是表头。
@@ -833,6 +855,11 @@ class QueryTableArguments(BaseModel):
 
     @model_validator(mode="after")
     def validate_mode_requirements(self) -> "QueryTableArguments":
+        if self.readSemantics == "cells" and (
+            self.mode != "rows" or self.hasHeaders is not False or not self.range
+            or any((self.fields, self.filters, self.groupBy, self.metrics, self.combine, self.profileField, self.sortBy))
+        ):
+            raise ValueError("按地址取值要求明确区域、无表头、无过滤/排序/投影，不能用表格查询改变地址映射。")
         if self.mode == "aggregate" and not self.metrics:
             raise ValueError("aggregate 查询至少需要一个指标")
         if self.mode == "profile" and not self.profileField:
@@ -1270,7 +1297,138 @@ def validate_query_range(value: str) -> str:
     return text
 
 
+class CalculatedSource(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    readKind: Literal["range", "worksheet-used-range"] | None = None
+    readEvidence: WholeSheetReadEvidence | None = None
+    sheetName: str = Field(min_length=1, max_length=31)
+    range: str = Field(max_length=40, pattern=r"^\$?[A-Z]{1,3}\$?[1-9]\d*(?::\$?[A-Z]{1,3}\$?[1-9]\d*)?$")
+    valueFingerprint: str = Field(pattern=r"^calc:v1:[0-9a-f]{8}$")
+
+
+    @model_serializer(mode="wrap")
+    def serialize_calculated_source(self, handler):
+        result = handler(self)
+        if self.readEvidence is None: result.pop("readEvidence", None)
+        if self.readKind is None: result.pop("readKind", None)
+        return result
+
+
+class QueryReceipt(BaseModel):
+    model_config = ConfigDict(extra="forbid", strict=True)
+    version: Literal[1]
+    operationId: str = Field(pattern=r"^op_[0-9a-f]{32}$")
+    requestFingerprint: str = Field(pattern=r"^[0-9a-f]{64}$")
+    resultFingerprint: str = Field(pattern=r"^calc:v1:[0-9a-f]{8}$")
+
+
+class CellCopyMapping(BaseModel):
+    model_config = ConfigDict(extra="forbid", strict=True)
+    actionIndex: int = Field(ge=0, le=499)
+    source: str = Field(pattern=r"^[A-Z]{1,3}[1-9][0-9]*$")
+    targetSheet: str = Field(min_length=1, max_length=31)
+    target: str = Field(pattern=r"^[A-Z]{1,3}[1-9][0-9]*$")
+
+
+class CellCopyIntent(BaseModel):
+    model_config = ConfigDict(extra="forbid", strict=True)
+    version: Literal[1]
+    taskId: str = Field(min_length=1, max_length=256)
+    workbookIdentity: str = Field(min_length=1, max_length=4000)
+    sourceSheet: str = Field(min_length=1, max_length=31)
+    sourceSheetId: str = Field(min_length=1, max_length=256)
+    mappings: list[CellCopyMapping] = Field(min_length=1, max_length=500)
+
+
+class CalculatedResultEvidence(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    version: Literal[1, 2, 3]
+    queryReceipt: QueryReceipt | None = None
+    cellCopy: CellCopyIntent | None = None
+    resultRef: str = Field(min_length=1, max_length=200)
+    resultFingerprint: str = Field(pattern=r"^calc:v1:[0-9a-f]{8}$")
+    sources: list[CalculatedSource] = Field(min_length=1, max_length=500)
+    targets: list[CalculatedSource] | None = Field(default=None, min_length=1, max_length=500)
+    copyTargets: list[CalculatedSource] | None = Field(default=None, min_length=1, max_length=500)
+
+
+    @model_serializer(mode="wrap")
+    def serialize_query_receipt(self, handler):
+        result = handler(self)
+        if self.queryReceipt is None: result.pop("queryReceipt", None)
+        if self.cellCopy is None: result.pop("cellCopy", None)
+        if self.copyTargets is None: result.pop("copyTargets", None)
+        return result
+
+    @model_validator(mode="after")
+    def validate_read_semantics(self):
+        if self.cellCopy is not None:
+            if self.version != 3 or len(self.sources) != 1:
+                raise ValueError("逐格映射必须绑定完整固定区域查询")
+            source = self.sources[0]
+            proof = source.readEvidence
+            if proof is None or proof.kind != "fixed-range" or source.sheetName != self.cellCopy.sourceSheet or proof.sheetIdentity != self.cellCopy.sourceSheetId or proof.workbookIdentity != self.cellCopy.workbookIdentity:
+                raise ValueError("逐格映射与实际来源身份不匹配")
+            if [m.actionIndex for m in self.cellCopy.mappings] != list(range(len(self.cellCopy.mappings))) or len({(m.targetSheet,m.target) for m in self.cellCopy.mappings}) != len(self.cellCopy.mappings):
+                raise ValueError("逐格映射顺序或目标不唯一")
+        if self.version == 3 and len(self.sources) != 1:
+            raise ValueError("查询来源数不匹配")
+        if (self.version == 3) != (self.queryReceipt is not None):
+            raise ValueError("查询结果缺少本次查询绑定")
+        whole = False
+        for source in self.sources:
+            if self.version == 3:
+                expected = "fixed-range" if source.readKind == "range" else "worksheet-used-range"
+                if source.readKind not in ("range", "worksheet-used-range") or source.readEvidence is None or source.readEvidence.kind != expected or source.readEvidence.range != source.range:
+                    raise ValueError("查询结果缺少完整候选输入证据")
+                continue
+            if self.version == 1:
+                if source.readKind is not None or source.readEvidence is not None:
+                    raise ValueError("历史区域收据不能声明整表语义")
+            else:
+                if source.readKind is None:
+                    raise ValueError("缺少计算时读取语义")
+                if source.readKind == "worksheet-used-range":
+                    whole = True
+                    if source.readEvidence is None or source.readEvidence.kind != "worksheet-used-range" or source.readEvidence.range != source.range:
+                        raise ValueError("整表输入缺少计算时边界证据")
+                elif source.readEvidence is not None:
+                    raise ValueError("显式区域与整表证据不一致")
+        if self.version == 2 and not whole:
+            raise ValueError("整表结果没有历史边界证据")
+        return self
+
+
+class QueryRecoveryEvidence(BaseModel):
+    model_config = ConfigDict(extra="forbid", strict=True)
+    version: Literal[1]
+    queryReceipt: QueryReceipt
+    sources: list[CalculatedSource] = Field(min_length=1, max_length=1)
+
+
+class TargetWorksheetIdentity(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    name: str = Field(min_length=1, max_length=31)
+    id: str = Field(min_length=1, max_length=256)
+
+
+class TargetWorksheetEvidence(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    version: Literal[1]
+    host: Literal["excel", "wps"]
+    workbookIdentity: str = Field(min_length=1, max_length=4000)
+    targets: list[TargetWorksheetIdentity] = Field(min_length=1, max_length=500)
+
+    @model_validator(mode="after")
+    def unique_targets(self):
+        if len({t.name for t in self.targets}) != len(self.targets) or len({t.id for t in self.targets}) != len(self.targets) or any(not t.id.strip() for t in self.targets):
+            raise ValueError("目标工作表身份重复或无效")
+        return self
+
+
 class AnalysisPlan(BaseModel):
+    targetWorksheetEvidence: TargetWorksheetEvidence | None = None
+    calculatedResultEvidence: CalculatedResultEvidence | None = None
     id: str = Field(min_length=1, max_length=100)
     title: str = Field(min_length=1, max_length=100)
     summary: str = Field(min_length=1, max_length=1000)
@@ -2117,7 +2275,7 @@ class IntentScopeContext(BaseModel):
     selectedRange: RangeAddress | None = None
     totalWorksheetCount: int = Field(ge=1, le=1000)
     # 全部数据工作表名（不含 #EB_* 系统表）。sheets 只含已选表的数据，
-    # 结构操作（删除/重命名等）需引用 worksheetNames 才能规划。
+    # 结构操作及明确来源的选表等待可引用 worksheetNames；名字不授予读取权限。
     worksheetNames: list[SheetName] = Field(min_length=1, max_length=1000)
     sheets: list[IntentSheetContext] = Field(min_length=1, max_length=100)
 
@@ -2317,6 +2475,14 @@ class QueryTruncation(BaseModel):
 
 
 class DataToolResult(BaseModel):
+    queryRecoveryEvidence: QueryRecoveryEvidence | None = None
+
+    @model_serializer(mode="wrap")
+    def serialize_query_evidence(self, handler):
+        result = handler(self)
+        if self.queryRecoveryEvidence is None: result.pop("queryRecoveryEvidence", None)
+        return result
+
     requestId: str = Field(min_length=1, max_length=100)
     tool: Literal["query_table"] = "query_table"
     title: str = Field(min_length=1, max_length=300)
@@ -2384,6 +2550,7 @@ class BridgeBindingRequest(BaseModel):
 
 class BridgePendingCall(BaseModel):
     model_config = ConfigDict(extra="forbid")
+    planningGoal: Literal["read_only", "write_preview"] | None = None
     operationId: str = Field(pattern=r"^op_[0-9a-f]{32}$")
     tool: BridgeToolName
     arguments: dict[str, Any]
@@ -2408,7 +2575,7 @@ class BridgeToolReceipt(BaseModel):
     model_config = ConfigDict(extra="forbid")
     result: DataToolResult | None = None
     datasets: list[BridgeDatasetReceipt] | None = Field(default=None, max_length=8)
-    errorCode: str | None = Field(default=None, max_length=40)
+    errorCode: str | None = Field(default=None, max_length=40, description="identity_unavailable表示宿主缺持久工作表身份证据，不是暂时读数失败。")
 
     @model_validator(mode="after")
     def validate_one_of(self) -> "BridgeToolReceipt":
@@ -2431,6 +2598,7 @@ class BridgeDatasetReceipt(BaseModel):
     """
 
     model_config = ConfigDict(extra="forbid")
+    readEvidence: WholeSheetReadEvidence | None = None
     sourceIndex: int = Field(ge=0, le=7)
     values: list[list[Any]]
 
@@ -2819,6 +2987,10 @@ class ClarificationField(BaseModel):
 
 
 class IntentClarification(BaseModel):
+    decisionKind: Literal["missing_target", "ambiguous_mapping", "business_decision", "source_values"] | None = Field(
+        default=None,
+        description="澄清类别。source_values表示缺少来源原值，规划器应调用本地读取工具而非要求用户抄值；其他类别保留真实用户决策。",
+    )
     id: str = Field(min_length=1, max_length=100)
     summary: str = Field(min_length=1, max_length=300)
     question: str = Field(min_length=1, max_length=300)
@@ -2861,12 +3033,20 @@ class IntentClarificationResponse(BaseModel):
     turnId: TurnId | None = None
 
 
+class SourceAuthorizationRequirement(BaseModel):
+    reason: Literal["missing_source_authorization"] = "missing_source_authorization"
+    requiredSheets: list[SheetName] = Field(min_length=1, max_length=100)
+    missingSheets: list[SheetName] = Field(min_length=1, max_length=100)
+
+
 class IntentToolResponse(BaseModel):
     kind: Literal["tool_request"] = "tool_request"
     planningGoal: Literal["read_only", "write_preview"] = "read_only"
     summary: str = Field(min_length=1, max_length=500)
     confirmedPrompt: str = Field(min_length=2, max_length=4500)
     request: DataToolRequest
+    # Derived locally from the structured query and submitted scope, never model consent.
+    sourceAuthorization: SourceAuthorizationRequirement | None = None
     provider: Literal["model", "local"]
     turnId: TurnId | None = None
 
@@ -2991,7 +3171,14 @@ class PlanningContinueRequest(BaseModel):
         return self
 
 
+class ExecutionTaskOrigin(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    conversationId: str = Field(min_length=1,max_length=200)
+    messageId: str = Field(min_length=1,max_length=200)
+
+
 class OfficeExecutionRegisterRequest(BaseModel):
+    taskOrigin: ExecutionTaskOrigin | None = None
     operationId: str = Field(
         min_length=8,
         max_length=100,
@@ -3016,6 +3203,15 @@ class OfficeExecutionRegisterRequest(BaseModel):
         if not value.startswith("url:"):
             raise ValueError("未保存或无法稳定识别的工作簿不能启用自动断点续跑")
         return value
+
+    @model_validator(mode="after")
+    def validate_target_identity_binding(self):
+        evidence = self.plan.targetWorksheetEvidence
+        if evidence and (evidence.host != "excel" or evidence.workbookIdentity != self.workbookIdentity or
+                         {t.name for t in evidence.targets} != {a.sheet for a in self.plan.actions} or
+                         any(t.name not in self.authorizedSheetNames for t in evidence.targets)):
+            raise ValueError("写前目标身份与登记工作簿、授权或动作不一致")
+        return self
 
 
 class OfficeActionStartRequest(BaseModel):
@@ -3095,6 +3291,10 @@ class OfficeExecutionDispositionState(BaseModel):
 
 
 class OfficeExecutionStateResponse(BaseModel):
+    taskOrigin: ExecutionTaskOrigin | None = None
+    taskId: str | None = None
+    parentOperationId: str | None = None
+    successorOperationId: str | None = None
     operationId: str
     status: Literal["running", "needs_reconciliation", "completed", "failed"]
     revision: int = Field(ge=1)
@@ -3153,6 +3353,7 @@ WPS_RECOVERY_ACTION_TYPES = frozenset(
 
 
 class WpsRecoveryActionDescriptor(BaseModel):
+    contentFingerprint: str | None = Field(default=None, max_length=80, pattern=r"^v2:\d+:[0-9a-f]{8}$")
     """WPS 恢复描述里的单个动作。
 
     **只含元数据，不含 ``values`` / ``formulas`` 矩阵**。``previewFingerprint`` 是
@@ -3214,19 +3415,34 @@ class WpsResumeSource(BaseModel):
 
 class WpsResumeContext(BaseModel):
     model_config = ConfigDict(extra="forbid")
-    # v1 needs source evidence; v2 is a trusted literal plan with no source dependency.
-    version: Literal[1, 2] = 1
+    # v1: source evidence; v2: trusted literal values; v3: single-cell number formats.
+    version: Literal[1, 2, 3, 4] = 1
+    calculatedResultEvidence: CalculatedResultEvidence | None = None
     hostVersion: str = Field(min_length=1, max_length=80)
     sources: list[WpsResumeSource] = Field(max_length=500)
 
     @model_validator(mode="after")
     def validate_source_basis(self) -> "WpsResumeContext":
-        if (self.version == 1 and not self.sources) or (self.version == 2 and self.sources):
+        if (self.version == 1 and not self.sources) or (self.version in (2, 3, 4) and self.sources):
             raise ValueError("续跑来源证据版本与来源列表不一致")
+        if (self.version == 4) != (self.calculatedResultEvidence is not None):
+            raise ValueError("计算来源证据与恢复上下文不一致")
         return self
 
 
+    @model_serializer(mode="wrap")
+    def serialize_source_basis(self, handler):
+        # Adding an optional field must not change the identity of old contexts.
+        result = handler(self)
+        if self.calculatedResultEvidence is None:
+            result.pop("calculatedResultEvidence", None)
+        else:
+            result["calculatedResultEvidence"] = self.calculatedResultEvidence.model_dump(mode="json", exclude_none=True)
+        return result
+
+
 class WpsRecoveryDescriptor(BaseModel):
+    targetWorksheetEvidence: TargetWorksheetEvidence | None = None
     """WPS 写入的**恢复描述**：服务端账本里关于"要写什么"的全部内容。
 
     早期版本直接上传整个 ``AnalysisPlan``，``writeValues`` 的目标值矩阵因此会出站
@@ -3244,6 +3460,13 @@ class WpsRecoveryDescriptor(BaseModel):
 
     @model_validator(mode="after")
     def validate_literal_actions(self) -> "WpsRecoveryDescriptor":
+        if self.targetWorksheetEvidence and (self.targetWorksheetEvidence.host != "wps" or
+                {t.name for t in self.targetWorksheetEvidence.targets} != {a.sheet for a in self.actions}):
+            raise ValueError("WPS 目标身份与登记动作不一致")
+        if self.resumeContext and self.resumeContext.version == 3 and any(
+            action.type != "setNumberFormat" or action.cellCount != 1 or not action.contentFingerprint for action in self.actions
+        ):
+            raise ValueError("数字格式恢复仅支持带内容证据的单格格式动作")
         if self.resumeContext and self.resumeContext.version == 2 and any(
             action.type != "writeValues" for action in self.actions
         ):
@@ -3252,6 +3475,7 @@ class WpsRecoveryDescriptor(BaseModel):
 
 
 class WpsExecutionRegisterRequest(BaseModel):
+    taskOrigin: ExecutionTaskOrigin | None = None
     """WPS 首次原表写入前的持久执行登记。身份用 ``wps-path:`` 前缀。
 
     与 ``OfficeExecutionRegisterRequest`` 分开：WPS 没有 ``Office.context.document.url``，
@@ -3279,6 +3503,15 @@ class WpsExecutionRegisterRequest(BaseModel):
         if not value.startswith("wps-path:"):
             raise ValueError("WPS 工作簿身份必须以 wps-path: 前缀表示已保存的磁盘路径")
         return value
+
+    @model_validator(mode="after")
+    def validate_target_identity_binding(self):
+        evidence = self.descriptor.targetWorksheetEvidence
+        if evidence and (evidence.host != "wps" or evidence.workbookIdentity != self.workbookIdentity or
+                         {t.name for t in evidence.targets} != {a.sheet for a in self.descriptor.actions} or
+                         any(t.name not in self.authorizedSheetNames for t in evidence.targets)):
+            raise ValueError("写前目标身份与登记工作簿、授权或动作不一致")
+        return self
 
 
 class WpsActionEvidence(BaseModel):
@@ -3367,7 +3600,16 @@ class WpsExecutionFinishRequest(BaseModel):
     result: WpsExecutionResult
 
 
+class CellCopyNoWriteResult(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    noWrite: Literal[True]
+    reason: Literal["all_targets_current"]
+
+
 class WpsExecutionStateResponse(BaseModel):
+    taskOrigin: ExecutionTaskOrigin | None = None
+    parentOperationId: str | None = None
+    successorOperationId: str | None = None
     operationId: str
     status: Literal["running", "needs_reconciliation", "completed", "failed"]
     revision: int = Field(ge=1)
@@ -3380,7 +3622,7 @@ class WpsExecutionStateResponse(BaseModel):
     inFlightActionIndex: int | None = Field(default=None, ge=0)
     beforeSnapshot: WpsActionEvidence | None = None
     checkpoint: WpsActionEvidence | None = None
-    result: WpsExecutionResult | None = None
+    result: WpsExecutionResult | CellCopyNoWriteResult | None = None
     error: dict[str, Any] | None = None
     canResume: bool
     requiresReconciliation: bool
@@ -3522,6 +3764,13 @@ def recovery_package_plan_fingerprint(actions: list[dict[str, Any]]) -> str:
     return f"plan:v1:{len(actions)}:{value:08x}"
 
 
+class NumberFormatRecovery(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    formatCode: str = Field(min_length=1, max_length=1024)
+    beforeFormat: str = Field(max_length=1024)
+    contentFingerprint: str = Field(pattern=r"^v2:\d+:[0-9a-f]{8}$")
+
+
 class ExecutionRecoveryPackageAction(BaseModel):
     """恢复包里的单个动作：**目标值 + 写前值 + 写前公式**缺一不可。
 
@@ -3537,14 +3786,15 @@ class ExecutionRecoveryPackageAction(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
     actionIndex: int = Field(ge=0, le=499)
-    type: Literal["writeValues", "writeFormulas"]
+    type: Literal["writeValues", "writeFormulas", "setNumberFormat"]
+    numberFormatRecovery: NumberFormatRecovery | None = None
     sheet: str = Field(min_length=1, max_length=31)
     range: str = Field(max_length=40, pattern=r"^\$?[A-Z]{1,3}\$?[1-9]\d*(?::\$?[A-Z]{1,3}\$?[1-9]\d*)?$")
     rowCount: int = Field(ge=1, le=1048576)
     columnCount: int = Field(ge=1, le=16384)
     cellCount: int = Field(ge=1)
-    previewFingerprint: str = Field(max_length=80, pattern=_RECOVERY_FINGERPRINT)
-    expectedFingerprint: str = Field(max_length=80, pattern=_RECOVERY_FINGERPRINT)
+    previewFingerprint: str = Field(max_length=80, pattern=r"^(?:v2|f1):\d+:[0-9a-f]{8}$")
+    expectedFingerprint: str = Field(max_length=80, pattern=r"^(?:v2|f1):\d+:[0-9a-f]{8}$")
     # 目标矩阵二选一：值动作给 values，公式动作给 formulas。另一个必须是 None。
     # 老包（只登记 writeValues）没有 formulas 这个键，缺省 None 即兼容。
     values: list[list[CellValue]] | None = None
@@ -3554,13 +3804,19 @@ class ExecutionRecoveryPackageAction(BaseModel):
 
     @model_validator(mode="after")
     def validate_shape(self) -> "ExecutionRecoveryPackageAction":
+        prefix = "f1:" if self.type == "setNumberFormat" else "v2:"
+        if not self.previewFingerprint.startswith(prefix) or not self.expectedFingerprint.startswith(prefix):
+            raise ValueError("恢复包动作指纹命名空间与动作类型不一致")
         if self.cellCount != self.rowCount * self.columnCount:
             raise ValueError("恢复包动作的格数与形状不一致")
 
         def shaped(matrix: list[list[object]]) -> bool:
             return len(matrix) == self.rowCount and all(len(row) == self.columnCount for row in matrix)
 
-        if self.type == "writeValues":
+        if self.type == "setNumberFormat":
+            if self.cellCount != 1 or self.values is not None or self.formulas is not None or self.numberFormatRecovery is None:
+                raise ValueError("数字格式恢复材料缺失或动作范围无效")
+        elif self.type == "writeValues":
             if self.values is None or self.formulas is not None:
                 raise ValueError("值动作必须给 values，且不得携带 formulas")
             if not shaped(self.values):
@@ -3579,10 +3835,13 @@ class ExecutionRecoveryPackageAction(BaseModel):
         for matrix in (self.beforeValues, self.beforeFormulas):
             if not shaped(matrix):
                 raise ValueError("恢复包动作矩阵形状与会话登记不一致")
+        if self.type != "setNumberFormat" and self.numberFormatRecovery is not None:
+            raise ValueError("非数字格式动作不得携带格式恢复材料")
         return self
 
 
 class ExecutionRecoveryPackage(BaseModel):
+    targetWorksheetEvidence: TargetWorksheetEvidence | None = None
     """未完成任务恢复包正文（`host: wps`）。"""
 
     model_config = ConfigDict(extra="forbid")
@@ -3626,6 +3885,11 @@ class ExecutionRecoveryPackage(BaseModel):
 
     @model_validator(mode="after")
     def validate_binding(self) -> "ExecutionRecoveryPackage":
+        evidence = self.targetWorksheetEvidence
+        if evidence and (evidence.host != "wps" or evidence.workbookIdentity != self.workbookIdentity or
+                         {t.name for t in evidence.targets} != {a.sheet for a in self.actions} or
+                         any(t.name not in self.authorizedSheetNames for t in evidence.targets)):
+            raise ValueError("恢复包目标身份与工作簿、授权或动作不一致")
         names = set(self.authorizedSheetNames)
         for index, action in enumerate(self.actions):
             if action.actionIndex != index:
@@ -3633,6 +3897,12 @@ class ExecutionRecoveryPackage(BaseModel):
             if action.sheet not in names:
                 raise ValueError("恢复包动作落在授权范围之外")
         source_sheets = {source.sheetName for source in self.sourceEvidence.sources}
+        if self.sourceEvidence.version == 4:
+            source_sheets = {s.sheetName for s in self.sourceEvidence.calculatedResultEvidence.sources}
+            if any(a.type != "writeValues" for a in self.actions):
+                raise ValueError("计算结果恢复只接受值写入")
+        if any((self.sourceEvidence.version == 3) != (action.type == "setNumberFormat") for action in self.actions):
+            raise ValueError("恢复上下文与动作类型不一致")
         if any(action.sheet in source_sheets for action in self.actions):
             raise ValueError("恢复包的来源与写入目标重叠")
         if not source_sheets <= names:
@@ -3870,7 +4140,7 @@ class AnswerResponse(BaseModel):
     message: str = Field(min_length=1, max_length=4000)
     provider: Literal["model", "local", "system"]
     outcome: Literal["completed", "failed"] = "completed"
-    stopReason: Literal["max_turns", "max_tokens", "timeout", "consecutive_errors", "output_length"] | None = None
+    stopReason: Literal["max_turns", "max_tokens", "timeout", "consecutive_errors", "output_length", "identity_unavailable"] | None = None
     resultContext: ResultContext | None = None
     # SDK 本地结果卡：只带引用与结构，值由本机回环端点按引用取回。
     localResult: LocalResultCard | None = None
@@ -4042,6 +4312,7 @@ TurnResponse = Annotated[
 
 
 class WorksheetDeleteCheckpointRequest(BaseModel):
+    workbookIdentity: str | None = Field(default=None, min_length=1, max_length=2048)
     model_config = ConfigDict(extra="forbid")
     operationId: str = Field(pattern=r"^[a-f0-9]{32}$")
     host: Literal["excel", "wps-et"]
@@ -4109,6 +4380,9 @@ class WorksheetCheckpointListRequest(BaseModel):
 
 
 class WorksheetCheckpointSummary(BaseModel):
+    workbookIdentity: str | None = None
+    conversationId: str | None = None
+    requestMessageId: str | None = None
     operationId: str
     status: Literal["prepared", "needs_backup_consent", "executing", "completed", "partial_or_unknown", "failed"]
     deletedSheets: list[str] = Field(default_factory=list)
@@ -4123,3 +4397,18 @@ class WorksheetCheckpointSummary(BaseModel):
 
 class WorksheetCheckpointListResult(BaseModel):
     checkpoints: list[WorksheetCheckpointSummary] = Field(default_factory=list)
+
+
+class OfficeCopyContinueRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    expectedRevision: int = Field(ge=1)
+    registration: OfficeExecutionRegisterRequest
+    noWrite: bool = False
+
+
+class WpsCopyContinueRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    expectedRevision: int = Field(ge=1)
+    registration: WpsExecutionRegisterRequest
+    recoveryPackageJson: str = Field(min_length=2)
+    noWrite: bool = False

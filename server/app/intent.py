@@ -14,6 +14,7 @@ from .models import (
     IntentConversationResponse,
     IntentProceedResponse,
     IntentToolResponse,
+    SourceAuthorizationRequirement,
     MessageUnderstandingRequest,
     MessageUnderstandingResponse,
     MessageConversationResponse,
@@ -143,6 +144,12 @@ tool_request、proceed 或真正必要的 clarification。
 表内分组字段。
 
 用户手动选中的工作表是默认且不可扩大的数据边界。不要建议读取未选中的工作表。
+用户明确点名了一张 worksheetNames 中可识别、但尚不在 sheets 授权内的来源表时，
+这是等待选表授权，不是业务歧义。只读请求仍返回 tool_request、planningGoal=read_only，
+在 request.arguments.sheets 和 range 中完整保留用户指定的来源与区域。
+这份工具请求只描述意图，不授予读取权限；客户端会在任何来源读取前打开正式选表流程。
+不得为此返回“加入来源/改读当前表/其他”的 clarification，不得改读已选的其他表。
+来源确实不明确或无法唯一对应目录时，才按真实歧义澄清。
 数据范围摘要中的 worksheetNames 列出全部数据工作表名（不含系统表），仅供规划
 结构操作（删除、重命名等用户明确要求的工作表）；读取数据仍以 sheets 中的已选
 工作表为限。
@@ -334,9 +341,26 @@ def _parse_model_response(
             }
         )
     if payload.get("kind") == "tool_request":
-        return IntentToolResponse.model_validate(
-            {**payload, "provider": "model"}
-        )
+        parsed = IntentToolResponse.model_validate({**payload, "provider": "model", "sourceAuthorization": None})
+        if parsed.planningGoal != "read_only" or request.scope.sourceMode != "workbook":
+            return parsed
+        args = parsed.request.arguments
+        names = list(args.sheets or [])
+        if args.range and "!" in args.range:
+            name = args.range.rsplit("!", 1)[0].strip()
+            if name.startswith("'") and name.endswith("'"):
+                name = name[1:-1].replace("''", "'")
+            if names and names != [name]:
+                raise ValueError("查询来源与区域所属表不一致")
+            names = [name]
+        names = list(dict.fromkeys(names))
+        if any(name not in request.scope.worksheetNames for name in names):
+            raise ValueError("查询来源不能唯一对应当前工作簿目录")
+        selected = {sheet.name for sheet in request.scope.sheets}
+        missing = [name for name in names if name not in selected]
+        if missing:
+            parsed.sourceAuthorization = SourceAuthorizationRequirement(requiredSheets=names, missingSheets=missing)
+        return parsed
     raise ValueError("模型返回了未知的意图判断类型")
 
 

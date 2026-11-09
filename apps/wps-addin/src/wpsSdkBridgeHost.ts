@@ -1,3 +1,10 @@
+import { sameQueryReadTarget } from '@excel-bro/core/sourceAuthorization';
+import {executeRecoverableQuery} from "../../excel-addin/src/queryRecoveryHost";
+import {executeReadonlyQuery,isTrustedReadonlyQuery} from "../../excel-addin/src/readonlyQuery";
+import {readWpsReadonlyQueryInput} from "./wpsReadonlyQueryInput";
+import {recordQueryInputs} from "@excel-bro/core/calculatedResultEvidence";
+import {readWpsWholeSheetInput} from "./wpsWholeSheetInput";
+import { recordCalculatedInputs, invalidateCalculatedReads } from "@excel-bro/core/calculatedResultEvidence";
 /**
  * WPS（JSAPI）侧的桥宿主适配器。
  *
@@ -132,6 +139,7 @@ export function wpsBridgeErrorCode(reason: unknown): string {
 }
 
 export interface WpsSdkBridgeExecutionOptions {
+  queryFence?: (taskId: string) => import('../../excel-addin/src/contracts').QueryTableArguments | undefined | Promise<import("../../excel-addin/src/contracts").QueryTableArguments | undefined>;
   /**
    * 每次执行前调用一次，**重新读**当前授权与工作簿身份（不是启动时快照）。
    * 允许异步：读取宿主本身就要 await。
@@ -186,7 +194,7 @@ export function createWpsSdkBridgeHostPorts(
     verify: (_current, call) =>
       verifyBridgeAuthorizationOrRefuse(binding, call, () => options.liveContext()),
 
-    execute: async (_current, call): Promise<BridgeCallOutcome> => {
+    execute: async (current, call): Promise<BridgeCallOutcome> => {
       let live: WpsSdkBridgeLiveContext;
       try {
         /*
@@ -199,10 +207,28 @@ export function createWpsSdkBridgeHostPorts(
         return { kind: "error", errorCode: BRIDGE_UNVERIFIABLE_ERROR_CODE };
       }
       try {
+        const fence = await options.queryFence?.(current.taskId);
+        if (fence) {
+          if (current.planningGoal !== 'read_only' || call.tool !== 'query_table' ||
+              !sameQueryReadTarget(fence, call.arguments as QueryTableArguments, live.authorizedSheetNames))
+            return { kind: 'error', errorCode: 'unauthorized_scope' };
+          call = { ...call, arguments: fence };
+        }
+        const readonly=isTrustedReadonlyQuery(current,call);
+        if(readonly && call.tool==="query_table") {
+          const verdict=await verifyBridgeAuthorizationOrRefuse(current,call,()=>live);
+          if(!verdict.ok)return {kind:"error",errorCode:verdict.errorCode};
+          const result=await executeReadonlyQuery(call,live.authorizedSheetNames,live.activeWorksheet,
+            (name,range,budget)=>readWpsReadonlyQueryInput(application(),live.selectedSheetIndexes,name,range,budget));
+          const after=await verifyBridgeAuthorizationOrRefuse(current,call,()=>options.liveContext());
+          if(!after.ok)return {kind:"error",errorCode:after.errorCode};
+          invalidateCalculatedReads(current.taskId);
+          return {kind:"result",result};
+        }
         if (call.tool === "prepare_python_data") {
           const sources = asWpsPreparePythonSources(call.arguments);
           const authorization = authorize(application(), live.selectedSheetIndexes);
-          const reads = await readSheets(application(), authorization, {
+          const reads = sources.every(s=>s.range==="used") ? [] : await readSheets(application(), authorization, {
             signal: options.signal,
             /*
              * 数据登记必须取回 `Text`/`NumberFormat`：值矩阵里前导零编号退化成
@@ -211,11 +237,9 @@ export function createWpsSdkBridgeHostPorts(
              */
             includeDisplay: true
           });
-          const blocks: SdkBridgeDatasetReceipt[] = sliceWpsPythonSources(
-            sources,
-            reads,
-            live.authorizedSheetNames
-          );
+          const blocks: SdkBridgeDatasetReceipt[] = sources.map((source,sourceIndex)=> source.range==="used"
+            ? {sourceIndex,...readWpsWholeSheetInput(application(),live.selectedSheetIndexes,source.sheet)}
+            : {...sliceWpsPythonSources([source],reads,live.authorizedSheetNames)[0],sourceIndex});
           /*
            * 可信来源记账（与 Excel 侧逐字同源）：数据登记也是"确定性地读过表"，
            * 读了谁由**实际读取成功的来源**回报，不是模型自报的参数集合。失败路径
@@ -225,7 +249,16 @@ export function createWpsSdkBridgeHostPorts(
             binding.taskId,
             blocks.map((block) => sources[block.sourceIndex]?.sheet ?? "").filter(Boolean)
           );
+          recordCalculatedInputs(binding.taskId, sources, blocks);
           return { kind: "result", result: { datasets: blocks } };
+        }
+        const query=await executeRecoverableQuery(call,live.authorizedSheetNames,live.activeWorksheet,
+          (name,range)=>readWpsWholeSheetInput(application(),live.selectedSheetIndexes,name,range));
+        if(query) {
+          recordTrustedToolReads(binding.taskId,query.sourceSheets);
+          if(query.queryRecoveryEvidence)recordQueryInputs(binding.taskId,query.queryRecoveryEvidence);
+          else invalidateCalculatedReads(binding.taskId);
+          return {kind:"result",result:query};
         }
         // 授权现场**此刻**重读：不能用绑定时的快照去读现在的表。
         const authorization = authorize(application(), live.selectedSheetIndexes);
@@ -241,6 +274,7 @@ export function createWpsSdkBridgeHostPorts(
                 })
             : undefined
         });
+        invalidateCalculatedReads(binding.taskId);
         const request: DataToolRequest = {
           // 用桥上的操作 ID 作为请求身份，便于把本地结果与那次调用对上。
           id: call.operationId,

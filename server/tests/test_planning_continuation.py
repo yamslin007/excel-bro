@@ -187,6 +187,27 @@ def _valid_checkpoint(pause: dict) -> dict:
     return record.checkpoint
 
 
+def test_identity_failure_checkpoint_cannot_be_claimed_after_reopen(monkeypatch):
+    resumed = _install_pausing_planner(monkeypatch)
+    with TestClient(app) as client:
+        pause = _pause(client, "turn-identity-checkpoint")
+        checkpoint = _valid_checkpoint(pause)
+        checkpoint["failedTool"] = {"tool": "query_table", "errorCode": "identity_unavailable"}
+        _force_checkpoint(pause["turnId"], checkpoint)
+        before = main_module._folder_operation_ledger.planning_task(pause["turnId"])
+        status = client.get(f"/api/turn/{pause['turnId']}/status").json()
+        assert status["canContinue"] is False
+        assert status["continuation"]["code"] == "PLANNING_HOST_IDENTITY_UNAVAILABLE"
+        assert "稳定身份" in status["continuation"]["message"]
+        for request_id in ["identity-retry-1", "identity-retry-2"]:
+            response = client.post("/api/turn/continue/stream", json=_continue_body(pause, request_id))
+            assert response.status_code == 409
+            assert response.json()["detail"]["code"] == "PLANNING_HOST_IDENTITY_UNAVAILABLE"
+        after = main_module._folder_operation_ledger.planning_task(pause["turnId"])
+        assert after.revision == before.revision and after.last_sequence == before.last_sequence
+        assert after.checkpoint == before.checkpoint and resumed == [None]
+
+
 def test_pause_reports_continuation_from_the_shared_contract(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:

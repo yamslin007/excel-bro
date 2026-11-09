@@ -21,6 +21,7 @@ from .models import (
 TurnStage = Literal[
     "deciding",
     "awaiting_clarification",
+    "awaiting_authorization",
     "awaiting_tool",
     "awaiting_completion",
     "completed",
@@ -124,7 +125,7 @@ class TurnRegistry:
         if response.kind == "clarification":
             state.stage = "awaiting_clarification"
         elif response.kind == "tool_request":
-            state.stage = "awaiting_tool"
+            state.stage = "awaiting_authorization" if response.sourceAuthorization else "awaiting_tool"
         elif response.kind == "conversation":
             state.stage = "completed"
         else:

@@ -157,6 +157,7 @@ def test_crash_receipt_is_unknown_not_retryable(env):
     service, native = env; service.execute(request(), "o")
     state_path = Path(native.book.archive).parent / "state.json"
     state = json.loads(state_path.read_text(encoding="utf-8")); state["result"]["status"] = "executing"
+    state.pop("structureRecoveryVersion",None); state.pop("verifiedDeletes",None)
     state_path.write_text(json.dumps(state), encoding="utf-8")
     assert service.status(request().operationId, "o").status == "partial_or_unknown"
     assert service.execute(request(), "o").status == "partial_or_unknown"

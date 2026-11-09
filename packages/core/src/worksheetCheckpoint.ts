@@ -68,6 +68,9 @@ export interface WorksheetCheckpointScope {
 
 /** 服务端按工作簿列出的恢复点摘要（不含任何单元格内容）。 */
 export interface WorksheetCheckpointSummary {
+  workbookIdentity?: string | null;
+  conversationId?: string | null;
+  requestMessageId?: string | null;
   operationId: string;
   status: WorksheetCheckpointStatus;
   deletedSheets: readonly string[];
@@ -76,6 +79,14 @@ export interface WorksheetCheckpointSummary {
   message: string;
   createdAt: string | null;
   planTitle: string | null;
+}
+
+/** Formal attribution only; a name/count or the current conversation never grants ownership. */
+export function checkpointBindingFromSummary(summary:WorksheetCheckpointSummary,scope:WorksheetCheckpointScope):WorksheetCheckpointBinding|null {
+  if(!/^[a-f0-9]{32}$/.test(summary.operationId)||typeof summary.requestMessageId!=="string"||!summary.requestMessageId||summary.requestMessageId.length>128||
+     typeof summary.conversationId!=="string"||!summary.conversationId||typeof summary.workbookIdentity!=="string"||!summary.workbookIdentity)return null;
+  const binding={operationId:summary.operationId,conversationId:summary.conversationId,workbookIdentity:summary.workbookIdentity,requestMessageId:summary.requestMessageId};
+  return checkpointBindingInScope(binding,scope)?binding:null;
 }
 
 export const WORKSHEET_CHECKPOINT_STORAGE_VERSION = 2;

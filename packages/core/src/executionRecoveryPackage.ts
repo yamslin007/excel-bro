@@ -1,3 +1,5 @@
+import {targetWorksheetEvidenceShape, type TargetWorksheetEvidence} from "./targetWorksheetIdentity";
+import { calculatedEvidenceShape, type CalculatedResultEvidence } from "./calculatedResultEvidence";
 /**
  * 「未完成任务恢复包」的共享协议（Excel / WPS 两端与服务端同一份判据的口径）。
  *
@@ -36,7 +38,7 @@ export const EXECUTION_RECOVERY_MAX_ACTIONS = 500;
  * 公式动作的目标矩阵必须是公式文本，**不许**用计算值顶替 —— 两条公式可以算出同一个数，
  * 拿值当目标会把公式写成常量。判据见 `./formulaWriteback`。
  */
-export const EXECUTION_RECOVERY_ACTION_TYPES = ["writeValues", "writeFormulas"] as const;
+export const EXECUTION_RECOVERY_ACTION_TYPES = ["writeValues", "writeFormulas", "setNumberFormat"] as const;
 
 export type ExecutionRecoveryActionType = (typeof EXECUTION_RECOVERY_ACTION_TYPES)[number];
 
@@ -51,8 +53,9 @@ export interface ExecutionRecoverySource {
 }
 
 export interface ExecutionRecoverySourceEvidence {
-  /** v1 has sources; v2 records a trusted literal-only plan without data dependencies. */
-  version: 1 | 2;
+  /** v1: sources; v2: trusted literal values; v3: disjoint single-cell number formats; 4: calculated results with exact inputs. */
+  version: 1 | 2 | 3 | 4;
+  calculatedResultEvidence?: CalculatedResultEvidence;
   hostVersion: string;
   sources: ExecutionRecoverySource[];
 }
@@ -65,6 +68,7 @@ export interface ExecutionRecoverySourceEvidence {
  * 写过"，也不能把原表恢复回去。
  */
 export interface ExecutionRecoveryPackageAction {
+  numberFormatRecovery?: { formatCode: string; beforeFormat: string; contentFingerprint: string };
   actionIndex: number;
   type: ExecutionRecoveryActionType;
   sheet: string;
@@ -88,6 +92,7 @@ export interface ExecutionRecoveryPackageAction {
 }
 
 export interface ExecutionRecoveryPackage {
+  targetWorksheetEvidence?: TargetWorksheetEvidence;
   schemaVersion: typeof EXECUTION_RECOVERY_PACKAGE_VERSION;
   host: "wps";
   operationId: string;
@@ -158,8 +163,9 @@ export function assertExecutionRecoveryPackage(value: unknown): asserts value is
   const candidate = value as Record<string, unknown>;
   if (!hasOnlyKeys(candidate, ["schemaVersion", "host", "operationId", "taskId", "workbookIdentity",
     "authorizedSheetNames", "planId", "planTitle", "planFingerprint", "hostVersion", "createdAt",
-    "actions", "sourceEvidence"]))
+    "actions", "sourceEvidence", "targetWorksheetEvidence"]))
     throw new Error("恢复包含未知字段，已拒绝使用。");
+  if (candidate.targetWorksheetEvidence != null && !targetWorksheetEvidenceShape(candidate.targetWorksheetEvidence)) throw new Error("目标工作表身份证据无效。");
   if (candidate.schemaVersion !== EXECUTION_RECOVERY_PACKAGE_VERSION)
     throw new Error("恢复包格式版本不受支持，已拒绝使用。");
   if (candidate.host !== "wps") throw new Error("恢复包宿主类型不受支持。");
@@ -172,6 +178,8 @@ export function assertExecutionRecoveryPackage(value: unknown): asserts value is
       typeof candidate.hostVersion !== "string" || !candidate.hostVersion || candidate.hostVersion.length > 80 ||
       typeof candidate.createdAt !== "string" || !Number.isFinite(Date.parse(candidate.createdAt)))
     throw new Error("恢复包身份或计划字段无效。");
+  const targetEvidence=candidate.targetWorksheetEvidence as TargetWorksheetEvidence | undefined;
+  if(targetEvidence && (targetEvidence.host!=="wps" || targetEvidence.workbookIdentity!==candidate.workbookIdentity)) throw new Error("恢复包目标身份与工作簿不一致。");
   const names = candidate.authorizedSheetNames;
   if (!Array.isArray(names) || !names.length || names.length > 200 ||
       names.some((name) => typeof name !== "string" || !name || name.length > 31) ||
@@ -179,10 +187,12 @@ export function assertExecutionRecoveryPackage(value: unknown): asserts value is
     throw new Error("恢复包授权范围无效。");
 
   const evidence = candidate.sourceEvidence as Record<string, unknown> | undefined;
-  if (!evidence || typeof evidence !== "object" || !hasOnlyKeys(evidence, ["version", "hostVersion", "sources"]) ||
-      ![1,2].includes(evidence.version as number) || evidence.hostVersion !== candidate.hostVersion || !Array.isArray(evidence.sources) ||
+  if (!evidence || typeof evidence !== "object" || !hasOnlyKeys(evidence, ["version", "hostVersion", "sources", "calculatedResultEvidence"]) ||
+      ![1,2,3,4].includes(evidence.version as number) || evidence.hostVersion !== candidate.hostVersion || !Array.isArray(evidence.sources) ||
       evidence.sources.length > 500 || (evidence.version === 1 ? !evidence.sources.length : evidence.sources.length !== 0))
     throw new Error("恢复包来源证据无效。");
+  if (evidence.version===4 ? !calculatedEvidenceShape(evidence.calculatedResultEvidence) : evidence.calculatedResultEvidence != null)
+    throw new Error("计算来源恢复证据无效。");
   const sourceKeys = ["sheetName", "range", "rowCount", "columnCount", "previewFingerprint", "valueFingerprint"];
   for (const source of evidence.sources as Record<string, unknown>[]) {
     if (!source || typeof source !== "object" || !hasOnlyKeys(source, sourceKeys) ||
@@ -198,8 +208,11 @@ export function assertExecutionRecoveryPackage(value: unknown): asserts value is
   const actions = candidate.actions;
   if (!Array.isArray(actions) || !actions.length || actions.length > EXECUTION_RECOVERY_MAX_ACTIONS)
     throw new Error("恢复包动作数量无效。");
+  if(targetEvidence && (targetEvidence.targets.length!==new Set(actions.map(a=>(a as {sheet?:unknown})?.sheet)).size ||
+    targetEvidence.targets.some(t=>!names.includes(t.name) || !actions.some(a=>(a as {sheet?:unknown})?.sheet===t.name))))
+    throw new Error("恢复包目标身份与授权或动作不一致。");
   const actionKeys = ["actionIndex", "type", "sheet", "range", "rowCount", "columnCount", "cellCount",
-    "previewFingerprint", "expectedFingerprint", "values", "formulas", "beforeValues", "beforeFormulas"];
+    "previewFingerprint", "expectedFingerprint", "values", "formulas", "beforeValues", "beforeFormulas", "numberFormatRecovery"];
   for (const [index, action] of (actions as Record<string, unknown>[]).entries()) {
     if (!action || typeof action !== "object" || !hasOnlyKeys(action, actionKeys))
       throw new Error("恢复包动作含未知字段。");
@@ -210,8 +223,8 @@ export function assertExecutionRecoveryPackage(value: unknown): asserts value is
         !Number.isInteger(action.rowCount) || (action.rowCount as number) < 1 ||
         !Number.isInteger(action.columnCount) || (action.columnCount as number) < 1 ||
         action.cellCount !== (action.rowCount as number) * (action.columnCount as number) ||
-        typeof action.previewFingerprint !== "string" || !FINGERPRINT.test(action.previewFingerprint) ||
-        typeof action.expectedFingerprint !== "string" || !FINGERPRINT.test(action.expectedFingerprint))
+        typeof action.previewFingerprint !== "string" || !(action.type==="setNumberFormat"?/^f1:\d+:[0-9a-f]{8}$/:FINGERPRINT).test(action.previewFingerprint) ||
+        typeof action.expectedFingerprint !== "string" || !(action.type==="setNumberFormat"?/^f1:\d+:[0-9a-f]{8}$/:FINGERPRINT).test(action.expectedFingerprint))
       throw new Error("恢复包动作定位、形状或指纹无效。");
     const rows = action.rowCount as number;
     const columns = action.columnCount as number;
@@ -222,7 +235,14 @@ export function assertExecutionRecoveryPackage(value: unknown): asserts value is
      *
      * 老包没有 `formulas` 这个键 —— `undefined` 与 `null` 一视同仁，所以历史材料照旧可读。
      */
-    if (action.type === "writeValues") {
+    if (action.type === "setNumberFormat") {
+      const format = action.numberFormatRecovery as ExecutionRecoveryPackageAction["numberFormatRecovery"];
+      if (evidence.version !== 3 || action.cellCount !== 1 || action.values != null || action.formulas != null || !format ||
+          !hasOnlyKeys(format,["formatCode","beforeFormat","contentFingerprint"]) ||
+          typeof format.formatCode !== "string" || !format.formatCode || format.formatCode.length > 1024 ||
+          typeof format.beforeFormat !== "string" || format.beforeFormat.length > 1024 || !FINGERPRINT.test(format.contentFingerprint))
+        throw new Error("数字格式恢复证据缺失或无效。");
+    } else if (action.type === "writeValues") {
       if (!isMatrix(action.values, rows, columns) || (action.formulas ?? null) !== null)
         throw new Error("恢复包动作矩阵形状无效。");
     } else {
@@ -239,7 +259,12 @@ export function assertExecutionRecoveryPackage(value: unknown): asserts value is
     for (const key of ["beforeValues", "beforeFormulas"]) {
       if (!isMatrix(action[key], rows, columns)) throw new Error("恢复包动作矩阵形状无效。");
     }
+    if ((evidence.version === 3) !== (action.type === "setNumberFormat") ||
+        (action.type !== "setNumberFormat" && action.numberFormatRecovery != null)) throw new Error("恢复上下文与动作类型不一致。");
   }
+  if (evidence.version===4 && (actions as Record<string, unknown>[]).some(a=>a.type!=="writeValues" ||
+      (evidence.calculatedResultEvidence as CalculatedResultEvidence).sources.some(s=>s.sheetName===a.sheet || !names.includes(s.sheetName))))
+    throw new Error("计算来源越界或与目标重叠。");
   // 动作不得落在来源表上（源/目标重叠时，写入会改变"来源"，续跑判据自相矛盾）。
   const sheets = new Set((actions as Record<string, unknown>[]).map((action) => action.sheet));
   if ((evidence.sources as Record<string, unknown>[]).some((source) => sheets.has(source.sheetName)))

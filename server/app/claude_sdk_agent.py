@@ -27,12 +27,16 @@ from .planning_source_guard import (
     SourceChangedDuringPlanning,
     is_source_changed_receipt,
 )
+from .planning_host_guard import (
+    IDENTITY_UNAVAILABLE_CODE, IDENTITY_UNAVAILABLE_MESSAGE, PlanningIdentityUnavailable,
+)
 from .llm.config import DEEPSEEK_ANTHROPIC_URL, ModelConnection, ModelNotAvailableError
 from .llm.errors import (
     LLMError, LLMHTTPStatusError, LLMResponseError, LLMTimeoutError,
     LLMUsageLimitError, model_usage_error_code,
 )
 from .models import (
+    AnswerResponse,
     AssistantResponse,
     ImageAttachment,
     IntentCheckRequest,
@@ -260,6 +264,7 @@ async def _close_stream(stream: Any) -> None:
 
 async def _result(
     sdk: Any, prompt: Any, options: Any, timeout: float, *, stop_event: Any | None = None,
+    stop_error: Callable[[], Exception] | None = None,
     connection: ModelConnection | None = None,
 ) -> str:
     if connection is not None and connection.adapter == "openai_compatible":
@@ -284,7 +289,7 @@ async def _result(
                 "no_proxy": ",".join(filter(None, [os.getenv("NO_PROXY", os.getenv("no_proxy", "")), "127.0.0.1", "localhost"])),
             }
             try:
-                return await _result(sdk, prompt, local_options, timeout, stop_event=stop_event)
+                return await _result(sdk, prompt, local_options, timeout, stop_event=stop_event, stop_error=stop_error)
             except LLMError:
                 if transport.error is not None:
                     raise transport.error from None
@@ -342,8 +347,8 @@ async def _result(
         raise LLMResponseError("Claude Agent SDK 返回了无法解析的响应。") from error
     finally:
         await _close_stream(stream)
-    if stopped:
-        raise SourceChangedDuringPlanning()
+    if stopped or (stop_event is not None and stop_event.is_set()):
+        raise stop_error() if stop_error is not None else SourceChangedDuringPlanning()
     if final is None:
         if assistant_error in {"billing_error", "rate_limit"}:
             raise _sdk_failure(None, assistant_error)
@@ -686,6 +691,24 @@ async def run_sdk_plan(
                 "toolName": tool_name,
             })
 
+    async def _stop_for_identity_unavailable(tool_name: str) -> None:
+        if source_stop.is_set():
+            return
+        source_stop_reason["code"] = IDENTITY_UNAVAILABLE_CODE
+        session.stop_for_identity_unavailable()
+        source_stop.set()
+        await _save_checkpoint("after_tool")
+        if on_event is not None:
+            await on_event({
+                "phase": "planning", "stepId": "planning.identity_unavailable",
+                "status": "failed", "title": "来源工作表稳定身份不可用，本次规划已停止",
+                "toolName": tool_name,
+            })
+
+    def _planning_stop_error() -> Exception:
+        return (PlanningIdentityUnavailable() if source_stop_reason.get("code") == IDENTITY_UNAVAILABLE_CODE
+                else SourceChangedDuringPlanning())
+
     async def _emit_submitted(tool_name: str) -> None:
         if on_event is not None:
             await on_event({
@@ -717,7 +740,16 @@ async def run_sdk_plan(
                     # 来源已变：本轮不得再读取、再计算、再提交。
                     # 连 `describe_tables` 一并拒 —— 继续给结构只会让模型以为还能干点什么。
                     return {
-                        "content": [{"type": "text", "text": SOURCE_CHANGED_STOP_MESSAGE}],
+                        "content": [{"type": "text", "text": IDENTITY_UNAVAILABLE_MESSAGE
+                                     if source_stop_reason.get("code") == IDENTITY_UNAVAILABLE_CODE else SOURCE_CHANGED_STOP_MESSAGE}],
+                        "is_error": True,
+                    }
+                if tool_name == "submit_clarification" and (args.get("clarification") or {}).get("decisionKind") == "source_values":
+                    return {
+                        "content": [{"type": "text", "text": json.dumps({
+                            "status": "error", "errorCode": "SOURCE_VALUES_REQUIRE_LOCAL_READ",
+                            "message": "来源值不是用户决策。请先调用query_table读取明确授权区域，以结果引用写回；读取失败时说明具体阻碍，不要求抄值或改写公式。"
+                        }, ensure_ascii=False)}],
                         "is_error": True,
                     }
                 if tool_name == DESCRIBE_TABLES_TOOL:
@@ -749,6 +781,8 @@ async def run_sdk_plan(
                     _note_step(tool_name, receipt)
                     if is_source_changed_receipt(receipt):
                         await _stop_for_source_changed(tool_name)
+                    elif receipt.get("errorCode") == IDENTITY_UNAVAILABLE_CODE:
+                        await _stop_for_identity_unavailable(tool_name)
                     elif receipt.get("status") == "ok":
                         await _save_checkpoint("after_tool")
                     return {
@@ -771,6 +805,8 @@ async def run_sdk_plan(
                     _note_step(tool_name, receipt)
                     if is_source_changed_receipt(receipt):
                         await _stop_for_source_changed(tool_name)
+                    elif receipt.get("errorCode") == IDENTITY_UNAVAILABLE_CODE:
+                        await _stop_for_identity_unavailable(tool_name)
                     elif receipt.get("status") == "ok":
                         await _save_checkpoint("after_tool")
                     return {
@@ -813,7 +849,8 @@ async def run_sdk_plan(
                         prepared = build_result_plan_response(
                             item, request,
                             target=args.get("target"),
-                            include_header=bool(args.get("includeHeader", True)),
+                            include_header=args.get("includeHeader"),
+                            write_layout=args.get("writeLayout", "range"),
                         )
                     except ResultSubmissionError as error:
                         if error.code == RESULT_REF_INVALID_CODE:
@@ -911,6 +948,13 @@ async def run_sdk_plan(
             sdk, connection,
             AGENT_SYSTEM_PROMPT + TASK_CONTEXT_PROMPT + AGENT_DECISION_PROMPT
             + "\n本轮只有表结构，没有源值；只能调用 excel_bro 白名单工具。"
+            "明确的跨表静态值复制不是信息缺失：来源、目标与对应关系明确且已授权时，"
+            "先用query_table(readSemantics=cells,mode=rows,hasHeaders=false,明确range,limit覆盖行数)取值，"
+            "不传筛选/分组/指标/排序/合并或fields；第一行也是数据，保持原地址顺序。"
+            "再用真实resultRef提交submit_result_plan，includeHeader=false；用户要求独立单格动作时writeLayout=cells。"
+            "不能因为提示里没有原值就让用户填值，也不能推荐公式替代用户明确的数值写入。"
+            "只有目标缺失、映射有歧义或真正缺业务决策时才澄清，并标明decisionKind；"
+            "来源未授权或宿主读取失败则说明具体阻碍，不把它变成人工抄值问题。"
             "需要数据计算时调用 mcp__excel_bro__query_table：本地会在真实宿主上"
             "执行确定性查询，回执只给出结果引用与结构，**不含任何数值**。"
             "无表头区域的字段名是「列1、列2……」（整列都是数字的区域就属于这种），"
@@ -951,8 +995,16 @@ async def run_sdk_plan(
             content = await _result(
                 sdk, _image_prompt(prompt, request.images) if request.images else prompt, options,
                 capability_float("taskRecovery", "planningHardWallTimeSeconds"),
-                stop_event=source_stop, connection=connection,
+                stop_event=source_stop, stop_error=_planning_stop_error, connection=connection,
             )
+        except PlanningIdentityUnavailable:
+            if on_event is not None:
+                await on_event({
+                    "phase": "planning", "stepId": "planning.model", "status": "failed",
+                    "title": "本次规划已停止：宿主缺少稳定工作表身份",
+                })
+            return AnswerResponse(message=IDENTITY_UNAVAILABLE_MESSAGE, provider="local", outcome="failed",
+                                  stopReason=IDENTITY_UNAVAILABLE_CODE, turnId=task_id)
         except SourceChangedDuringPlanning:
             # 父阶段也必须如实收尾：停在这一步的是"来源变了"，不是模型失败，
             # 更不是用户暂停。父阶段不关掉，界面会永远停在"正在生成操作方案"。

@@ -63,7 +63,7 @@ function host(
     }
   });
   const sheet: WpsWorksheet = {
-    Name: "明细",
+    Name: "明细", SId: 101,
     ProtectContents: false,
     Range: () => range
   };
@@ -152,7 +152,7 @@ describe("WPS guarded plan executor", () => {
     const one = host([["before1"]]), two = host([["before2"]]), secret = host([["private"]]);
     const sheets = [one, two, secret].map((fixture, i) => {
       const sheet = fixture.application.ActiveWorkbook!.Worksheets.Item(1);
-      sheet.Name = ["One", "Two", "Secret"][i];
+      sheet.Name = ["One", "Two", "Secret"][i]; sheet.SId=i+101;
       return sheet;
     });
     one.application.ActiveWorkbook!.Worksheets = {Count:3, Item:(index: number) => sheets[index - 1]};
@@ -773,7 +773,7 @@ describe("预览之后的身份变化：旧计划不得写入", () => {
     const sheet = target.application.ActiveWorkbook!.Worksheets.Item(1);
     (sheet as { Name: string }).Name = "换过来的表";
     await expect(executeWpsPlan(target.application, prepared)).rejects.toThrow(
-      "被移动、重命名或删除"
+      "已改名"
     );
     expect(target.values()).toEqual([["旧值"]]);
   });

@@ -120,6 +120,11 @@ import { createRoot } from 'react-dom/client';
 import { RecoveryComposer } from './components/RecoveryComposer';
 import { RecoveryPendingEntry } from './components/RecoveryComposer';
 import { ResultReviewBar } from './components/ResultReviewBar';
+import { TaskResumeComposer } from './components/TaskResumeComposer';
+import { SourceAuthorizationComposer } from './components/SourceAuthorizationComposer';
+import { ComposerPendingBar } from './components/ComposerPendingBar';
+import { TargetScopeNotice } from './components/TargetScopeNotice';
+import { targetScopePendingItem } from '@excel-bro/core/targetScopeNotice';
 import { recoveryComposerView, recoveryComposerEntry } from '@excel-bro/core/recoveryComposer';
 
 const ACTIONS = [
@@ -175,6 +180,30 @@ function Shell({ id, children, tall }) {
 
 function Harness() {
   const mode = new URLSearchParams(location.search).get("pass") ?? "reconcile";
+  if (mode === 'scope-notice') {
+    const target={fileKey:'fixture',name:'查询.xlsx',selected:['1'],sheets:[{id:'1',name:'综合票房'}]};
+    const notice={bound:target,current:target,reason:'confirmation_required',round:1,taskKey:'original-message'};
+    return <div className={'chat-shell '+(new URLSearchParams(location.search).get('host')==='wps'?'wps-chat-shell':'')} style={{display:'flex',flexDirection:'column',height:'100vh'}}>
+      <section className="message-stream" style={{flex:'1 1 auto',minHeight:0}}>原只读查询</section>
+      <footer className="composer">
+        <ComposerPendingBar items={[targetScopePendingItem(notice)]}><TargetScopeNotice notice={notice} error="" busy={false} restoredScope onConfirmOriginal={()=>{}} onOpenScope={()=>{}} /></ComposerPendingBar>
+        <div className="composer-dock"><div className="composer-tools"><button>新对话</button><button>历史记录</button><button>数据范围</button></div>
+          <div className="composer-box"><textarea rows={3} defaultValue="保留的输入草稿" /></div>
+        </div>
+      </footer>
+    </div>;
+  }
+  if (mode.startsWith('source-authorization')) return <Shell id={mode}>
+    <SourceAuthorizationComposer task={{id:'source-selection',conversationId:'same-chat',originalPrompt:'原查询',required:['综合票房'],status:'waiting',
+      intent:{kind:'tool_request',provider:'model',planningGoal:'read_only',turnId:'same-turn',summary:'read',confirmedPrompt:'read source',request:{id:'query',tool:'query_table',arguments:{mode:'rows',sheets:['综合票房'],range:'综合票房!B2:B4',hasHeaders:false}}},
+      error:mode.endsWith('long')?'来源身份已变化，原查询仍暂停。'.repeat(60):undefined}}
+      busy={false} canSelect onSelect={()=>{}} onDefer={()=>{}} />
+  </Shell>;
+  if (mode === 'task-resume') return <Shell id={mode}>
+    <TaskResumeComposer record={{schemaVersion:1,taskId:'layout',phase:'awaiting_clarification',blocker:'network',resumability:'reauthorize',writeState:'unknown',originalPrompt:'原任务',confirmations:[],authorizationRevision:1,createdAt:'2026-11-07',updatedAt:'2026-11-07'}}
+      scopeLabel="当前授权工作表" originalScope="原任务授权工作表" reason={'宿主暂时无法读取来源，保留原问题与现场。'.repeat(30)}
+      busy={false} resuming={false} canPickScope onPickScope={()=>{}} onResume={()=>{}} onCancel={()=>{}} />
+  </Shell>;
   if (mode.startsWith('review')) return <Shell id={mode}>
     <ResultReviewBar inComposer paneNeedsResize title="三处独立公式写入" state={{
       phase: 'reviewing', key: 'layout', executionId: 'layout', pending: false, comparing: true,
@@ -238,6 +267,7 @@ const cssFiles = [
   "apps/excel-addin/src/styles.css",
   "apps/excel-addin/src/components/resultReviewComposer.css",
   "apps/excel-addin/src/components/recoveryComposer.css",
+  "apps/excel-addin/src/components/taskResumeComposer.css",
   ...(process.env.PROBE_HOST === "wps" ? ["apps/wps-addin/src/styles.css"] : []),
   "apps/excel-addin/src/appearance.css",
   "apps/excel-addin/src/conversation.css"
@@ -306,6 +336,44 @@ try {
     await client.send("Page.enable");
     const label = `${width}x${height}`;
 
+    await client.send('Page.navigate', {url:probeUrlFor('scope-notice')});
+    const scopeDeadline=Date.now()+25000;
+    while(Date.now()<scopeDeadline && !await client.evaluate("Boolean(document.querySelector('.target-scope-notice'))")) await new Promise(resolve=>setTimeout(resolve,120));
+    const scopeLayout=await client.evaluate(`(() => {const rect=${RECT}; const pending=document.querySelector('.composer-pending');return {open:pending.open,button:rect(pending.querySelector('button.primary')),viewport:rect(pending.querySelector('.composer-pending-details')),dock:rect(document.querySelector('.composer-dock')),horizontal:document.documentElement.scrollWidth>innerWidth};})()`);
+    assert.equal(scopeLayout.open,true);assert.equal(scopeLayout.horizontal,false);
+    insideViewport(scopeLayout.button,{width,height},label+'/scope-primary');
+    assert.ok(scopeLayout.button.bottom<=scopeLayout.viewport.bottom+0.5,label+'/scope-primary: clipped by pending scroll area');
+    insideViewport(scopeLayout.dock,{width,height},label+'/scope-dock');
+    const scopeScreenshot=await client.send('Page.captureScreenshot',{format:'png'});
+    writeFileSync(path.join(probeDir,'scope-notice-'+(process.env.PROBE_HOST??'excel')+'-'+width+'.png'),Buffer.from(scopeScreenshot.result.data,'base64'));
+    console.log(label+'/scope-notice: auto-open, primary unclipped, toolbar/draft visible passed');
+    for (const sourceMode of ['source-authorization','source-authorization-long']) {
+      await client.send('Page.navigate',{url:probeUrlFor(sourceMode)});
+      const sourceDeadline=Date.now()+25000;
+      while(Date.now()<sourceDeadline && !await client.evaluate("Boolean(document.querySelector('.source-authorization-composer'))")) await new Promise(resolve=>setTimeout(resolve,120));
+      const sourceLayout=await client.evaluate(`(() => { const rect=${RECT};const box=document.querySelector('.source-authorization-composer');const primary=box.querySelector('.recovery-composer-primary');const secondary=box.querySelector('.recovery-composer-ghost');const scroll=box.querySelector('.recovery-composer-scroll');const actions=box.querySelector('.recovery-composer-actions');return {buttons:[primary,secondary].map(rect),primaryColor:getComputedStyle(primary).color,primaryBackground:getComputedStyle(primary).backgroundColor,secondaryBackground:getComputedStyle(secondary).backgroundColor,radius:getComputedStyle(primary).borderRadius,scrolls:scroll.scrollHeight>scroll.clientHeight,sibling:actions.parentElement===scroll.parentElement,horizontal:document.documentElement.scrollWidth>innerWidth};})()`);
+      sourceLayout.buttons.forEach(button=>insideViewport(button,{width,height},label+'/'+sourceMode));
+      assert.equal(sourceLayout.primaryColor,'rgb(255, 255, 255)');
+      assert.notEqual(sourceLayout.primaryBackground,sourceLayout.secondaryBackground);
+      assert.equal(sourceLayout.radius,'10px');assert.equal(sourceLayout.sibling,true);assert.equal(sourceLayout.horizontal,false);
+      assert.ok(sourceLayout.buttons[0].height>=32);assert.ok(sourceLayout.buttons[1].height>=30);
+      if(sourceMode.endsWith('long')) assert.equal(sourceLayout.scrolls,true);
+      const shot=await client.send('Page.captureScreenshot',{format:'png'});
+      writeFileSync(path.join(probeDir,sourceMode+'-'+(process.env.PROBE_HOST??'excel')+'-'+width+'.png'),Buffer.from(shot.result.data,'base64'));
+      console.log(label+'/'+sourceMode+': shared rounded primary/secondary styles, buttons visible, no horizontal clipping passed');
+    }
+    await client.send('Page.navigate', {url:probeUrlFor('task-resume')});
+    const taskDeadline=Date.now()+25000;
+    while(Date.now()<taskDeadline && !await client.evaluate("Boolean(document.querySelector('.task-resume-composer'))")) await new Promise(resolve=>setTimeout(resolve,120));
+    const taskLayout=await client.evaluate(`(() => { const rect=${RECT}; const box=document.querySelector('.task-resume-composer');const primary=box.querySelector('.recovery-composer-primary');const secondary=box.querySelector('.recovery-composer-ghost');return {buttons:[...box.querySelectorAll('button')].map(rect), detailsClosed:!box.querySelector('details').open, primaryCount:box.querySelectorAll('.recovery-composer-primary').length, primaryColor:getComputedStyle(primary).color, distinctPrimary:getComputedStyle(primary).backgroundColor!==getComputedStyle(secondary).backgroundColor, horizontal:document.documentElement.scrollWidth>innerWidth};})()`);
+    for(const button of taskLayout.buttons) insideViewport(button,{width,height},label+'/task-resume');
+    assert.equal(taskLayout.detailsClosed,true);assert.equal(taskLayout.primaryCount,1);assert.equal(taskLayout.distinctPrimary,true);assert.equal(taskLayout.primaryColor,'rgb(255, 255, 255)');assert.equal(taskLayout.horizontal,false);
+    const taskScreenshot=await client.send('Page.captureScreenshot',{format:'png'});
+    writeFileSync(path.join(probeDir,'task-resume-'+(process.env.PROBE_HOST??'excel')+'-'+width+'.png'),Buffer.from(taskScreenshot.result.data,'base64'));
+    await client.evaluate("document.querySelector('.task-resume-composer details').open=true");
+    const taskExpanded=await client.evaluate(`(() => { const rect=${RECT}; const box=document.querySelector('.task-resume-composer');const scroll=box.querySelector('.task-resume-scroll');return {buttons:[...box.querySelectorAll('button')].map(rect), scrolls:scroll.scrollHeight>scroll.clientHeight};})()`);
+    assert.equal(taskExpanded.scrolls,true);for(const button of taskExpanded.buttons) insideViewport(button,{width,height},label+'/task-resume-expanded');
+    console.log(label+'/task-resume: shared primary/secondary styles, collapsed details, expanded body scroll passed');
     for (const mode of ['review', 'review-long']) {
       await client.send('Page.navigate', { url: probeUrlFor(mode) });
       const deadline = Date.now() + 25000;

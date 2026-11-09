@@ -210,13 +210,13 @@ describe("WPS readonly agent", () => {
     expect(readSheets).not.toHaveBeenCalled();
     expect(createAssistantResponse).not.toHaveBeenCalled();
   });
-  it("preserves a structured planner failure rather than returning a successful answer", async () => {
+  it.each(["max_tokens","identity_unavailable"] as const)("preserves a structured planner failure rather than returning a successful answer (%s)", async stopReason => {
     const result = await runWpsReadonlyTurn({ application: makeApplication(), selectedSheetIndexes: [1], prompt: "生成预览" }, {
       checkIntent: vi.fn(async () => ({ kind: "proceed" as const, summary: "预览", confirmedPrompt: "生成预览", provider: "model" as const })),
-      createAssistantResponse: vi.fn(async () => ({ kind: "answer" as const, provider: "system" as const, message: "规划已停止", outcome: "failed" as const, stopReason: "max_tokens" as const })),
+      createAssistantResponse: vi.fn(async () => ({ kind: "answer" as const, provider: "system" as const, message: "规划已停止", outcome: "failed" as const, stopReason })),
       readSchemas: vi.fn(async () => [readResult]), readSheets: vi.fn(), streamPlanning: vi.fn(), getPlanningStatus: vi.fn(), continuePlanning: vi.fn(), executeQuery: vi.fn()
     });
-    expect(result).toMatchObject({ kind: "answer", outcome: "failed" });
+    expect(result).toMatchObject({ kind: "answer", outcome: "failed", stopReason });
     expect(result).not.toHaveProperty("plan");
   });
   it("routes a planning-stage form to clarification before any data-row read or execution", async () => {
@@ -238,7 +238,9 @@ describe("WPS readonly agent", () => {
   it("builds structure-only contexts without raw data rows", () => {
     const { scope, workbook } = buildWpsReadonlyContexts(makeApplication(), [readResult]);
     expect(scope.sheets[0].headers).toEqual(["影院", "数量"]);
-    expect(scope.worksheetNames).toEqual(["明细"]);
+    expect(scope.worksheetNames).toEqual(["明细", "未授权"]);
+    expect(scope.sheets.map(sheet=>sheet.name)).toEqual(["明细"]);
+    expect(workbook.worksheets.map(sheet=>sheet.name)).toEqual(["明细"]);
     expect(workbook.worksheets[0].dataRows).toEqual([]);
     expect(workbook.worksheets[0].usedRange).toBe("A1:B3");
   });

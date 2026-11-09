@@ -4,7 +4,7 @@ import { executePlan, undoExecution } from "./excel";
 import { createOfficeTestHost, installOfficeTestHost } from "./officeTestHost";
 const plan=(action:ExcelAction):AnalysisPlan=>({id:"filtered",title:"条件复制",summary:"条件复制",assumptions:[],warnings:[],actions:[action]});
 const copy:Extract<ExcelAction,{type:"copyRange"}>={type:"copyRange",sheet:"目标",sourceSheet:"来源",sourceRange:"A1:B4",targetRange:"C2",copyType:"values",transpose:false,skipBlanks:false,hasHeaders:true,filters:[{field:"类别",operator:"equals",value:"甲"}]};
-function host(){const h=createOfficeTestHost({sheets:[{name:"来源",values:[["类别","金额"],["甲",3],["乙",7],["甲",9]]},{name:"目标",values:[["before"]]}]});installOfficeTestHost(h);return h;}
+function host(){const h=createOfficeTestHost({url:"https://example.com/a1-test.xlsx",sheets:[{name:"来源",values:[["类别","金额"],["甲",3],["乙",7],["甲",9]]},{name:"目标",values:[["before"]]}]});installOfficeTestHost(h);return h;}
 describe("Excel filtered copy",()=>{
  it("copies header and matching rows then restores the target",async()=>{
   const h=host(),before=h.matrix("目标","C2:D4");

@@ -177,6 +177,7 @@ describe("计算公式动作的精确续跑（U1a）", () => {
     host.resetWrites();
 
     const outcome = await reconcileOfficeRangeAction({
+      authorizedSheetNames:[SOURCE,TARGET],
       plan: target,
       operationId: OPERATION,
       workbookIdentity: currentOfficeWorkbookIdentity()!,
@@ -215,6 +216,7 @@ describe("计算公式动作的精确续跑（U1a）", () => {
     // 只看结果会误判成"已写入"；判据比的是公式文本，所以这里必须是 unknown。
     host.setCell(TARGET, "A1", "=2*2", { asFormula: true });
     const unknown = await reconcileOfficeRangeAction({
+      authorizedSheetNames:[SOURCE,TARGET],
       plan: target,
       operationId: OPERATION,
       workbookIdentity: currentOfficeWorkbookIdentity()!,
@@ -227,6 +229,7 @@ describe("计算公式动作的精确续跑（U1a）", () => {
     // 回到写前那条公式 ⇒ 明确"没写过"，可以让续跑重新写这一步。
     host.setCell(TARGET, "A1", `=${SOURCE}!A1`, { asFormula: true });
     const notApplied = await reconcileOfficeRangeAction({
+      authorizedSheetNames:[SOURCE,TARGET],
       plan: target,
       operationId: OPERATION,
       workbookIdentity: currentOfficeWorkbookIdentity()!,

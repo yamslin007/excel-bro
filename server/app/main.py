@@ -57,6 +57,8 @@ from .folder_workbooks import (
 )
 from .folder_admission import check_folder_admission
 from .models import (
+    OfficeCopyContinueRequest,
+    WpsCopyContinueRequest,
     FolderAdmissionRequest,
     FolderAdmissionResponse,
     AnalysisPlan,
@@ -1812,6 +1814,10 @@ def _validate_office_recovery_plan(request: OfficeExecutionRegisterRequest) -> N
     # 覆盖范围：指纹范围取的是本次授权范围，含写入目标，拿它判重叠会把所有正常
     # 计划都拒掉。没有"本机读过谁"的可信记账时退回指纹范围 —— 也就是既有的保守
     # 拒绝条件：依赖不确定时宁可说"不支持断点恢复"，不猜。
+    if request.plan.calculatedResultEvidence:
+        for source in request.plan.calculatedResultEvidence.sources:
+            if source.readEvidence and source.readEvidence.workbookIdentity != request.workbookIdentity:
+                raise service_error(422,"OFFICE_RECOVERY_SOURCE_IDENTITY","整表输入与登记工作簿身份不一致。",retryable=False)
     dependency = request.plan.sourceDependencySheets
     source_sheets = {
         name.casefold()
@@ -1874,6 +1880,10 @@ def _office_state_payload(
 ) -> OfficeExecutionStateResponse:
     authorized = record.authorization.get("authorizedSheetNames", [])
     return OfficeExecutionStateResponse(
+        taskOrigin=record.authorization.get("taskOrigin"),
+        taskId=record.task_id,
+        parentOperationId=record.parent_operation_id,
+        successorOperationId=record.successor_operation_id,
         operationId=record.operation_id,
         status=record.status,
         revision=record.revision,
@@ -1889,7 +1899,7 @@ def _office_state_payload(
         checkpoint=record.checkpoint,
         result=record.result,
         error=record.error,
-        canResume=record.status in {"running", "failed", "needs_reconciliation"},
+        canResume=not record.successor_operation_id and record.status in {"running", "failed", "needs_reconciliation"},
         requiresReconciliation=record.in_flight_action_index is not None,
         ownerToken=record.owner_token if include_owner else None,
         # 处置留痕只读投影（2026-10-31）：重开窗格要靠它判断"这次执行的撤销入口是不是
@@ -1950,10 +1960,10 @@ def _validate_wps_recovery_descriptor(request: WpsExecutionRegisterRequest) -> N
         targets = {a.sheet.casefold() for a in request.descriptor.actions}
         # 来源证据**不限定**为值写入：`writeFormulas` 的依赖表证据与它同构（见
         # `_WPS_RESUME_SOURCE_ACTION_TYPES`）。这里只挡"语义上不存在来源证据"的组合
-        # —— 格式动作的恢复点是属性快照，端上根本不会为它产出 `resumeContext`，
-        # 出现即是伪造或协议漂移。
+        # v3 数字格式独立绑定内容与格式证据，不与值/公式来源通道混用。
         for index, action in enumerate(request.descriptor.actions):
-            if action.type not in _WPS_RESUME_SOURCE_ACTION_TYPES:
+            format_context = context.version == 3 and action.type == "setNumberFormat" and action.cellCount == 1 and bool(action.contentFingerprint)
+            if not format_context and action.type not in _WPS_RESUME_SOURCE_ACTION_TYPES:
                 raise service_error(
                     422,
                     "WPS_RESUME_ACTION_UNSUPPORTED",
@@ -1961,6 +1971,16 @@ def _validate_wps_recovery_descriptor(request: WpsExecutionRegisterRequest) -> N
                     retryable=False,
                 )
         cells = 0
+        if context.version == 4:
+            for source in context.calculatedResultEvidence.sources:
+                if source.readEvidence and source.readEvidence.workbookIdentity != request.workbookIdentity:
+                    raise service_error(422,"WPS_RESUME_SOURCE_IDENTITY","整表输入与登记工作簿身份不一致。",retryable=False)
+                left, top, right, bottom = range_boundaries(source.range.replace("$", ""))
+                cells += (right-left+1)*(bottom-top+1)
+                if source.sheetName.casefold() not in authorized or source.sheetName.casefold() in targets or right<left or bottom<top:
+                    raise service_error(422,"WPS_RESUME_SOURCE_INVALID","计算来源越界或与写入目标重叠。",retryable=False)
+            if any(a.type != "writeValues" for a in request.descriptor.actions):
+                raise service_error(422,"WPS_RESUME_ACTION_UNSUPPORTED","计算结果恢复仅支持值写入。",retryable=False)
         # **一条拒绝原因一句话**（2026-11-01）：这四条以前被折叠进一个 `valid` 布尔，
         # 任一条不成立都报"续跑来源越界、形状不符或不支持该动作组合"。真机上公式计划
         # 命中的是第三条（动作组合），文案却把排查引向"来源越界/形状"，用户与日志都
@@ -2123,6 +2143,9 @@ def _wps_state_payload(
         "taskRecovery", "wpsOwnerLeaseSeconds"
     ) > time.time()
     return WpsExecutionStateResponse(
+        taskOrigin=record.authorization.get("taskOrigin"),
+        parentOperationId=record.parent_operation_id,
+        successorOperationId=record.successor_operation_id,
         operationId=record.operation_id,
         status=record.status,
         revision=record.revision,
@@ -2140,7 +2163,7 @@ def _wps_state_payload(
         # 账本里存的 error 就是**当时的真实原因**（见 `suspend_wps_execution`），原样下发，
         # 不再写死成"WPS 写入中断"。写死会让恢复卡与状态查询都丢真实失败点。
         error=record.error,
-        canResume=not owner_active and record.status in {"running", "failed", "needs_reconciliation"},
+        canResume=not record.successor_operation_id and not owner_active and record.status in {"running", "failed", "needs_reconciliation"},
         requiresReconciliation=record.in_flight_action_index is not None,
         ownerActive=owner_active,
         ownerToken=record.owner_token if include_owner else None,
@@ -2429,6 +2452,17 @@ def _planning_continuation(record: PlanningTaskRecord) -> dict[str, Any]:
             "sourceVerificationRequired": planning_context.source_verification_required(
                 verdict.record
             ),
+        }
+    if (verdict.record.get("failedTool") or {}).get("errorCode") == "identity_unavailable":
+        # Covers a crash after the failure checkpoint but before the final failed answer.
+        # No claim, revision change, source read or material cleanup happens here.
+        return {
+            "available": False,
+            "code": planning_context.CODE_IDENTITY_UNAVAILABLE,
+            "message": planning_context.MESSAGES[planning_context.CODE_IDENTITY_UNAVAILABLE],
+            "stage": verdict.record["stage"],
+            "record": verdict.record,
+            "sourceVerificationRequired": False,
         }
     return {
         "available": True,
@@ -3291,6 +3325,7 @@ async def register_office_execution(
             authorization={
                 "authorizedSheetNames": request.authorizedSheetNames,
                 "allowedExternalFiles": request.allowedExternalFiles,
+                **({"taskOrigin":request.taskOrigin.model_dump()} if request.taskOrigin else {}),
             },
             workbook_identity=request.workbookIdentity,
             task_id=request.taskId,
@@ -3713,6 +3748,7 @@ async def register_wps_execution(
             authorization={
                 "authorizedSheetNames": request.authorizedSheetNames,
                 "allowedExternalFiles": [],
+                **({"taskOrigin":request.taskOrigin.model_dump()} if request.taskOrigin else {}),
             },
             workbook_identity=request.workbookIdentity,
             identity_prefix="wps-path:",
@@ -4123,6 +4159,8 @@ def _assert_recovery_package_matches(record: OfficeExecutionRecord, package: Exe
         raise RecoveryPackageError("恢复包与账本登记的任务身份不一致")
     if package.workbookIdentity != record.workbook_identity:
         raise RecoveryPackageError("恢复包与账本登记的工作簿身份不一致")
+    if package.targetWorksheetEvidence != descriptor.targetWorksheetEvidence:
+        raise RecoveryPackageError("恢复包与账本登记的目标工作表身份不一致")
     registered = sorted(record.authorization.get("authorizedSheetNames") or [])
     if sorted(package.authorizedSheetNames) != registered:
         raise RecoveryPackageError("恢复包与账本登记的授权范围不一致")
@@ -4201,7 +4239,18 @@ async def load_execution_recovery_package(operation_id: str) -> ExecutionRecover
     except Exception as error:
         raise _wps_conflict(error) from error
     try:
-        material = await run_in_threadpool(execution_recovery.load, operation_id)
+        embedded = await run_in_threadpool(_folder_operation_ledger.continuation_package,operation_id)
+        if embedded:
+            from datetime import datetime, timezone
+            expiry = datetime.fromisoformat(embedded["recovery_package_expires_at"].replace("Z","+00:00"))
+            if expiry <= datetime.now(timezone.utc):
+                raise service_error(410,"RECOVERY_PACKAGE_EXPIRED","本机恢复包已超过保留期。",retryable=False)
+            body = embedded["continuation_package_json"]
+            material = {"operationId":operation_id,"packageJson":body,"digest":hashlib.sha256(body.encode("utf-8")).hexdigest(),
+                "size":len(body.encode("utf-8")),"createdAt":datetime.fromtimestamp(embedded["created_at"],timezone.utc).isoformat(),"savedAt":datetime.fromtimestamp(embedded["created_at"],timezone.utc).isoformat(),
+                "expiresAt":embedded["recovery_package_expires_at"]}
+        else:
+            material = await run_in_threadpool(execution_recovery.load, operation_id)
     except Exception as error:
         raise _recovery_package_error(error) from error
     try:
@@ -4237,6 +4286,13 @@ async def delete_execution_recovery_package(operation_id: str) -> Response:
         record = await run_in_threadpool(_wps_record, operation_id)
     except Exception as error:
         raise _wps_conflict(error) from error
+    embedded = await run_in_threadpool(_folder_operation_ledger.continuation_package, operation_id)
+    if embedded:
+        try:
+            await run_in_threadpool(_folder_operation_ledger.remove_continuation_package, operation_id)
+        except Exception as error:
+            raise _wps_conflict(error) from error
+        return Response(status_code=204)
     material = await run_in_threadpool(execution_recovery.raw_digest, operation_id)
     if material is not None:
         digest, size = material
@@ -5274,3 +5330,63 @@ async def intent(request: IntentCheckRequest, http_request: Request = None) -> I
         raise HTTPException(status_code=422, detail=str(error)) from error
     ManagedFolderRecoveryDirectoriesResponse,
     ManagedFolderRecoveryDirectory,
+
+
+@app.post("/api/office/executions/{operation_id}/continue-copy", response_model=OfficeExecutionStateResponse)
+async def continue_office_cell_copy(operation_id: str, request: OfficeCopyContinueRequest):
+    registration = request.registration
+    _validate_office_recovery_plan(registration)
+    try:
+        await run_in_threadpool(_require_office_namespace, operation_id)
+        record, created = await run_in_threadpool(
+            _folder_operation_ledger.handoff_cell_copy, operation_id,
+            expected_revision=request.expectedRevision, successor_id=registration.operationId,
+            request_fingerprint=_office_request_fingerprint(registration),
+            plan=registration.plan.model_dump(mode="json"),
+            authorization={"authorizedSheetNames":registration.authorizedSheetNames,"allowedExternalFiles":registration.allowedExternalFiles},
+            workbook_identity=registration.workbookIdentity, no_write=request.noWrite)
+    except Exception as error:
+        raise _office_conflict(error) from error
+    return _office_state_payload(record, include_owner=created and record.status=="running")
+
+
+@app.post("/api/wps/executions/{operation_id}/continue-copy", response_model=WpsExecutionStateResponse)
+async def continue_wps_cell_copy(operation_id: str, request: WpsCopyContinueRequest):
+    registration = request.registration
+    _validate_wps_recovery_descriptor(registration)
+    try:
+        parent = _wps_record(operation_id)
+        if parent.successor_operation_id:
+            return _wps_state_payload(_wps_record(parent.successor_operation_id),include_owner=False)
+        from dataclasses import replace
+        try:
+            package = ExecutionRecoveryPackage.model_validate_json(request.recoveryPackageJson)
+        except Exception:
+            raise RecoveryPackageError("后继恢复包格式无效；没有交接或写入。") from None
+        if package.operationId != registration.operationId:
+            raise RecoveryPackageError("后继恢复包执行身份不一致")
+        _assert_recovery_package_matches(replace(parent,operation_id=registration.operationId,task_id=registration.taskId,
+            plan=registration.descriptor.model_dump(mode="json",exclude_none=True),
+            authorization={"authorizedSheetNames":registration.authorizedSheetNames}),package)
+        record, created = await run_in_threadpool(
+            _folder_operation_ledger.handoff_cell_copy, operation_id,
+            expected_revision=request.expectedRevision, successor_id=registration.operationId,
+            request_fingerprint=_wps_request_fingerprint(registration),
+            plan=registration.descriptor.model_dump(mode="json", exclude_none=True),
+            authorization={"authorizedSheetNames":registration.authorizedSheetNames},
+            workbook_identity=registration.workbookIdentity, package_json=request.recoveryPackageJson,
+            package_expiry=execution_recovery.default_expiry(), no_write=request.noWrite)
+    except Exception as error:
+        raise _wps_conflict(error) from error
+    return _wps_state_payload(record, include_owner=created and record.status=="running")
+
+@app.post("/api/{host}/executions/{operation_id}/restore-copy")
+async def claim_copy_restore(host:str,operation_id:str,request:OfficeExecutionResumeRequest):
+    try:
+        if host=="office": _require_office_namespace(operation_id)
+        elif host=="wps": _wps_record(operation_id)
+        else: raise RuntimeError("宿主无效")
+        record=await run_in_threadpool(_folder_operation_ledger.claim_copy_restore,operation_id,request.expectedRevision)
+    except Exception as error:
+        raise _office_conflict(error) from error
+    return _office_state_payload(record,include_owner=True) if host=="office" else _wps_state_payload(record,include_owner=True)

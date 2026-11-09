@@ -1,6 +1,16 @@
-**Mac 双端安装包（2026-11-06）**：arm64 `.pkg` 同时包含 Excel 与 WPS 表格前端及本地运行时，安装登记两端入口，安装完成后重开两款应用。WPS 版本须支持 JS 加载项；当前包未签名/公证，真实 Mac 双端显示和宿主兼容性待实机验收。详见 [打包与安装记录](docs/DEVELOPMENT.md)。
+**结构恢复（2026-11-06）**：Excel/WPS 纯删表检查点可找回全部已落盘的宿主完成回执，零重复删除；浏览器索引丢失时按正式归属接回原消息。缺回执仍停止，重命名未开放。需更新已有后端并刷新窗格，原生待验；[第六批与第七批排期](docs/SDK_MAINLINE_PLAN_2026-10-19.md)。
+
+**过滤聚合结果恢复（2026-11-06）**：Excel/WPS 单表等值筛选与求和查询可保存全部候选输入证据，包含未命中行；来源变化即使查询输出不变也停止旧结果续写。固定区域与完整 UsedRange 分别核对，旧材料缺证据不续写。需更新已有后端并刷新窗格，原生待验，见 [主线计划第五批](docs/SDK_MAINLINE_PLAN_2026-10-19.md)。
+
+**整表计算恢复（2026-11-06）**：Excel/WPS 当前工作簿支持完整 UsedRange → Python 的历史边界与内容核对，新增/删除行会阻止旧结果续写；显式区域语义不变。完整读取或稳定身份不可证明时停止。需更新已有后端并刷新窗格；原生待验，见 [主线计划第四批](docs/SDK_MAINLINE_PLAN_2026-10-19.md)。
+
+**计算结果中断恢复（2026-11-06）**：Excel/WPS 当前工作簿的显式区域 Python 计算可持久核对计算时来源与目标，只续原执行的剩余动作；缺材料、来源或目标变化时停止。整表查询及旧记录不因此放开；原生实机待验，需更新现有后端并刷新窗格。见 [主线计划第三批](docs/SDK_MAINLINE_PLAN_2026-10-19.md)。
+
+**Mac 双端内部测试包（2026-11-06）**：arm64 `.pkg` 包含 Excel/WPS 前端及本地运行时，但没有 Developer ID 签名与 Apple 公证，不能当作默认通过 Gatekeeper 的正式安装包。新产物以 `Excel-Bro-Dev-Unsigned-` 命名，正式发布暂被拦截。安装方式及限制见 [内部测试说明](packaging/mac/INSTALL-DEVELOPMENT.md)，双宿主原生兼容性仍待验。
 
 **双视图多子表副本（2026-11-05）**
+
+**WPS 数字格式中断恢复（2026-11-06）**：纯单格、互不重叠的 setNumberFormat 任务可从本机持久材料核对并续写原后缀；格式歧义、内容手改或缺证据时停止。需更新已有后端并刷新窗格；原生实机待验，其他格式/结构不因此开放，见 [主线计划第二批](docs/SDK_MAINLINE_PLAN_2026-10-19.md)。
 
 Excel/WPS 的执行后比对现按一次执行生成一份工作簿，包含本次授权目标的执行前子表；切换只激活对应标签，退出保留，确认或成功放弃并落账后才清理。Excel 本机桥新增 `select-sheet`，请在原后端终端按 Ctrl+C 后重新运行 `npm run dev:server`，再刷新两端任务窗格；无需重发写入任务。旧逐表副本升级时仍保留清理句柄。实现、限制和验证见 [专项记录](docs/DUAL_VIEW_RETENTION_2026-11-05.md)。
 
@@ -74,6 +84,8 @@ Excel / WPS 均支持本机历史对话。两端共用删除确认；WPS 保留�
 > 2026-10-23：修复继续时 Python 完成结果引用丢失、进度重放和暂停无响应。字段理解阶段另补可中断等待和服务端 HTTP 断连取消；它尚无规划编号，不能仅靠规划暂停端点处理。升级需重启后端并重新加载 Excel/WPS；实机验收与写入中途暂停不在本轮已验证范围。详见 docs/DEVELOPMENT.md。
 
 # Excel Bro
+
+2026-11-08：当前工作簿只读查询与可恢复写入分开处理。正式 `read_only` 在授权内读取并展示本地结果，不依赖跨重开的工作表身份；该结果引用不能直接用于写入。WPS 缺稳定 SId 时，可恢复写入仍停止。协议更新须重启原后端并刷新对应前端，实机状态及独立验收见 [ID-7 修复记录](docs/WPS_READONLY_QUERY_FIX_2026-11-08.md)。
 
 2026-10-22 修正：双端跨任务继续保留历史段并补后继定位；Python 运行状态以隔离工作程序确认产生，取消单独显示。后端需重启、加载项需刷新；实时执行确认需按既有流程重建并验证不可变隔离镜像。旧镜像仅在成功回包后确认执行。验收范围与限制见 [开发指南](docs/DEVELOPMENT.md)。
 
@@ -513,9 +525,10 @@ npm run build:installer
 ## macOS 本地安装包
 
 macOS 安装包由 GitHub Actions 构建（PyInstaller 不能交叉编译）：在仓库
-**Actions → Build macOS installer → Run workflow** 手动触发，或推送 `v*`
-标签。产物为 `dist/Excel-Bro-Setup-<版本>-arm64.pkg`，适用于 Apple Silicon
-（M 系列）Mac。
+**Actions → Build macOS installer → Run workflow** 手动触发。
+当前只能生成 `dist/Excel-Bro-Dev-Unsigned-<版本>-arm64.pkg` 内部测试包，适用于
+Apple Silicon（M 系列）Mac。推送 `v*` 标签的正式发布会在构建前停止：尚未配置
+Developer ID 签名、公证与附票流程，不能把测试包自动挂到正式 Release。
 
 安装包会把本地服务安装到 `/Applications/Excel Bro`，并自动完成：
 
@@ -525,9 +538,12 @@ macOS 安装包由 GitHub Actions 构建（PyInstaller 不能交叉编译）：�
 - 注册 LaunchAgent，登录时自动启动只监听本机的服务；
 - 安装末尾做健康检查，失败会回滚证书和自启动。
 
-安装包未做 Apple 签名公证，首次打开会被 Gatekeeper 拦截：在 Finder 中
-**右键 → 打开** 即可继续。安装后完全退出并重开 Excel，依次选择
-**插入 → 加载项 → 我的加载项**，即可看到 **Excel Bro**。
+测试包未做 Apple 签名公证，macOS可能显示“Apple无法验证是否包含恶意软件”。
+不能保证右键“打开”可继续。项目维护者确认来源与SHA后，如选择在自己的Mac测试，
+可按 [Apple官方说明](https://support.apple.com/102445) 在“系统设置 → 隐私与安全性”
+手动批准该文件；详见 [测试包安装说明](packaging/mac/INSTALL-DEVELOPMENT.md)。
+这不是已公证交付，也不证明安装后宿主兼容性通过。安装后须完全退出并重开Excel/WPS，
+分别核对插件入口；WPS版本需支持JS加载项。
 
 卸载：在终端执行 `sudo bash "/Applications/Excel Bro/uninstall.sh"`。卸载会
 移除程序、旁加载清单、证书和自启动，但保留
@@ -686,3 +702,27 @@ WPS 固定工作表选择现按已保存 xlsx 的完整路径身份保留，重�
 2026-10-27（发现入口）：WPS 完整退出后重开同一个工作簿，即使浏览器缓存被清空，面板现在会按**当前工作簿的稳定身份**从本机后端重新发现未完成的写入，直接显示"待核对在途动作"。发现只读：不自动认领、不补记、不写单元格；必须由用户先点"核对在途动作"，之后才会出现"继续剩余动作"，且只写剩余动作。多条未完成写入时只给选择入口，不自动挑最新；服务读不到时显示"暂时读不到"，不会说成"没有未完成任务"。**不需要重发任务、不需要重建账本或 WAL**；重启本地后端并重新加载窗格即可。真实 Excel/WPS 窗格尚未实机复核，A1-GATE 仍未通过。同时测试侧加了网络闸门：未替身的请求会让测试失败，全量测试不再访问你正在用的 8765。详见 [恢复包第五轮](docs/SDK_WPS_RECOVERY_PACKAGE_2026-10-27.md#28-第五轮完整退出后的发现入口本轮主题)。
 
 双视图放弃与副本收尾修复后，请重启已有后端并刷新窗格；关闭副本按工作簿身份核实，详见 [开发说明](docs/DEVELOPMENT.md)。
+
+2026-11-06：中断恢复现持久绑定写入目标工作表身份（Windows Excel Worksheet.id / WPS SId），同名同内容替代表不得补记、续写、确认或放弃；缺历史身份材料明确停止，旧材料不自动补 ID。Excel Mac 因 ID 可复用暂不能提供此持久恢复保证。更新需重启已有后端并刷新窗格，无需删除账本或恢复包。范围、定向证据及原生待验见 [主线第七批](docs/SDK_MAINLINE_PLAN_2026-10-19.md)。
+
+2026-11-07：修复明确跨表静态数值复制被要求手填来源值。双端当前工作簿新增保留地址的完整读取和逐格结果编译，复用可信结果引用与恢复机制；不改为公式、不增加执行前确认。更新后需重启已有后端并刷新两端窗格。真实模型自主规划与宿主夹具验证、精确支持范围及尚未完成的原生验收见[修复记录](docs/CELL_VALUE_COPY_FIX_2026-11-07.md)，A1仍未放行。
+
+
+## 2026-11-07：原任务内静态复制接续
+
+当前工作簿固定区域 cells 工具读取与编译器持久生成 cellCopy；原任务/消息 taskOrigin 和稳定身份随登记保存。共享层差分编译、全目标 copyTargets 保护；Excel/WPS 通过 POST /api/{office|wps}/executions/{id}/continue-copy 原子关联唯一后继，原执行事实不改且拒绝继续认领。账本 schema 15 增加父子链接及 WPS 私有恢复材料列，交接响应重试不给第二份执行权。POST /api/{host}/executions/{id}/restore-copy 独立认领恢复，不推进正向游标；实际恢复后才记录处置。WPS 材料仍受原有显式已恢复回收规则，无 A2 自动删除。协议同步 contracts.ts/models.py；无需新增环境变量，原有 EXCEL_BRO_CONFIG_DIR / CLAUDE_AGENT_SDK_STATE_DIR 用于独立验收隔离。
+
+后继审阅只承诺「撤销本次更新」而非整任务回滚。旧任务没有真实逐格映射时不补造；复杂动作、多目标表、二次差分后继重规划不开放。本批边界、启动/测试日志和原生待验见 docs/TASK_COPY_CONTINUATION_2026-11-07.md；候选和隔离验收启动说明位于 outputs/a1-native-run-20261107-task-continuation/HANDOFF.md。修改后端协议需在用户原终端切换前后端，不能只刷新窗格或只看端口连通。
+
+2026-11-07 澄清中断恢复入口统一到原输入位置；双端实现及原生待验边界见 [修复记录](docs/CLARIFICATION_RECOVERY_COMPOSER_FIX_2026-11-07.md)。
+
+
+## 2026-11-08：读取身份证据能力停止
+
+Excel/WPS恢复来源读取新增共享WholeInputIdentityUnavailable，经本机桥固定码identity_unavailable和AnswerResponse.stopReason同名值传递；TypeScript/Python合同同步。SDK规划在首次已确认缺身份后停止工具派发和澄清/计划提交，保存失败工具码但不新增材料清理。最终失败前中断的检查点由服务端PLANNING_HOST_IDENTITY_UNAVAILABLE闸门拒绝继续。暂时读取失败仍沿原host_unavailable重试。不得以名称/索引/CodeName等代替持久身份。需后端和双端前端同候选加载；不迁移旧记录、不操作日常簿或账本、不另启8765。当前WPS原生缺SId的能力仍阻断，详见docs/WPS_INPUT_IDENTITY_CAPABILITY_2026-11-08.md。
+
+
+明确来源缺少选表授权的 Excel/WPS 只读接续：输入区选择工作表，正式确认后从原查询继续；选表草稿不授权。实现、定向验证及原生待验边界见 [来源授权接续修复](docs/SOURCE_AUTHORIZATION_CONTINUATION_2026-11-09.md)。
+
+
+WPS 会话内只读选表事件实验（先取桌面证据，不放宽生产身份）：[验收说明](docs/WPS_READONLY_SESSION_EVENTS_2026-11-09.md)。

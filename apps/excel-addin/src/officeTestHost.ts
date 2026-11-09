@@ -39,6 +39,8 @@ export interface TestHostWrite {
 }
 
 export interface TestHostOptions {
+  /** Test-only value-property access observation; not a native sync counter. */
+  onReadValues?: (sheet: string, address: string) => void;
   /** `Office.context.document.url`；决定 `currentOfficeWorkbookIdentity()`。 */
   url?: string;
   /** 初始工作表。第一张是活动表。 */
@@ -227,6 +229,8 @@ export interface TestOfficeHost {
     value: CellValue,
     options?: { store?: TestHostStore; asFormula?: boolean }
   ): void;
+  /** Test-only external removal of cells (e.g. the last used row); no host setter. */
+  removeFixtureCell(sheet:string,address:string):void;
   /** 给单元格挂显示文本/数字格式：只有值归一（`normalizeCellValue`）用得上。 */
   setCellDisplay(
     sheet: string,
@@ -364,6 +368,7 @@ export interface TestOfficeHost {
    * 于是"目录里到底有哪些表"始终只有一份事实。
    */
   addSheet(name: string): void;
+  reorderSheet(name:string,position:number):void;
 }
 
 const COLUMN_LIMIT = 16_384;
@@ -898,6 +903,7 @@ export function createOfficeTestHost(options: TestHostOptions): TestOfficeHost {
         return `${sheet.name}!${bareAddress(rect.r0, rect.c0, rect.r1, rect.c1)}`;
       },
       get values() {
+        options.onReadValues?.(sheet.name, bareAddress(rect.r0, rect.c0, rect.r1, rect.c1));
         return matrixOf(sheet, bounds(), "values");
       },
       set values(matrix: CellValue[][]) {
@@ -1964,6 +1970,10 @@ export function createOfficeTestHost(options: TestHostOptions): TestOfficeHost {
       const sheet = storeOf(sheetName, store);
       return matrixOf(sheet, parseAddress(address), "values");
     },
+    removeFixtureCell: (sheetName,address)=>{
+      const sheet=storeOf(sheetName,"original"),rect=parseAddress(address);
+      sheet.cells.delete(cellKey(rect.r0,rect.c0));
+    },
     setCell: (sheetName, address, value, cellOptions) => {
       const sheet = storeOf(sheetName, cellOptions?.store ?? "original");
       const rect = parseAddress(address);
@@ -2099,6 +2109,11 @@ export function createOfficeTestHost(options: TestHostOptions): TestOfficeHost {
         .slice()
         .sort((left, right) => left.position - right.position)
         .map((sheet) => sheet.name),
+    reorderSheet: (name,position) => {
+      const ordered=originalBook.sheets.slice().sort((a,b)=>a.position-b.position);
+      const index=ordered.findIndex(s=>s.name===name);const [sheet]=ordered.splice(index,1);ordered.splice(position,0,sheet);
+      ordered.forEach((s,i)=>{s.position=i;});
+    },
     removeSheet: (sheetName) => {
       const index = originalBook.sheets.findIndex((sheet) => sheet.name === sheetName);
       if (index >= 0) originalBook.sheets.splice(index, 1);

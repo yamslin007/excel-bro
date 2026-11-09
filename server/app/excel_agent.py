@@ -1316,7 +1316,7 @@ def _terminal_tools() -> list[dict[str, Any]]:
             "type": "function",
             "function": {
                 "name": "submit_clarification",
-                "description": "缺少用户决定时提交可填写的澄清卡，不是普通文字回答。",
+                "description": "仅缺少用户决定（目标缺失、映射歧义、业务口径）时提交澄清卡，并填写decisionKind。已授权来源原值属于本地读取工具的输入，不得要求用户抄值；用户指定数值写入时不以公式替代。",
                 "parameters": {
                     "type": "object",
                     "properties": {"clarification": _strip_metadata(_inline_json_schema(IntentClarification.model_json_schema()))},

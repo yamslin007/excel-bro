@@ -1,3 +1,7 @@
+import {targetWorksheetEvidenceShape, type TargetWorksheetEvidence} from "@excel-bro/core/targetWorksheetIdentity";
+import type {QueryRecoveryEvidence} from "@excel-bro/core/queryRecovery";
+import type {WholeSheetReadEvidence} from "@excel-bro/core/wholeSheetInput";
+import { calculatedEvidenceShape, type CalculatedResultEvidence } from "@excel-bro/core/calculatedResultEvidence";
 // CellValue 的权威定义在 packages/core/src/contracts.ts（L0）。
 export interface PlanningPauseAck {
   turnId: string;
@@ -665,6 +669,8 @@ export type VerificationCriterion =
     };
 
 export interface AnalysisPlan {
+  targetWorksheetEvidence?: TargetWorksheetEvidence;
+  calculatedResultEvidence?: CalculatedResultEvidence;
   id: string;
   title: string;
   summary: string;
@@ -861,7 +867,11 @@ export interface DataMetric {
   ratioOutputName?: string | null;
 }
 
+/** submit_result_plan layout; cells preserves one writeValues action per cell. */
+export type ResultWriteLayout = "range" | "cells";
+
 export interface QueryTableArguments {
+  readSemantics?: "table" | "cells";
   mode: "rows" | "aggregate" | "profile";
   scope?: "selected" | "active";
   /**
@@ -1060,6 +1070,7 @@ export function assertModelSettings(
 }
 
 export interface DataToolResult {
+  queryRecoveryEvidence?:QueryRecoveryEvidence;
   requestId: string;
   tool: "query_table";
   title: string;
@@ -1134,6 +1145,8 @@ export interface SdkBridgeBindingRequest {
 }
 
 export interface SdkBridgePendingCall {
+  /** Set by the registered server task, never by tool arguments. */
+  planningGoal?: "read_only" | "write_preview" | null;
   operationId: string;
   tool: SdkBridgeToolName;
   arguments: QueryTableArguments;
@@ -1148,6 +1161,7 @@ export interface SdkBridgePollResponse {
 
 /** ``prepare_python_data`` 宿主回执里的单块原始值矩阵（对应服务端 BridgeDatasetReceipt）。 */
 export interface SdkBridgeDatasetReceipt {
+  readEvidence?: WholeSheetReadEvidence;
   sourceIndex: number;
   values: CellValue[][];
 }
@@ -1155,6 +1169,7 @@ export interface SdkBridgeDatasetReceipt {
 export interface SdkBridgeToolReceipt {
   result?: DataToolResult | null;
   datasets?: SdkBridgeDatasetReceipt[] | null;
+  /** identity_unavailable is a persistent identity capability stop, not a transient host read failure. */
   errorCode?: string | null;
 }
 
@@ -1251,6 +1266,7 @@ export interface ClarificationField {
 }
 
 export interface IntentClarification {
+  decisionKind?: "missing_target" | "ambiguous_mapping" | "business_decision" | "source_values" | null;
   id: string;
   summary: string;
   question: string;
@@ -1287,6 +1303,11 @@ export type IntentCheckResponse =
       summary: string;
       confirmedPrompt: string;
       request: DataToolRequest;
+      sourceAuthorization?: {
+        reason: "missing_source_authorization";
+        requiredSheets: string[];
+        missingSheets: string[];
+      } | null;
       provider: "model" | "local";
       turnId?: string | null;
     };
@@ -1344,6 +1365,13 @@ export function assertIntentCheckResponse(
   }
   if (response.kind === "tool_request") {
     const request = response.request;
+    const authorization = response.sourceAuthorization;
+    if (authorization && (authorization.reason !== 'missing_source_authorization' ||
+        !Array.isArray(authorization.requiredSheets) || !authorization.requiredSheets.length ||
+        !authorization.requiredSheets.every(name => typeof name === 'string' && name.trim()) ||
+        !Array.isArray(authorization.missingSheets) || !authorization.missingSheets.length ||
+        !authorization.missingSheets.every(name => authorization.requiredSheets.includes(name))))
+      throw new Error('来源授权要求无效');
     if (
       !request ||
       request.tool !== "query_table" ||
@@ -1682,6 +1710,8 @@ export interface UndoRestoreScope {
  * 时逐格读边框会让执行明显变慢，超限则降级为只恢复常用格式。
  */
 export interface UndoRangeSnapshot {
+  /** Actual locally read prewrite worksheet ID, never derived at reopen. */
+  sheetId?: string;
   actionIndex: number;
   sheet: string;
   range: string;
@@ -1977,12 +2007,14 @@ export interface UndoWorksheetSnapshot {
 }
 
 export interface UndoCreatedWorksheetState {
+  sheetId?: string;
   sheet: string;
   /** 新建表执行完成后的内容指纹；缺失时不能安全自动删除该表。 */
   postFingerprint?: string;
 }
 
 export interface ExecutionUndoSnapshot {
+  targetWorksheetEvidence?: TargetWorksheetEvidence;
   planId: string;
   /** 同一计划重复执行时仍保持唯一的本次执行标识。 */
   executionId?: string;
@@ -2060,7 +2092,13 @@ export interface OfficeExecutionReviewState {
   decidedAt?: number | null;
 }
 
+export interface ExecutionTaskOrigin {conversationId:string;messageId:string}
+
 export interface OfficeExecutionState {
+  taskOrigin?:ExecutionTaskOrigin|null;
+  taskId?: string | null;
+  parentOperationId?: string | null;
+  successorOperationId?: string | null;
   operationId: string;
   status: "running" | "needs_reconciliation" | "completed" | "failed";
   revision: number;
@@ -2132,6 +2170,7 @@ export function assertOfficeExecutionState(
  * 写后完全一样，没有区分力）。`formatFields` 里**不含单元格内容**，它只是属性名。
  */
 export interface WpsRecoveryActionDescriptor {
+  contentFingerprint?: string;
   actionIndex: number;
   type: string;
   sheet: string;
@@ -2163,12 +2202,14 @@ export interface WpsResumeSource {
   valueFingerprint: string;
 }
 export interface WpsResumeContext {
-  /** 1: nonempty source evidence; 2: trusted literal-only plan with no source dependency. */
-  version: 1 | 2;
+  /** 1: source evidence; 2: trusted literal values; 3: disjoint single-cell number formats; 4: calculated results with exact inputs. */
+  version: 1 | 2 | 3 | 4;
+  calculatedResultEvidence?: CalculatedResultEvidence;
   hostVersion: string;
   sources: WpsResumeSource[];
 }
 export interface WpsRecoveryDescriptor {
+  targetWorksheetEvidence?: TargetWorksheetEvidence;
   resumeContext?: WpsResumeContext | null;
   actions: WpsRecoveryActionDescriptor[];
 }
@@ -2232,16 +2273,20 @@ export function assertWpsExecutionResult(value: unknown): void {
 }
 
 export function assertWpsRecoveryDescriptor(value: unknown): asserts value is WpsRecoveryDescriptor {
-  if (!value || typeof value !== "object" || Object.keys(value).some((key) => !["actions", "resumeContext"].includes(key)) ||
+  const targetEvidence = (value as WpsRecoveryDescriptor | null)?.targetWorksheetEvidence;
+  if (targetEvidence != null && !targetWorksheetEvidenceShape(targetEvidence)) throw new Error("WPS 目标身份证据无效");
+  if (!value || typeof value !== "object" || Object.keys(value).some((key) => !["actions", "resumeContext", "targetWorksheetEvidence"].includes(key)) ||
       !Array.isArray((value as WpsRecoveryDescriptor).actions) || !(value as WpsRecoveryDescriptor).actions.length)
     throw new Error("WPS 恢复描述无效");
   const context = (value as WpsRecoveryDescriptor).resumeContext;
   if (context != null) {
-    if (![1,2].includes(context.version) || typeof context.hostVersion !== "string" || !context.hostVersion ||
-        context.hostVersion.length > 80 || Object.keys(context).some(key => !["version", "hostVersion", "sources"].includes(key)) ||
+    if (![1,2,3,4].includes(context.version) || typeof context.hostVersion !== "string" || !context.hostVersion ||
+        context.hostVersion.length > 80 || Object.keys(context).some(key => !["version", "hostVersion", "sources", "calculatedResultEvidence"].includes(key)) ||
         !Array.isArray(context.sources) || context.sources.length > 500 ||
         (context.version === 1 ? !context.sources.length : context.sources.length !== 0) ||
-        (context.version === 2 && (value as WpsRecoveryDescriptor).actions.some(action=>action.type!=="writeValues")))
+        (context.version === 4 ? !calculatedEvidenceShape(context.calculatedResultEvidence) || (value as WpsRecoveryDescriptor).actions.some(a=>a.type!=="writeValues") : context.calculatedResultEvidence != null) ||
+        (context.version === 2 && (value as WpsRecoveryDescriptor).actions.some(action=>action.type!=="writeValues")) ||
+        (context.version === 3 && (value as WpsRecoveryDescriptor).actions.some(action=>action.type!=="setNumberFormat" || action.cellCount!==1 || !/^v2:\d+:[0-9a-f]{8}$/.test(action.contentFingerprint ?? ""))))
       throw new Error("WPS 续跑来源证据无效");
     for (const source of context.sources) {
       if (!source || Object.keys(source).some(key => !["sheetName", "range", "rowCount", "columnCount", "previewFingerprint", "valueFingerprint"].includes(key)) ||
@@ -2255,7 +2300,7 @@ export function assertWpsRecoveryDescriptor(value: unknown): asserts value is Wp
     }
   }
   const keys = ["actionIndex", "type", "sheet", "range", "rowCount", "columnCount", "cellCount",
-    "previewFingerprint", "expectedFingerprint", "applyTo", "formulaR1C1", "formatFields"];
+    "previewFingerprint", "expectedFingerprint", "applyTo", "formulaR1C1", "formatFields", "contentFingerprint"];
   for (const [index, action] of (value as WpsRecoveryDescriptor).actions.entries()) {
     if (!action || Object.keys(action).some((key) => !keys.includes(key)))
       throw new Error("WPS 恢复描述含未知字段或单元格矩阵，已拒绝接收");
@@ -2303,7 +2348,15 @@ function assertWpsFormatFields(type: string, declared: unknown): void {
  * 身份用 `wps-path:` 前缀（已保存工作簿的小写磁盘完整路径），不与 Office 的
  * `url:` 前缀共享命名空间。
  */
+export interface CellCopyNoWriteResult {
+  noWrite:true;
+  reason:"all_targets_current";
+}
+
 export interface WpsExecutionState {
+  taskOrigin?:ExecutionTaskOrigin|null;
+  parentOperationId?: string | null;
+  successorOperationId?: string | null;
   operationId: string;
   status: "running" | "needs_reconciliation" | "completed" | "failed";
   revision: number;
@@ -2317,7 +2370,7 @@ export interface WpsExecutionState {
   inFlightActionIndex?: number | null;
   beforeSnapshot?: Record<string, unknown> | null;
   checkpoint?: Record<string, unknown> | null;
-  result?: Record<string, unknown> | null;
+  result?: CellCopyNoWriteResult | Record<string, unknown> | null;
   error?: { code?: string; message?: string } | null;
   canResume: boolean;
   /** True while another executor's durable lease is active; recovery cannot steal it. */
@@ -2627,7 +2680,7 @@ export type AssistantResponse =
       message: string;
       provider: "model" | "local" | "system";
       outcome?: "completed" | "failed";
-      stopReason?: "max_turns" | "max_tokens" | "timeout" | "consecutive_errors" | "output_length" | null;
+      stopReason?: "max_turns" | "max_tokens" | "timeout" | "consecutive_errors" | "output_length" | "identity_unavailable" | null;
       resultContext?: ResultContext | null;
       /** SDK 本地结果卡指针：只带引用与结构，值由本机回环端点取回。 */
       localResult?: LocalResultCard | null;
@@ -2935,7 +2988,7 @@ export function assertAssistantResponse(
     if (response.outcome !== undefined && response.outcome !== "completed" && response.outcome !== "failed") {
       throw new Error("服务返回的规划终态无效");
     }
-    if (response.stopReason != null && !["max_turns", "max_tokens", "timeout", "consecutive_errors", "output_length"].includes(response.stopReason)) {
+    if (response.stopReason != null && !["max_turns", "max_tokens", "timeout", "consecutive_errors", "output_length", "identity_unavailable"].includes(response.stopReason)) {
       throw new Error("服务返回的规划停止原因无效");
     }
     if (!("message" in response) || typeof response.message !== "string") {
@@ -4063,6 +4116,7 @@ export function parseBridgeToolPointer(value: unknown): SdkBridgeToolPointer | n
 
 
 export interface WorksheetDeleteCheckpointRequest {
+  workbookIdentity?: string;
   operationId: string;
   host: "excel" | "wps-et";
   workbookPath: string;
@@ -4113,6 +4167,9 @@ export interface WorksheetCheckpointOpenResult { opened: boolean; recoveryPath: 
 export interface WorksheetCheckpointListRequest { workbookPath: string; host: "excel" | "wps-et"; }
 /** 服务端按工作簿身份列出的恢复点摘要；不含单元格内容。 */
 export interface WorksheetCheckpointSummary {
+  workbookIdentity?: string | null;
+  conversationId?: string | null;
+  requestMessageId?: string | null;
   operationId: string;
   status: "prepared" | "needs_backup_consent" | "executing" | "completed" | "partial_or_unknown" | "failed";
   deletedSheets: string[];

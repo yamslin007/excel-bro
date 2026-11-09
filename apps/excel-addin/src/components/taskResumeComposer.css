@@ -1,0 +1,4 @@
+/* Reuse the same header, scroll body and action styles as Excel's RecoveryComposer.
+   Do not inherit legacy .clarification-recovery-actions (100% rows below 560px). */
+.task-resume-composer { min-width:0; overflow:hidden; }
+.task-resume-details > summary { color:var(--color-brand-text, #2f6b47); font-size:12px; cursor:pointer; }

@@ -218,8 +218,6 @@ describe("卡片边界说明按结论派生（2026-10-31 真机：已撤销卡�
       { kind: "resume", remaining: 1 },
       { kind: "reconcile", actionIndex: 1, outcome: "pending", remaining: 1 },
       { kind: "replan", remaining: 1 },
-      { kind: "blocked", detail: "x" },
-      { kind: "insufficient", detail: "x" },
       { kind: "completed" }
     ] as ExecutionRecoveryVerdict[]) {
       expect(executionRecoveryNote(verdict)).toBe(EXECUTION_RECOVERY_NOTE);

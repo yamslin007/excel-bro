@@ -75,6 +75,7 @@ export interface FunctionPreview {
 export type ChatMessageFeedback = import("@excel-bro/core/operationFeedback").OperationFeedbackRecord;
 
 export interface ChatMessage {
+  sourceAuthorizationTaskId?: string;
   id: string;
   role: MessageRole;
   text?: string;

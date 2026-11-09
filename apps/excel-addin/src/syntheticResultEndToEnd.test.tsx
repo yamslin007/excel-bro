@@ -148,6 +148,8 @@ function targetFor(names: readonly string[] | null) {
 
 vi.mock("./api", async (importOriginal) => ({
   ...(await importOriginal<typeof import("./api")>()),
+  // This fixture has no historical worksheet deletion tasks.
+  listWorksheetCheckpoints: vi.fn(async () => []),
   checkHealth: vi.fn(async () => ({ status: "ok", modelConfigured: true })),
   listModels: vi.fn(async () => ({
     defaultModelId: "claude-agent-sdk",

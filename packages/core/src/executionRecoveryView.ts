@@ -24,6 +24,26 @@
  */
 
 /** 恢复卡允许出现的动作。返回空数组 = 不给任何按钮。 */
+export type RecoveryBlockReason = "source_changed" | "read_unavailable" | "material_missing" | "target_modified" | "authorization_missing" | "identity_mismatch";
+
+/** Presentation only: never grants resume, replacement or undo authority. */
+export function recoveryBlockSummary(verdict: ExecutionRecoveryVerdict): string | null {
+  if (verdict.kind !== "blocked" && verdict.kind !== "insufficient") return null;
+  switch (verdict.reason) {
+    case "source_changed": return "来源已变化 · 剩余步骤已停止";
+    case "read_unavailable": return "暂时无法读取 · 请重新核对";
+    case "material_missing": return "恢复材料不足 · 已保留现场";
+    case "target_modified": return "目标存在冲突 · 已保留人工修改";
+    case "authorization_missing": return "原任务缺少工作表授权";
+    case "identity_mismatch": return "目标身份不符 · 已停止";
+    default: return null;
+  }
+}
+export function recoveryCanRecheck(verdict: ExecutionRecoveryVerdict): boolean {
+  if (verdict.kind !== "blocked" && verdict.kind !== "insufficient") return true;
+  return verdict.reason === undefined || verdict.reason === "read_unavailable" || verdict.reason === "authorization_missing";
+}
+
 export type ExecutionRecoveryAction =
   | "backfill"
   | "reconcile"
@@ -57,7 +77,7 @@ export type ExecutionRecoverySourceVerdict =
   | { state: "matched" }
   | { state: "not-required" }
   | { state: "unverified" }
-  | { state: "refused"; reason: string };
+  | { state: "refused"; reason: string; blockReason?: RecoveryBlockReason };
 
 /**
  * 恢复结论。
@@ -91,8 +111,8 @@ export type ExecutionRecoveryVerdict<
    * 状态，既不能继续，也不能再"撤销回退"（因为已经回退过了）。宿主据此把撤销行
    * 也一并收走，避免"卡面说阻断、撤销按钮却还亮着"。
    */
-  | { kind: "blocked"; detail: string; sceneChanged?: true; abandoned?: true }
-  | { kind: "insufficient"; detail: string }
+  | { kind: "blocked"; detail: string; sceneChanged?: true; abandoned?: true; reason?: RecoveryBlockReason }
+  | { kind: "insufficient"; detail: string; reason?: RecoveryBlockReason }
   /**
    * 终态：这次执行已经被撤销（本机确认恢复成功，或账本已留处置痕）。
    *
@@ -151,7 +171,13 @@ export const EXECUTION_RECOVERY_UNDONE_NOTE =
   "这次执行已撤销，不会再提供补记或审阅入口；来源工作表保持你现在的修改。";
 
 export function executionRecoveryNote(verdict: ExecutionRecoveryVerdict): string {
-  return verdict.kind === "undone" ? EXECUTION_RECOVERY_UNDONE_NOTE : EXECUTION_RECOVERY_NOTE;
+  if (verdict.kind === "undone") return EXECUTION_RECOVERY_UNDONE_NOTE;
+  if (verdict.kind === "blocked" || verdict.kind === "insufficient") {
+    return verdict.reason === "source_changed"
+      ? "旧执行及恢复材料已保留；不会自动重算、补记或执行剩余步骤。"
+      : "现场与恢复材料保持不变；未核实前不会继续写入。";
+  }
+  return EXECUTION_RECOVERY_NOTE;
 }
 
 /**
@@ -260,6 +286,10 @@ export function executionRecoveryResumeVerdict(
         "点「重新核对（只读）」先比来源，确认一致后才会给出续跑；核对不写任何单元格。"
     };
   }
+  if (source.blockReason === "source_changed") return {
+    kind: "blocked", reason: "source_changed",
+    detail: `${source.reason}（剩余 ${remaining} 步已停止。）`
+  };
   return {
     kind: "blocked",
     detail:

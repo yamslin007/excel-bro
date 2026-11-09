@@ -57,6 +57,8 @@ vi.mock("./api", async (importOriginal) => {
   const { guardNetworkSeam } = await import("@excel-bro/core/testNetworkGate");
   return {
   ...actual,
+  // This fixture has no historical worksheet deletion tasks.
+  listWorksheetCheckpoints: vi.fn(async () => []),
   checkHealth: vi.fn(async () => ({ status: "ok", modelConfigured: true })),
   listModels: vi.fn(async () => ({ defaultModelId: "model-1", models: [{ id: "model-1", label: "模型", modelId: "test-model", baseUrl: "http://localhost", supportsVision: true, available: true }] })),
   getModelSettings: vi.fn(async () => ({ connectionCount: 1 })),
@@ -406,8 +408,9 @@ describe("Excel actual composer: message first", () => {
     const view = await send("先询问分级规则，不要读取或修改工作表");
     const option = await view.findByRole("button", { name: /区间分级/ });
     const other = view.getByPlaceholderText("其他");
-    expect(view.container.querySelector(".message-stream .clarification-card.pending")).toBeNull();
-    expect(view.getAllByText("如何分级？")).toHaveLength(1);
+    expect(view.container.querySelector(".message-stream .clarification-card.pending button")).toBeNull();
+    expect(view.container.querySelector(".message-stream .clarification-question")?.textContent).toBe("如何分级？");
+    expect(view.container.querySelector(".composer-box .clarification-composer-question")?.textContent).toBe("如何分级？");
     expect(option.closest(".composer-box.is-answering")).not.toBeNull();
     fireEvent.click(option);
     expect(option.getAttribute("aria-pressed")).toBe("true");
@@ -1789,4 +1792,61 @@ it("places a continued write plan in the latest reply segment rather than the ol
   expect(title.closest(".message-row")).toBe(latestCard?.closest(".message-row"));
   expect(view.container.querySelectorAll(".inline-plan")).toHaveLength(1);
   expect(continuePlanningTask).toHaveBeenCalledOnce();
+});
+
+
+describe("澄清重开后的操作归属", () => {
+  it.each(["cancel", "answer"])("重开只在输入区操作原问题（%s），消息保留问题与状态", async action => {
+    vi.mocked(understandMessage).mockResolvedValue({kind:"needs_workbook_context",summary:"需要口径",provider:"model"});
+    vi.mocked(checkIntent).mockResolvedValueOnce({kind:"clarification",provider:"model",clarification:{
+      id:"original-question",summary:"原问题",question:"选择原任务口径？",reason:"宿主来源暂时不可读",scopeLabel:"Sheet1",options:[]
+    }}).mockResolvedValue({kind:"proceed",provider:"model",summary:"已回答",confirmedPrompt:"按原口径处理"});
+    vi.mocked(streamAssistantResponse).mockResolvedValue({kind:"answer",provider:"model",message:"原任务已处理"});
+    const first=await send("处理原任务");
+    await waitFor(()=>expect(first.container.querySelector(".composer-box .clarification-composer")).not.toBeNull());
+    const before=vi.mocked(checkIntent).mock.calls.length;
+    const initial=JSON.parse(localStorage.getItem("excel-bro.chat.v4")!);
+    const original=initial.conversations.flatMap((conversation:{messages:Array<{id:string;clarification?:{id:string}}>})=>conversation.messages)
+      .find((message:{clarification?:{id:string}})=>message.clarification?.id==="original-question");
+    first.unmount();
+    const view=render(<App/>);
+    await waitFor(()=>expect(view.container.querySelector(".composer-box .clarification-composer")).not.toBeNull());
+    const stream=view.container.querySelector(".message-stream")!;
+    expect(stream.textContent).toContain("选择原任务口径？");
+    expect(stream.querySelector(".clarification-card button")).toBeNull();
+    expect(view.container.querySelector(".composer-input-region")!.textContent).toContain("宿主来源暂时不可读");
+    expect(view.queryByRole("button",{name:/^发送$/})).toBeNull();
+    expect(checkIntent).toHaveBeenCalledTimes(before); // display hydration never submits
+    if(action==="cancel") {
+      fireEvent.click(view.getByRole("button",{name:"取消本次任务"}));
+      await waitFor(()=>expect(view.container.querySelector(".clarification-composer")).toBeNull());
+      expect(checkIntent).toHaveBeenCalledTimes(before);
+    } else {
+      fireEvent.change(view.container.querySelector(".composer textarea")!,{target:{value:"保留静态数值"}});
+      fireEvent.click(view.getByRole("button",{name:"发送回答"}));
+      await waitFor(()=>expect(checkIntent).toHaveBeenCalledTimes(before+1));
+      const last=vi.mocked(checkIntent).mock.calls.at(-1)!;
+      expect(JSON.stringify(last)).toContain("处理原任务");
+      expect(JSON.stringify(last)).toContain("保留静态数值");
+    }
+    const saved=JSON.parse(localStorage.getItem("excel-bro.chat.v4")!);
+    const same=saved.conversations.flatMap((conversation:{messages:Array<{id:string;clarification?:{id:string;status:string}}>})=>conversation.messages)
+      .find((message:{id:string})=>message.id===original.id);
+    expect(same.clarification.id).toBe("original-question");
+    expect(same.clarification.status).toBe(action==="cancel"?"cancelled":"resolved");
+  });
+});
+
+it("澄清输入区打开选表器保留原任务，不隐式取消或提交", async () => {
+ vi.mocked(understandMessage).mockResolvedValue({kind:"needs_workbook_context",summary:"需要口径",provider:"model"});
+ vi.mocked(checkIntent).mockResolvedValue({kind:"clarification",provider:"model",clarification:{id:"scope-original",summary:"口径",question:"用哪种口径？",reason:"需要选择",scopeLabel:"Sheet1",options:[]}});
+ const view=await send("原任务保持不变");
+ await waitFor(()=>expect(view.container.querySelector(".composer-box .clarification-composer")).not.toBeNull());
+ const before=vi.mocked(checkIntent).mock.calls.length;
+ fireEvent.click(view.getByRole("button",{name:"修改数据范围"}));
+ await waitFor(()=>expect(view.container.querySelector(".scope-layer")).not.toBeNull());
+ const saved=JSON.parse(localStorage.getItem("excel-bro.chat.v4")!);
+ const message=saved.conversations.flatMap((conversation:{messages:Array<{clarification?:{id:string;status:string}}>})=>conversation.messages).find((item:{clarification?:{id:string}})=>item.clarification?.id==="scope-original");
+ expect(message.clarification.status).toBe("pending");expect(checkIntent).toHaveBeenCalledTimes(before);
+ expect(saved.conversations.flatMap((conversation:{messages:unknown[]})=>conversation.messages).some((item:{text?:string})=>item.text?.includes("已取消这次需求"))).toBe(false);
 });

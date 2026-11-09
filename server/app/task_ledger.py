@@ -16,7 +16,7 @@ from .capabilities import capability_int
 
 _READONLY_RETRY_ATTEMPTS = 6
 # 当前 schema 版本（与 _initialize_schema 里的 PRAGMA user_version 一致）。
-_SCHEMA_VERSION = 14
+_SCHEMA_VERSION = 15
 # `office_executions` 上"后加的列"清单：`_schema_is_current` 必须逐个确认它们**真的存在**。
 # 版本号只是意图，列才是事实 —— 版本号被写成最新而列没建时，早退会让补列永久跳过
 # （2026-10-27 真机：恢复包 PUT 因此 500）。新增列必须同时进这里与迁移。
@@ -31,6 +31,9 @@ _REQUIRED_OFFICE_COLUMNS = (
     "recovery_package_removed_at",
     "review_state",
     "review_state_at",
+    "parent_operation_id",
+    "successor_operation_id",
+    "continuation_package_json",
 )
 # SQLite 只读相关错误码（用于按**准确类别**判定重试，而非匹配错误字符串）。
 # 见 https://www.sqlite.org/rescode.html ：SQLITE_READONLY(8) 及其扩展码。
@@ -188,6 +191,8 @@ class OfficeExecutionRecord:
     review_state: str | None = None
     #: 该状态**首次成立**的时刻（epoch 秒）。只写一次；重复决定不改写。
     review_state_at: float | None = None
+    parent_operation_id: str | None = None
+    successor_operation_id: str | None = None
 
 
 ManagedDirectoryStatus = Literal["active", "unavailable", "unsafe", "removed"]
@@ -586,6 +591,9 @@ class FolderOperationLedger:
             )
         # 审阅生命周期（2026-11-03）：旧库补两列。**不**回填 —— 老记录没有审阅事实，
         # 回填成 pending 会把它们批量推成"待审阅"，回填成 confirmed 更是伪造用户操作。
+        for relation_column in ("parent_operation_id", "successor_operation_id", "continuation_package_json"):
+            if relation_column not in office_columns:
+                connection.execute(f"ALTER TABLE office_executions ADD COLUMN {relation_column} TEXT")
         if "review_state" not in office_columns:
             connection.execute(
                 "ALTER TABLE office_executions ADD COLUMN review_state TEXT"
@@ -654,6 +662,8 @@ class FolderOperationLedger:
         if plan is None or authorization is None:
             raise RuntimeError("Office 执行记录缺少计划或授权现场")
         return OfficeExecutionRecord(
+            parent_operation_id=row["parent_operation_id"],
+            successor_operation_id=row["successor_operation_id"],
             operation_id=str(row["operation_id"]),
             request_fingerprint=str(row["request_fingerprint"]),
             plan=plan,
@@ -1741,6 +1751,130 @@ class FolderOperationLedger:
             connection.commit()
         return changed == 1
 
+    @staticmethod
+    def _assert_execution_not_replaced(connection, operation_id):
+        row = connection.execute("SELECT successor_operation_id, error_json FROM office_executions WHERE operation_id = ?", (operation_id,)).fetchone()
+        if row is not None and row["error_json"] and json.loads(row["error_json"]).get("code")=="COPY_RESTORE_CLAIMED":
+            raise RuntimeError("本次执行正在恢复或恢复中断，不能重新写入或补记")
+        if row is not None and row["successor_operation_id"]:
+            raise RuntimeError("原执行已关联后续执行，不能再认领、补记或写入")
+
+    @staticmethod
+    def _copy_intent(plan):
+        evidence = plan.get("calculatedResultEvidence") or (plan.get("resumeContext") or {}).get("calculatedResultEvidence") or {}
+        return evidence.get("cellCopy")
+
+    def handoff_cell_copy(self, operation_id, *, expected_revision, successor_id,
+                          request_fingerprint, plan, authorization, workbook_identity, package_json=None, package_expiry=None, no_write=False):
+        """One transaction, one successor. Never changes the parent's action facts."""
+        now = time.time()
+        with self._connect() as connection:
+            connection.execute("BEGIN IMMEDIATE")
+            row = connection.execute("SELECT * FROM office_executions WHERE operation_id = ?", (operation_id,)).fetchone()
+            if row is None or row["workbook_identity"] != workbook_identity:
+                raise RuntimeError("原执行或工作簿身份不匹配")
+            if row["successor_operation_id"]:
+                following = connection.execute("SELECT * FROM office_executions WHERE operation_id = ?", (row["successor_operation_id"],)).fetchone()
+                if following is None:
+                    raise RuntimeError("后继关联损坏，已保留现场")
+                connection.commit()
+                return self._office_record(following), False
+            parent = self._office_record(row)
+            if parent.revision != expected_revision or parent.status not in ("failed", "needs_reconciliation"):
+                raise RuntimeError("原任务状态已变化或仍在执行，未交接")
+            if parent.undone_at or parent.abandoned_at or parent.review_state in ("confirmed", "discarded", "undone"):
+                raise RuntimeError("原任务已有处置，不再创建后继")
+            if (parent.error or {}).get("code")=="COPY_RESTORE_CLAIMED": raise RuntimeError("旧执行正在恢复，不能交接")
+            original_intent = self._copy_intent(parent.plan)
+            if not original_intent or original_intent != self._copy_intent(plan):
+                raise RuntimeError("缺少原始可信逐格映射或映射已改变")
+            if original_intent.get("workbookIdentity") != workbook_identity or original_intent.get("taskId") != parent.task_id:
+                raise RuntimeError("原任务映射归属不符")
+            parent_scope={k:v for k,v in parent.authorization.items() if k!="taskOrigin"}
+            authorization={k:v for k,v in authorization.items() if k!="taskOrigin"}
+            parent_scope.setdefault("allowedExternalFiles",[])
+            authorization.setdefault("allowedExternalFiles",[])
+            if {**authorization,"authorizedSheetNames":sorted(authorization.get("authorizedSheetNames",[]))} != {**parent_scope,"authorizedSheetNames":sorted(parent_scope.get("authorizedSheetNames",[]))}:
+                raise RuntimeError("交接授权与原任务不一致")
+            if not parent.plan.get("targetWorksheetEvidence") or parent.plan.get("targetWorksheetEvidence") != plan.get("targetWorksheetEvidence"):
+                raise RuntimeError("交接目标稳定身份不一致")
+            if successor_id == operation_id or connection.execute("SELECT 1 FROM office_executions WHERE operation_id = ?", (successor_id,)).fetchone():
+                raise RuntimeError("后继ID已被其他执行使用")
+            allowed = {(m["targetSheet"], m["target"]) for m in original_intent["mappings"]}
+            actions = plan.get("actions") or []
+            actual = [(a.get("sheet"), a.get("range")) for a in actions]
+            if not actions or len(actual) != len(set(actual)) or any(a.get("type") != "writeValues" for a in actions) or not set(actual).issubset(allowed):
+                raise RuntimeError("后继只能写入原逐格映射的独立目标")
+            if parent.authorization.get("taskOrigin"):authorization["taskOrigin"]=parent.authorization["taskOrigin"]
+            encoded_plan = self._encode(plan)
+            encoded_authorization = self._encode(authorization)
+            if max(len(encoded_plan.encode()), len(encoded_authorization.encode())) > capability_int("taskRecovery", "maxCheckpointBytes"):
+                raise ValueError("后继材料超过限额")
+            connection.execute("""INSERT INTO office_executions
+                (operation_id, request_fingerprint, plan_json, authorization_json, workbook_identity,
+                 task_id, status, owner_token, created_at, updated_at, parent_operation_id)
+                VALUES (?, ?, ?, ?, ?, ?, 'running', ?, ?, ?, ?)""",
+                (successor_id, request_fingerprint, encoded_plan, encoded_authorization, workbook_identity,
+                 parent.task_id, uuid.uuid4().hex, now, now, operation_id))
+            connection.execute("""UPDATE office_executions SET successor_operation_id = ?, status = 'failed',
+                owner_token = ?, revision = revision + 1, updated_at = ? WHERE operation_id = ? AND revision = ?""",
+                (successor_id, uuid.uuid4().hex, now, operation_id, expected_revision))
+            if package_json is not None:
+                if len(package_json.encode("utf-8")) > capability_int("taskRecovery", "recoveryPackageMaxBytes"):
+                    raise ValueError("后继恢复材料超过限额")
+                connection.execute("UPDATE office_executions SET continuation_package_json = ?, recovery_package_expires_at = ? WHERE operation_id = ?", (package_json, package_expiry, successor_id))
+            if no_write:
+                connection.execute("UPDATE office_executions SET status = 'completed', result_json = ?, owner_token = ?, review_state = NULL WHERE operation_id = ?", (self._encode({"noWrite":True,"reason":"all_targets_current"}),uuid.uuid4().hex,successor_id))
+            following = connection.execute("SELECT * FROM office_executions WHERE operation_id = ?", (successor_id,)).fetchone()
+            connection.commit()
+            return self._office_record(following), True
+
+    def claim_copy_restore(self, operation_id, expected_revision):
+        """Fence continuation and other panes before a source-independent restore.
+        Keeps the forward cursor and receipts untouched. An interrupted restore is never replayed blindly.
+        """
+        with self._connect() as connection:
+            connection.execute("BEGIN IMMEDIATE")
+            row=connection.execute("SELECT * FROM office_executions WHERE operation_id = ?",(operation_id,)).fetchone()
+            if row is None: raise RuntimeError("找不到执行")
+            record=self._office_record(row)
+            if record.revision != expected_revision or record.successor_operation_id or record.undone_at or record.abandoned_at:
+                raise RuntimeError("执行已交接、已处置或核对结果已过期，未取得恢复权")
+            if (record.error or {}).get("code")=="COPY_RESTORE_CLAIMED": raise RuntimeError("恢复已开始或中断，保留现场；不能重复恢复")
+            if record.status == "running": raise RuntimeError("执行或恢复仍被占用，未取得恢复权；请保留现场核对")
+            if any(a.get("type") != "writeValues" or a.get("cellCount",1)!=1 for a in record.plan.get("actions",[])):
+                raise RuntimeError("本恢复权入口只支持单格数值复制")
+            newer=connection.execute("""SELECT 1 FROM office_executions WHERE workbook_identity = ? AND operation_id != ?
+                AND created_at > ? AND (next_action_index > 0 OR in_flight_action_index IS NOT NULL)
+                AND undone_at IS NULL AND abandoned_at IS NULL LIMIT 1""",(record.workbook_identity,operation_id,record.created_at)).fetchone()
+            if newer: raise RuntimeError("其他任务占用恢复栈顶，未撤销任何任务")
+            connection.execute("UPDATE office_executions SET owner_token = ?, revision = revision + 1, error_json = ?, updated_at = ? WHERE operation_id = ?",
+                (uuid.uuid4().hex,self._encode({"code":"COPY_RESTORE_CLAIMED","message":"恢复进行中；中断后需人工核对，不能继续写入。"}),time.time(),operation_id))
+            updated=connection.execute("SELECT * FROM office_executions WHERE operation_id = ?",(operation_id,)).fetchone()
+            connection.commit();return self._office_record(updated)
+
+    def remove_continuation_package(self, operation_id):
+        """Explicit successful-undo retirement only; never an automatic A2 sweep."""
+        import hashlib
+        now = time.time()
+        with self._connect() as connection:
+            connection.execute("BEGIN IMMEDIATE")
+            row = connection.execute("SELECT continuation_package_json, undone_at FROM office_executions WHERE operation_id = ?", (operation_id,)).fetchone()
+            if row is None or not row["continuation_package_json"]:
+                return False
+            if row["undone_at"] is None:
+                raise RuntimeError("主表尚未核验恢复，保留后继恢复材料。")
+            body = row["continuation_package_json"].encode("utf-8")
+            connection.execute("UPDATE office_executions SET recovery_package_digest = ?, recovery_package_bytes = ?, recovery_package_retired_at = COALESCE(recovery_package_retired_at, ?), continuation_package_json = NULL, recovery_package_removed_at = COALESCE(recovery_package_removed_at, ?) WHERE operation_id = ?", (hashlib.sha256(body).hexdigest(), len(body), now, now, operation_id))
+            connection.commit()
+        return True
+
+    def continuation_package(self, operation_id):
+        with self._connect() as connection:
+            row = connection.execute("SELECT continuation_package_json, recovery_package_expires_at, created_at FROM office_executions WHERE operation_id = ?", (operation_id,)).fetchone()
+            if row is None or not row["continuation_package_json"]: return None
+            return dict(row)
+
     def register_office_execution(
         self,
         operation_id: str,
@@ -1914,6 +2048,7 @@ class FolderOperationLedger:
                 """
                 SELECT * FROM office_executions
                 WHERE workbook_identity = ?
+                    AND successor_operation_id IS NULL
                     AND (
                         status IN ('running', 'needs_reconciliation', 'failed')
                         -- 已完成但审阅没有收尾的，同样是"还要用户处理"（2026-11-03）。
@@ -2317,6 +2452,7 @@ class FolderOperationLedger:
         now = time.time()
         with self._connect() as connection:
             connection.execute("BEGIN IMMEDIATE")
+            self._assert_execution_not_replaced(connection, operation_id)
             changed = connection.execute(
                 """
                 UPDATE office_executions
@@ -2364,6 +2500,7 @@ class FolderOperationLedger:
         now = time.time()
         with self._connect() as connection:
             connection.execute("BEGIN IMMEDIATE")
+            self._assert_execution_not_replaced(connection, operation_id)
             changed = connection.execute(
                 """
                 UPDATE office_executions
@@ -2408,6 +2545,7 @@ class FolderOperationLedger:
         now = time.time()
         with self._connect() as connection:
             connection.execute("BEGIN IMMEDIATE")
+            self._assert_execution_not_replaced(connection, operation_id)
             changed = connection.execute(
                 """
                 UPDATE office_executions
@@ -2451,8 +2589,12 @@ class FolderOperationLedger:
         owner_token = uuid.uuid4().hex
         with self._connect() as connection:
             connection.execute("BEGIN IMMEDIATE")
+            self._assert_execution_not_replaced(connection, operation_id)
             if require_idle:
                 self._assert_wps_idle(connection, operation_id, now)
+            child=connection.execute("SELECT parent_operation_id,status,updated_at FROM office_executions WHERE operation_id = ?",(operation_id,)).fetchone()
+            if child and child["parent_operation_id"] and child["status"]=="running" and float(child["updated_at"])+capability_int("taskRecovery","wpsOwnerLeaseSeconds")>now:
+                raise RuntimeError("另一个窗格仍持有后继执行权，不能重复认领")
             changed = connection.execute(
                 """
                 UPDATE office_executions
@@ -2497,6 +2639,7 @@ class FolderOperationLedger:
         next_action_index = action_index + 1 if outcome == "applied" else action_index
         with self._connect() as connection:
             connection.execute("BEGIN IMMEDIATE")
+            self._assert_execution_not_replaced(connection, operation_id)
             if require_idle:
                 self._assert_wps_idle(connection, operation_id, now)
             changed = connection.execute(
@@ -2570,6 +2713,7 @@ class FolderOperationLedger:
         now = time.time()
         with self._connect() as connection:
             connection.execute("BEGIN IMMEDIATE")
+            self._assert_execution_not_replaced(connection, operation_id)
             row = connection.execute(
                 "SELECT plan_json FROM office_executions WHERE operation_id = ?",
                 (operation_id,),

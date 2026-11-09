@@ -1,5 +1,11 @@
 {
   "note": "共享恢复包协议样例。TS 侧 packages/core/src/executionRecoveryPackage.test.ts 与 Python 侧 server/tests/test_execution_recovery_package.py 读同一份。",
+  "numberFormatAction": {
+    "actionIndex":0,"type":"setNumberFormat","sheet":"目标","range":"B2:B2","rowCount":1,"columnCount":1,"cellCount":1,
+    "previewFingerprint":"f1:1:aaaaaaaa","expectedFingerprint":"f1:1:bbbbbbbb","values":null,"formulas":null,
+    "beforeValues":[[10]],"beforeFormulas":[[10]],
+    "numberFormatRecovery":{"formatCode":"0.00","beforeFormat":"General","contentFingerprint":"v2:1:cccccccc"}
+  },
   "sourceEvidenceCases": [
     {"version": 1, "empty": false, "valid": true},
     {"version": 1, "empty": true, "valid": false},

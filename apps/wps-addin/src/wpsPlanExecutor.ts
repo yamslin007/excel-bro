@@ -1,3 +1,7 @@
+import {assertWpsTargetWorksheets, captureWpsTargetWorksheets} from "./wpsTargetWorksheetIdentity";
+import type {TargetWorksheetEvidence} from "@excel-bro/core/targetWorksheetIdentity";
+import { calculatedEvidenceIssue } from "@excel-bro/core/calculatedResultEvidence";
+import { assertWpsCalculatedSources, assertWpsCopyTargets } from "./wpsCalculatedResultEvidence";
 import { sameJsonEvidence } from "@excel-bro/core/jsonEvidence";
 import {
   FORMULA_SOURCE_CHANGED_MESSAGE,
@@ -41,6 +45,7 @@ import {
   type RangeChangeReview
 } from "@excel-bro/core/changeReview";
 import type { AnalysisPlan, CellValue, ExcelAction, WpsResumeContext, WpsExecutionState } from "../../excel-addin/src/contracts";
+import { numberFormatResumeEligible, rebuildNumberFormatRecovery, assertNumberFormatContents, readNumberFormatContent } from "./wpsNumberFormatRecovery";
 import { assertFormatActionFields, assertWpsRecoveryDescriptor } from "../../excel-addin/src/contracts";
 import {
   assertRectangularValues,
@@ -245,6 +250,7 @@ type WpsPreparedSource = {
 };
 
 export type WpsPreparedPlan = {
+  targetWorksheetEvidence?: TargetWorksheetEvidence;
   plan: AnalysisPlan;
   /** Original parameterized operation for saved tools, never a replacement for execution evidence. */
   originalPlan?: AnalysisPlan;
@@ -288,6 +294,7 @@ export type WpsPreparedPlan = {
 };
 
 export type StoredAction = WpsPreparedAction & {
+  numberFormatRecovery?: {formatCode:string;beforeFormat:string;contentFingerprint:string};
   beforeValues: CellValue[][];
   beforeFormulas: CellValue[][];
   beforeFingerprint: string;
@@ -314,6 +321,7 @@ export type WpsActionAfter = {
 };
 
 export type WpsUndoRecord = {
+  targetWorksheetEvidence?: TargetWorksheetEvidence;
   resume?: { taskId: string; context: WpsResumeContext };
   /**
    * 本机恢复包的到期时间（ISO）。**只有从持久恢复包水合出来的记录才有这个字段。**
@@ -559,6 +567,7 @@ function hasAmbiguousLogicalCell(values: CellValue[][], formulas: CellValue[][])
 function confirmationSnapshot(prepared: WpsPreparedPlan): string {
   return JSON.stringify({
     plan: prepared.plan,
+    targetWorksheetEvidence: prepared.targetWorksheetEvidence,
     originalPlan: prepared.originalPlan,
     sourceSnapshots: prepared.sourceSnapshots,
     sheets: prepared.authorization.sheets.map(({ index, name }) => ({ index, name })),
@@ -1202,6 +1211,7 @@ export function prepareWpsPlan(
     sourceSnapshots = [...sourceSnapshots, ...coverageCapture.snapshots];
   }
   const prepared: WpsPreparedPlan = {
+    targetWorksheetEvidence: captureWpsTargetWorksheets(application, actions.map(a=>a.sheetName), authorization.sheets.map(s=>s.name)),
     plan,
     ...(originalPlan ? {originalPlan} : {}),
     sourceSnapshots: sourceSnapshots.map((snapshot) => ({
@@ -1293,8 +1303,8 @@ function captureWpsFormulaSourceCoverage(
  * 规则给出（公式格按文本记，不按显示值），共享判据在
  * `@excel-bro/core/formulaWriteback`。
  *
- * 为什么别的不进来：格式动作的恢复点是**属性快照**，`StoredAction` 装不下；
- * 结构动作（删行/插行）需要实机行插入链路。两者都不在本闸的授权范围内。
+ * 其他格式/结构不进入值/公式通道。单格非重叠数字格式另走 version 3，
+ * 在首次写入前保存原格式与内容，不能仅靠扩大本函数的动作名单放行。
  */
 function isResumableValueAction(type: string): type is "writeValues" | "writeFormulas" {
   return type === "writeValues" || type === "writeFormulas";
@@ -1316,6 +1326,16 @@ export interface WpsResumeContextOutcome {
  * 成因要用户做的事完全不同。判据一个字没放宽，只是不再把原因合并成 null。
  */
 export function wpsResumeContextOutcome(prepared: WpsPreparedPlan): WpsResumeContextOutcome {
+  if (prepared.plan.localResultRef || prepared.plan.calculatedResultEvidence) {
+    const reason = calculatedEvidenceIssue(prepared.plan, prepared.authorization.sheets.map(s=>s.name));
+    return reason || !prepared.hostVersion ? {context:null, reason:reason ?? "无法核对宿主版本。"} :
+      {context:{version:4,hostVersion:prepared.hostVersion,sources:[],calculatedResultEvidence:prepared.plan.calculatedResultEvidence},reason:null};
+  }
+  if(numberFormatResumeEligible(prepared)) return {context:{version:3,hostVersion:prepared.hostVersion!,sources:[]},reason:null};
+  if (prepared.actions.every(action => action.type === "setNumberFormat") &&
+      (prepared.sources.length || prepared.plan.sourceDependencySheets?.length || prepared.plan.localResultRef)) {
+    return { context: null, reason: "这份格式计划有来源依赖，当前数字格式恢复材料只记录目标现场，无法跨中断复核来源。" };
+  }
   const fail = (reason: string): WpsResumeContextOutcome => ({context: null, reason});
   /*
    * **公式依赖面**（与 Excel 读同一份判据，产品规则 2026-10-30）：
@@ -1402,9 +1422,13 @@ export function wpsResumeContext(prepared: WpsPreparedPlan): WpsResumeContext | 
 /** Check authorization and ALL descriptors before reading any source cells. */
 export function assertWpsResumeSources(application: WpsApplication, state: WpsExecutionState,
   selectedIndexes: readonly number[]): void {
+  assertWpsTargetWorksheets(application,state.descriptor.targetWorksheetEvidence,state.workbookIdentity,
+    state.descriptor.actions.map(a=>a.sheet),authorizeWpsSheets(application,selectedIndexes).sheets.map(s=>s.name));
   const context = state.descriptor.resumeContext;
   if (!context) throw new Error("本次执行没有可续跑的来源证据。");
   assertWpsRecoveryDescriptor(state.descriptor);
+  assertWpsTargetWorksheets(application, state.descriptor.targetWorksheetEvidence, state.workbookIdentity,
+    state.descriptor.actions.map(a=>a.sheet), authorizeWpsSheets(application,selectedIndexes).sheets.map(s=>s.name));
   const authorization = authorizeWpsSheets(application, selectedIndexes);
   const names = authorization.sheets.map(s => s.name).sort();
   /*
@@ -1426,6 +1450,15 @@ export function assertWpsResumeSources(application: WpsApplication, state: WpsEx
     throw new Error(
       `宿主版本已变化（登记 ${context.hostVersion || "未知"}，当前 ${hostVersion || "未知"}），不能续跑。`
     );
+  if (context.version === 4) {
+    // Descriptor has no result matrix. Verify inputs here; immutable package/result binding is
+    // checked in prepareWpsResume before execution rights can be used.
+    const evidence = context.calculatedResultEvidence!;
+    const plan: AnalysisPlan = {id:"source-check",title:"source-check",summary:"",assumptions:[],warnings:[],
+      sourceDependencySheets:[...new Set(evidence.sources.map(s=>s.sheetName))],
+      calculatedResultEvidence:evidence,actions:[]};
+    assertWpsCalculatedSources(application, plan, selectedIndexes, true);
+  }
   let cells = 0;
   for (const source of context.sources) {
     const rect = parseA1Range(source.range);
@@ -1525,6 +1558,10 @@ export function prepareWpsResume(application: WpsApplication, state: WpsExecutio
   const record = wpsUndoRecordFor(application, state.operationId);
   if (!record) throw new Error("找不到原执行的本机恢复记录。");
   if (!record.resume) throw new Error("原执行未保留精确续跑材料；可能已完成或不是支持的可恢复计划。");
+  const currentAuth=authorizeWpsSheets(application, selectedIndexes);
+  assertWpsTargetWorksheets(application, state.descriptor.targetWorksheetEvidence, state.workbookIdentity,
+    state.descriptor.actions.map(a=>a.sheet), currentAuth.sheets.map(s=>s.name));
+  if (!sameJsonEvidence(record.targetWorksheetEvidence,state.descriptor.targetWorksheetEvidence)) throw new Error("恢复包与账本的目标身份证据不一致。");
   if (record.resume.taskId !== state.taskId) throw new Error("本机恢复记录与服务端任务身份不一致。");
   /*
    * 有效期只看一个来源：`wpsResumeWindow`。
@@ -1546,6 +1583,7 @@ export function prepareWpsResume(application: WpsApplication, state: WpsExecutio
       JSON.stringify([...record.authorizedSheetNames].sort()) !== JSON.stringify([...state.authorizedSheetNames].sort()))
     throw new Error("本机续跑材料缺失、过期、被替换或仍需核对；未执行。");
   assertWpsResumeSources(application, state, selectedIndexes);
+  if(record.resume.context.version===3) return rebuildNumberFormatRecovery(application,state,record,selectedIndexes);
   // Validate stored matrices and descriptors, never trust arbitrary PluginStorage action fields.
   const actions: AnalysisPlan["actions"] = record.actions.map((a, index) => {
     const d = state.descriptor.actions[index];
@@ -1597,9 +1635,13 @@ export function prepareWpsResume(application: WpsApplication, state: WpsExecutio
   assertWpsFormulaSourceCoverage(application, state, selectedIndexes, { actions });
   const resumedPlan: AnalysisPlan = {id: record.planId, title: record.planTitle,
     summary: "继续已登记计划的剩余动作", assumptions: [], warnings: [], acceptanceCriteria: [], actions,
-    sourceDependencySheets: [...new Set(record.resume.context.sources.map(s => s.sheetName))]};
+    ...(record.resume.context.version===4 ? {calculatedResultEvidence:record.resume.context.calculatedResultEvidence} : {}),
+    sourceDependencySheets: [...new Set(record.resume.context.version===4
+      ? record.resume.context.calculatedResultEvidence!.sources.map(s=>s.sheetName)
+      : record.resume.context.sources.map(s => s.sheetName))]};
   // Reattest only after durable record/ledger identity, context, geometry and
   // every expected value fingerprint above have matched. JSON alone cannot do this.
+  if (record.resume.context.version===4) assertWpsCalculatedSources(application,resumedPlan,selectedIndexes);
   const prepared = prepareWpsPlan(application, selectedIndexes, record.resume.context.version===2
     ? stampLiteralPlanOrigin(resumedPlan,"literal_range_edit") : resumedPlan);
   for (const [index, action] of prepared.actions.entries()) {
@@ -1631,6 +1673,14 @@ export function prepareWpsCompletedReview(application: WpsApplication, state: Wp
       !sameJsonEvidence(authorization.sheets.map(s => s.name).sort(), [...state.authorizedSheetNames].sort()) ||
       record.actions.length !== state.totalActions || state.descriptor.actions.length !== state.totalActions)
     throw new Error("完成记录、当前授权或工作簿不匹配，不能接入审阅。");
+  assertWpsTargetWorksheets(application,state.descriptor.targetWorksheetEvidence,state.workbookIdentity,
+    state.descriptor.actions.map(a=>a.sheet),authorization.sheets.map(s=>s.name));
+  if(!sameJsonEvidence(record.targetWorksheetEvidence,state.descriptor.targetWorksheetEvidence)) throw new Error("恢复包与账本的目标身份证据不一致。");
+  if(record.resume?.context.version===3) {
+    const rebuilt=rebuildNumberFormatRecovery(application,state,record,indexes);
+    adoptWpsUndoRecord(application,rebuilt.record);
+    return rebuilt;
+  }
   const actions: AnalysisPlan["actions"] = record.actions.map((a, index) => {
     const d = state.descriptor.actions[index];
     if (!isResumableValueAction(a.type) || a.type !== d.type || a.actionIndex !== index || d.actionIndex !== index ||
@@ -1690,8 +1740,9 @@ function getStoredSheet(
   const workbook = wpsReadWorkbook(application);
   const fullName = String(workbook?.FullName ?? "").trim().toLowerCase();
   if (!workbook || fullName !== record.workbookIdentity) throw new Error("当前工作簿与恢复点不一致，已停止操作。");
-  const sheet = workbook.Worksheets.Item(action.sheetIndex);
-  if (!sheet || String(sheet.Name) !== action.sheetName) throw new Error(`工作表「${action.sheetName}」身份已变化，已停止操作。`);
+  const targets=assertWpsTargetWorksheets(application, record.targetWorksheetEvidence, `wps-path:${record.workbookIdentity}`,
+    record.actions.map(a=>a.sheetName),record.authorizedSheetNames);
+  const sheet=targets.find(s=>s.name===action.sheetName)!.sheet;
   return sheet;
 }
 
@@ -2204,6 +2255,7 @@ export type WpsActionCheckpointHook = (
 ) => Promise<void>;
 
 export function assertWpsPlanSourceCurrent(application: WpsApplication, prepared: WpsPreparedPlan): void {
+    if (prepared.plan.calculatedResultEvidence) assertWpsCalculatedSources(application,prepared.plan,prepared.authorization.sheets.map(s=>s.index));
     const anchor = planSourceAnchor(prepared.plan);
     // Literal/local plans have their own preflight and per-range source checks.
     // SDK fixed values must never borrow an unrelated local source snapshot.
@@ -2232,6 +2284,68 @@ export function assertWpsPlanSourceCurrent(application: WpsApplication, prepared
     });
     const message = planSourceGateMessage(verdict);
     if (message) throw new Error(message);
+}
+
+/** Capture immutable pre-write material without setters or ledger progress. */
+export function prepareWpsExecutionRecord(application: WpsApplication, prepared: WpsPreparedPlan, executionId:string, taskId:string):WpsUndoRecord {
+  const storedActions: StoredAction[] = prepared.actions.map((action) => {
+    const authorized = prepared.authorization.sheets.find((sheet) => sheet.index === action.sheetIndex);
+    if (!authorized) throw new Error(`工作表「${action.sheetName}」已不在授权范围内。`);
+    const sheet = assertWpsAuthorization(application, prepared.authorization, authorized);
+    const range = rangeFor(sheet, action.range);
+    if (sheet.ProtectContents !== false) throw new Error(`工作表「${action.sheetName}」已被保护，未执行写入。`);
+    if (range.MergeCells !== false) throw new Error(`区域「${action.sheetName}!${action.range}」的合并状态已变化，未执行写入。`);
+
+    // 格式动作：`beforeFormatSnapshot` 在执行循环里**现场采集**（见下），
+    // 因为同区域多个格式动作按顺序执行时，后一个动作的"写前格式"是前一个动作
+    // 执行后的状态，不能在开头统一采集。
+    if (isFormatActionType(action.type)) {
+      const formatResume = numberFormatResumeEligible(prepared) && action.type==="setNumberFormat";
+      const content = formatResume ? readNumberFormatContent(range) : null;
+      if(formatResume && content?.fingerprint!==action.previewFingerprint) throw new Error("数字格式目标内容在登记后发生变化或无法完整读取，未写入。");
+      return {
+        ...action,
+        ...(formatResume ? {numberFormatRecovery:{formatCode:(asFormatFields(action) as Extract<FormatActionFields,{type:"setNumberFormat"}>).formatCode,
+          beforeFormat:action.formatSnapshot!.cells[0][0].numberFormat!,contentFingerprint:content!.fingerprint}} : {}),
+        beforeValues: content?.values ?? action.beforeValues,
+        beforeFormulas: content?.formulas ?? action.beforeValues,
+        beforeFingerprint: formatResume ? formatEvidenceFingerprint(asFormatFields(action),action.formatSnapshot!) : action.previewFingerprint,
+        afterFingerprint: null,
+        appliedRows: 0,
+        beforeFormatSnapshot: formatResume ? action.formatSnapshot : undefined
+      };
+    }
+
+    if (range.Formula === undefined) throw new Error(`区域「${action.sheetName}!${action.range}」无法保存恢复快照。`);
+    const before = readMatrices(range, action.rowCount, action.columnCount);
+    if (before.fingerprint !== action.previewFingerprint) {
+      throw new Error(`区域「${action.sheetName}!${action.range}」在预览后发生变化，请重新预览并确认。`);
+    }
+    return {
+      ...action,
+      beforeValues: before.values,
+      beforeFormulas: before.formulas,
+      beforeFingerprint: before.fingerprint,
+      afterFingerprint: null,
+      appliedRows: 0
+    };
+  });
+  const context = wpsResumeContext(prepared);
+  const record: WpsUndoRecord = {
+    ...(context && taskId ? {resume: {taskId: taskId, context}} : {}),
+    version: 2,
+    targetWorksheetEvidence: prepared.targetWorksheetEvidence,
+    executionId: executionId,
+    planId: prepared.plan.id,
+    planTitle: prepared.plan.title,
+    createdAt: new Date().toISOString(),
+    workbookIdentity: prepared.workbookIdentity,
+    authorizedSheetNames: prepared.authorization.sheets.map((sheet) => sheet.name),
+    state: "ready",
+    actions: storedActions,
+    error: null
+  };
+  return record;
 }
 
 export async function executeWpsPlan(
@@ -2283,6 +2397,9 @@ export async function executeWpsPlan(
     throw new Error("WPS 宿主版本已变化或不在当前写入范围，未执行写入。");
   }
   assertWpsPreparedPlanUnchanged(prepared);
+  assertWpsTargetWorksheets(application, prepared.targetWorksheetEvidence, `wps-path:${prepared.workbookIdentity}`,
+    prepared.actions.map(a=>a.sheetName),prepared.authorization.sheets.map(s=>s.name));
+  if(recovery?.resume && !sameJsonEvidence(recovery.resume.record.targetWorksheetEvidence,prepared.targetWorksheetEvidence)) throw new Error("续跑目标身份证据不一致。");
   prepared.plan.actions.forEach((action) => {
     if (!supportedAction(action)) throw new Error(`WPS 当前不执行「${action.type}」。`);
     assertAllowedAction(action);
@@ -2344,57 +2461,7 @@ export async function executeWpsPlan(
     cellCount: prepared.totalCells
   });
   recovery?.resume?.check();
-  const storedActions: StoredAction[] = recovery?.resume?.record.actions ?? prepared.actions.map((action) => {
-    const authorized = prepared.authorization.sheets.find((sheet) => sheet.index === action.sheetIndex);
-    if (!authorized) throw new Error(`工作表「${action.sheetName}」已不在授权范围内。`);
-    const sheet = assertWpsAuthorization(application, prepared.authorization, authorized);
-    const range = rangeFor(sheet, action.range);
-    if (sheet.ProtectContents !== false) throw new Error(`工作表「${action.sheetName}」已被保护，未执行写入。`);
-    if (range.MergeCells !== false) throw new Error(`区域「${action.sheetName}!${action.range}」的合并状态已变化，未执行写入。`);
-
-    // 格式动作：`beforeFormatSnapshot` 在执行循环里**现场采集**（见下），
-    // 因为同区域多个格式动作按顺序执行时，后一个动作的"写前格式"是前一个动作
-    // 执行后的状态，不能在开头统一采集。
-    if (isFormatActionType(action.type)) {
-      return {
-        ...action,
-        beforeValues: action.beforeValues,
-        beforeFormulas: action.beforeValues,
-        beforeFingerprint: action.previewFingerprint,
-        afterFingerprint: null,
-        appliedRows: 0,
-        beforeFormatSnapshot: undefined
-      };
-    }
-
-    if (range.Formula === undefined) throw new Error(`区域「${action.sheetName}!${action.range}」无法保存恢复快照。`);
-    const before = readMatrices(range, action.rowCount, action.columnCount);
-    if (before.fingerprint !== action.previewFingerprint) {
-      throw new Error(`区域「${action.sheetName}!${action.range}」在预览后发生变化，请重新预览并确认。`);
-    }
-    return {
-      ...action,
-      beforeValues: before.values,
-      beforeFormulas: before.formulas,
-      beforeFingerprint: before.fingerprint,
-      afterFingerprint: null,
-      appliedRows: 0
-    };
-  });
-  const context = wpsResumeContext(prepared);
-  const record: WpsUndoRecord = recovery?.resume?.record ?? {
-    ...(context && recovery?.taskId ? {resume: {taskId: recovery.taskId, context}} : {}),
-    version: 2,
-    executionId: executionIdOverride ?? randomId(),
-    planId: prepared.plan.id,
-    planTitle: prepared.plan.title,
-    createdAt: new Date().toISOString(),
-    workbookIdentity: prepared.workbookIdentity,
-    authorizedSheetNames: prepared.authorization.sheets.map((sheet) => sheet.name),
-    state: "ready",
-    actions: storedActions,
-    error: null
-  };
+  const record = recovery?.resume?.record ?? prepareWpsExecutionRecord(application,prepared,executionIdOverride ?? randomId(),recovery?.taskId ?? "");
   upsertRecord(application, record);
 
   // A durable checkpoint awaits the local server. Recheck sources after that await,
@@ -2424,8 +2491,14 @@ export async function executeWpsPlan(
     }
   };
   let firstWriteChecked = false;
+  let copyCompleted = recovery?.resume?.startActionIndex ?? 0;
   const beforeFirstMutation = () => {
+    assertWpsCopyTargets(application,prepared.plan,prepared.authorization.sheets.map(s=>s.index),copyCompleted);
+    assertWpsTargetWorksheets(application,record.targetWorksheetEvidence,`wps-path:${record.workbookIdentity}`,
+      record.actions.map(a=>a.sheetName),prepared.authorization.sheets.map(s=>s.name));
+    if (prepared.plan.calculatedResultEvidence) assertWpsCalculatedSources(application,prepared.plan,prepared.authorization.sheets.map(s=>s.index));
     recovery?.resume?.check();
+    assertNumberFormatContents(application,record);
     if (firstWriteChecked) return;
     assertSourcesCurrent();
     firstWriteChecked = true;
@@ -2487,6 +2560,11 @@ export async function executeWpsPlan(
     for (const [position, action] of record.actions.entries()) {
       if (position < (recovery?.resume?.startActionIndex ?? 0)) continue;
       recovery?.resume?.check();
+      copyCompleted=position;
+      if(prepared.plan.calculatedResultEvidence?.copyTargets) {
+        assertWpsTargetWorksheets(application,prepared.targetWorksheetEvidence,`wps-path:${record.workbookIdentity}`,prepared.actions.map(a=>a.sheetName),prepared.authorization.sheets.map(s=>s.name));
+        assertWpsCopyTargets(application,prepared.plan,prepared.authorization.sheets.map(s=>s.index),position);
+      }
       currentAudit = {
         actionIndex: action.actionIndex,
         actionType: action.type,
@@ -2736,6 +2814,8 @@ export async function executeWpsPlan(
         currentAudit = null;
       }
     }
+    assertWpsTargetWorksheets(application,record.targetWorksheetEvidence,`wps-path:${record.workbookIdentity}`,
+      record.actions.map(a=>a.sheetName),record.authorizedSheetNames);
     // 整份计划全部执行完后再采集格式动作的**最终**格式快照（每个格式动作按其区域）。
     // 撤销冲突检测按最终状态比 —— 同属性后续覆盖时，中间态代表不了计划产出。
     for (const action of record.actions) {
@@ -2905,6 +2985,10 @@ function inspectWpsRecord(application: WpsApplication, executionId: string, conf
   if (!record) {
     return { kind: "unknown", detail: "找不到这次执行的恢复记录。" };
   }
+  try {assertWpsTargetWorksheets(application,record.targetWorksheetEvidence,`wps-path:${record.workbookIdentity}`,
+    record.actions.map(a=>a.sheetName),record.authorizedSheetNames);} catch(error) {
+    return {kind:"unknown",detail:error instanceof Error?error.message:"目标身份证据无法核实。"};
+  }
   const applicable = record.actions.filter((action) => action.appliedRows > 0);
   if (confirming && (record.state !== 'verified' || record.actions.length === 0 ||
       record.actions.some(action => action.appliedRows !== action.rowCount))) {
@@ -3057,6 +3141,8 @@ export async function undoWpsExecution(  application: WpsApplication,
 ): Promise<WpsUndoRecord> {
   const record = readRecords(application).find((item) => item.executionId === executionId);
   if (!record) throw new Error("找不到这次 WPS 执行的恢复点。");
+  assertWpsTargetWorksheets(application,record.targetWorksheetEvidence,`wps-path:${record.workbookIdentity}`,
+    record.actions.map(a=>a.sheetName),record.authorizedSheetNames);
   if (!["verified", "partial_write_recoverable", "undo_conflict"].includes(record.state)) {
     throw new Error("这个恢复点当前不可撤销。");
   }

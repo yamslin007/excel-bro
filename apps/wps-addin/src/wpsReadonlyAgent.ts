@@ -1,3 +1,4 @@
+import { missingQuerySources, querySourceNames } from '@excel-bro/core/sourceAuthorization';
 import {
   ApiRequestError,
   checkIntent,
@@ -108,12 +109,14 @@ export type WpsTurnClarification = {
 };
 
 export type WpsTurnResult =
+  | { kind: 'source_authorization'; intent: Extract<IntentCheckResponse, { kind: 'tool_request' }> }
   | {
       kind: "answer";
       message: string;
       resultContext?: ResultContext | null;
       provider: "model" | "local" | "system";
       outcome?: "completed" | "failed";
+      stopReason?: Extract<AssistantResponse,{kind:"answer"}>["stopReason"];
       /**
        * 服务端这次规划的身份。**断线后要先拿它查真实状态**，
        * 有有效检查点才继续 —— 不能靠"重新发一遍需求"冒充续跑。
@@ -268,6 +271,7 @@ export type WpsReadonlyTurnInput = {
   clarificationRound?: number;
   /** Already classified by the panel; never contains workbook context. */
   messageUnderstanding?: MessageUnderstandingResponse;
+  intentOverride?: Extract<IntentCheckResponse, { kind: 'tool_request' }>;
   signal?: AbortSignal;
   /** Metadata-only UI guard, repeated before each source read after model awaits. */
   beforeRead?: () => Promise<void>;
@@ -461,7 +465,7 @@ export function buildWpsReadonlyContexts(
   results: WpsSheetReadResult[]
 ): { scope: IntentScopeContext; workbook: WorkbookSnapshot } {
   const metadata = listWpsWorksheets(application);
-  const probe = readWpsHostProbe(application);
+  const probe = readWpsHostProbe(application, { includeSelectionPreview: false });
   const sheets = results.map((result) => ({
     name: result.sheet.name,
     usedRange: usedRangeAddress(result),
@@ -500,8 +504,9 @@ export function buildWpsReadonlyContexts(
     activeWorksheet,
     selectedRange,
     totalWorksheetCount: metadata.sheets.length,
-    // WPS W2 is read-only; unselected names are deliberately not exposed to planning.
-    worksheetNames: sheets.map((sheet) => sheet.name),
+    // Names are metadata for resolving an explicitly named source, never read consent.
+    // Unselected fields and values remain absent from sheets/workbook.
+    worksheetNames: metadata.sheets.map((sheet) => sheet.name),
     sheets
   };
   return { scope, workbook };
@@ -576,6 +581,7 @@ function finalizeResponse(response: AssistantResponse): WpsTurnResult {
       resultContext: response.resultContext,
       provider: response.provider,
       outcome: response.outcome,
+      stopReason: response.stopReason,
       // SDK 本地结果卡指针原样上抛：面板据此挂卡，值由本机回环按引用取回。
       localResult: response.localResult ?? null,
       turnId: response.turnId
@@ -649,18 +655,17 @@ export async function runWpsTurn(
   emitLocalStage({ stage: "reading", stepId: "read-schemas", title: "读取已授权表结构", status: "started", message: "只读取字段结构，不向意图模型发送原始数据行。" });
   await input.beforeRead?.();
   const authorization = authorizeWpsSheets(input.application, input.selectedSheetIndexes);
-  const schemas = await dependencies.readSchemas(input.application, authorization, {
-    signal: input.signal
-  }).catch((error: unknown) => {
-    abandonLocalStages("failed");
-    throw error;
-  });
+  const schemas: WpsSheetReadResult[] = input.intentOverride
+    ? authorization.sheets.map(sheet => ({sheet,startRow:1,startColumn:1,rowCount:0,columnCount:0,chunksRead:0,values:[]}))
+    : await dependencies.readSchemas(input.application, authorization, { signal: input.signal }).catch((error: unknown) => {
+      abandonLocalStages("failed"); throw error;
+    });
   finishLocalStage("read-schemas");
   input.signal?.throwIfAborted();
   const { scope, workbook } = buildWpsReadonlyContexts(input.application, schemas);
 
   emitLocalStage({ stage: "intent", stepId: "intent", title: "结合字段理解任务", status: "started", message: "结合已授权字段判断是否需要澄清、查询或写入计划。" });
-  const intent = await waitForPlanning(dependencies.checkIntent(
+  const intent = input.intentOverride ?? await waitForPlanning(dependencies.checkIntent(
     {
       prompt,
       scope,
@@ -707,6 +712,11 @@ export async function runWpsTurn(
     };
   }
 
+  if (intent.kind === 'tool_request' && (intent.planningGoal ?? 'read_only') === 'read_only') {
+    const required = querySourceNames(intent.request.arguments, scope.worksheetNames);
+    if (missingQuerySources(required, scope.sheets.map(sheet => sheet.name)).length)
+      return { kind: 'source_authorization', intent };
+  }
   let dataResults: DataToolResult[] = [];
   let confirmedPrompt = intent.confirmedPrompt;
   /**

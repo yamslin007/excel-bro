@@ -64,15 +64,17 @@ export type WpsWorksheet = {
   Name: string;
   Index?: number;
   /**
-   * 宿主提供的稳定工作表标识 —— **文档写了但本项目未实机验证**，所以一律标可选，
-   * 读不到就回退到"对象引用 + 结构"判据，不得凭空造 ID。
+   * 可选的宿主身份信号。会话内授权可使用对象/结构作保守核对，
+   * 持久恢复不得把这些会话内信号当作历史身份证据。
    *
    * - `CodeName`：WPS 基础接口文档写明其**只读**、**改名不影响**、**运行期不可改**，
    *   是桌面 ET 上与表名解耦的标识。
-   * - `SId`：WPS 内核分配的**静态** ID（与"同一工作表在不同会话可能不同"的动态
-   *   `Id` 区分）。
+   * - `SId`：本项目持久恢复适配器要求的候选字段；桌面 Worksheet 文档未给出其
+   *   跨重开/不复用保证。2026-11-08 Windows 原生来源表返回 undefined，不能假定普遍可用。
    */
   CodeName?: unknown;
+  /** Persistent target recovery requires this ID; CodeName/index/object fallback is never historical evidence.
+   * Save/close/reopen stability and non-reuse must still be verified per native host version. */
   SId?: unknown;
   ProtectContents?: boolean;
   UsedRange?: WpsRange;
@@ -175,6 +177,23 @@ export type WpsApplication = {
   /** ET documented main application width in points; do not use a sheet subwindow width. */
   Width?: number;
   Hwnd?: number;
+  /** 主窗口标题。仅在 DEV 探测里用于核对桌面归属，不参与授权或恢复。 */
+  Caption?: string;
+  /**
+   * 官方 Application.InputBox。文档：`Type=8` 返回用户确认的 `Range`、取消返回
+   * `false`。**标可选**：是否在当前桌面版本照此工作尚未实机验证（本类型补齐
+   * 不等于已验证）。仅在 DEV 选区能力探测中使用，生产代码不得依赖它。
+   */
+  InputBox?: (
+    prompt: string,
+    title?: string,
+    defaultValue?: string,
+    left?: number,
+    top?: number,
+    helpFile?: string,
+    helpContextId?: number,
+    type?: number
+  ) => unknown;
   Workbooks?: WpsCollection<WpsWorkbook>;
   ActiveWorkbook?: WpsWorkbook;
   ActiveSheet?: WpsWorksheet;

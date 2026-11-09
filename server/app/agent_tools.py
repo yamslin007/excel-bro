@@ -73,6 +73,7 @@ QUERY_ERROR_CODES = frozenset(
         "cancelled",
         "timeout",
         "host_unavailable",
+        "identity_unavailable",
         "result_too_large",
         "budget_exhausted",
         "busy",
@@ -201,6 +202,9 @@ def local_query_tool_definitions() -> list[dict[str, Any]]:
                     "遇到此需求应明确说明限制，不得擅自改成追加合并。"
                     "计算完全在本地完成，回执只给出固定状态、"
                     "结果引用和结果结构，**不含任何数值**；真实结果由本地结果卡展示。"
+                    "按地址复制静态值也使用此工具：readSemantics=cells、mode=rows、hasHeaders=false、range为明确来源矩形，"
+                    "不传fields/filters/groupBy/metrics/sortBy/combine，limit覆盖全部来源行。"
+                    "此时第一行就是数据，保留地址顺序；不得让用户抄录源值。"
                     "需要多步查询时可在同一任务内多次调用，也可以根据回执修正参数后"
                     "再次调用。"
                     "字段名就是表头文字；**无表头区域的字段名是「列1、列2……」**"
@@ -240,7 +244,7 @@ def prepare_python_data_tool_definition() -> dict[str, Any]:
                 "回执只给出不透明数据集句柄（dataset://…），**不含任何数值**；"
                 "真实值由本地可信侧管理，模型自报句柄不能当授权凭据。"
                 "登记后即可在 run_python_analysis 的 datasetHandles 里引用这些句柄。"
-                "每个 source 的 sheet 必须是已授权工作表名，range 是 A1 区域（如 A1:D20）。"
+                "每个 source 的 sheet 必须是已授权工作表名，range 是 A1 区域（如 A1:D20），或字符串 used 表示工作表 UsedRange 完整矩阵（包含表头与空白尾部，不是结构化表）。不可证明完整读取时拒绝，不分页截断。"
             ),
             "parameters": {
                 "type": "object",
@@ -332,9 +336,13 @@ def local_terminal_tool_definitions() -> list[dict[str, Any]]:
                         "includeHeader": {
                             "type": "boolean",
                             "description": (
-                                "是否把结果表头写入目标区域的第 1 行。默认 true。"
+                                "是否把结果表头写入目标区域的第 1 行。range布局默认true，cells布局默认false且不允许true。"
                                 "目标区域行列数必须与要写入的矩阵完全一致。"
                             ),
+                        },
+                        "writeLayout": {
+                            "type": "string", "enum": ["range", "cells"],
+                            "description": "用户明确要求独立单格动作时使用cells：按来源矩阵行列顺序，每格生成一个writeValues；不包含表头、不合并动作。普通结果区域用range。",
                         },
                     },
                     "required": ["resultRef", "target"],

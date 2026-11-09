@@ -14,6 +14,8 @@ export type ComposerPendingItem = {
   id: string;
   label: string;
   kind: ComposerPendingKind;
+  /** Changing attention identity opens the result once; manual collapse remains respected. */
+  attentionKey?: string;
 };
 
 export type ComposerPendingSummary = {
@@ -31,7 +33,8 @@ export function composerPendingSummary(
   if (count === 0) return { count: 0, text: "", labels: [], defaultOpen: false };
   // 决定 > 恢复 > 状态 > 通知：摘要里先说真正要用户处理的那件。
   const rank: Record<ComposerPendingKind, number> = { decision: 0, recovery: 1, status: 2, notice: 3 };
-  const ordered = [...items].sort((a, b) => rank[a.kind] - rank[b.kind]);
+  const priority = (item: ComposerPendingItem) => item.kind === "decision" ? 0 : item.attentionKey ? 1 : rank[item.kind] + 2;
+  const ordered = [...items].sort((a, b) => priority(a) - priority(b));
   const labels = ordered.slice(0, 2).map((item) => item.label);
   const rest = count > labels.length ? ` 等 ${count} 项` : "";
   return {

@@ -133,7 +133,46 @@ def _checkpoints_root() -> Path:
     return application_data_root().resolve() / "worksheet-checkpoints"
 
 
-def _normalise_crashed(record: dict) -> bool:
+def _display_identity(saved: dict) -> str | None:
+    identity = saved.get("workbookIdentity")
+    if identity is None: return None  # Old records stay in workbook backup list only.
+    prefix = "wps-path:" if saved.get("host") == "wps-et" else "url:"
+    if not isinstance(identity, str) or not identity.startswith(prefix):
+        raise ValueError("检查点展示身份与宿主不匹配，未执行。")
+    path = identity[len(prefix):] if prefix == "wps-path:" else identity
+    if canonical_path(path) != canonical_path(saved.get("workbookPath", "")):
+        raise ValueError("检查点展示身份与原工作簿不匹配，未执行。")
+    return identity
+
+
+def _complete_delete_receipts(record: dict, folder: Path) -> bool:
+    """Only durable native call + readback receipts, never absence/name/count inference."""
+    try:
+        if record.get("structureRecoveryVersion") != 1: return False
+        request = WorksheetDeleteCheckpointRequest.model_validate(record["request"])
+        actions = request.plan.actions
+        targets = [a.sheet for a in actions]
+        names = record["sheetNames"]
+        proofs = record["verifiedDeletes"]
+        result = _result(record)
+        if (not actions or any(a.type != "deleteWorksheet" for a in actions)
+            or len(set(targets)) != len(targets) or not set(targets).issubset(request.authorizedSheets)
+            or len(set(names)) != len(names) or not set(targets).issubset(names)
+            or not result.recoveryAvailable or len(proofs) != len(actions)
+            or any(type(p.get("actionIndex")) is not int for p in proofs)
+            or {p["actionIndex"] for p in proofs} != set(range(len(actions)))
+            or any(p != {"actionIndex":p["actionIndex"],"sheet":targets[p["actionIndex"]]} for p in proofs)
+            or result.deletedSheets != [p["sheet"] for p in proofs]
+            or result.remainingSheets != [name for name in names if name not in targets]
+            or not result.remainingSheets): return False
+        _display_identity(record["request"])
+        canonical_path(request.workbookPath)
+        return _validate_archive(folder / "before.xlsx", names) == record.get("sha256")
+    except (ValueError, KeyError, IndexError, TypeError, OSError):
+        return False
+
+
+def _normalise_crashed(record: dict, folder: Path | None = None) -> bool:
     """Correct a receipt left behind by a stopped process; never replays a write."""
     status = record["result"]["status"]
     if status == "prepared":
@@ -141,6 +180,10 @@ def _normalise_crashed(record: dict) -> bool:
         record["result"]["message"] = "检查点准备阶段中断，未开始删除。请重新发起任务。"
         return True
     if status == "executing":
+        if folder is not None and _complete_delete_receipts(record, folder):
+            record["result"]["status"] = "completed"
+            record["result"]["message"] = "已找回本次删除的全部宿主完成回执；未再次删除。可按原恢复点撤销或打开执行前副本核对。"
+            return True
         record["result"]["status"] = "partial_or_unknown"
         record["result"]["message"] = "上次删除未留下完整完成回执，请打开恢复副本核对；不会自动续删。"
         return True
@@ -337,6 +380,23 @@ class NativeWorksheetCheckpoint:
             pythoncom.CoUninitialize()
 
 
+def _same_issued_request(request, origin) -> bool:
+    """Same durable user request cannot gain another delete ID across panes/reloads."""
+    if not request.conversationId or not request.requestMessageId: return False
+    for path in _checkpoints_root().glob("*/state.json"):
+        if path.is_symlink() or path.parent.is_symlink() or path.parent.name == request.operationId: continue
+        try:
+            saved = json.loads(path.read_text(encoding="utf-8"))
+            prior = saved["request"]
+            if (saved.get("origin") == origin and prior.get("host") == request.host
+                and prior.get("conversationId") == request.conversationId
+                and prior.get("requestMessageId") == request.requestMessageId
+                and canonical_path(prior["workbookPath"]) == canonical_path(request.workbookPath)):
+                return True
+        except (OSError, ValueError, TypeError, KeyError): continue
+    return False
+
+
 class WorksheetCheckpointService:
     def __init__(self, native=None):
         self.native = native or NativeWorksheetCheckpoint()
@@ -346,7 +406,7 @@ class WorksheetCheckpointService:
             folder, record = _read(operation_id, origin)
             # Live operations hold the same lock. Seeing executing here means
             # the previous process stopped before a durable completion receipt.
-            if _normalise_crashed(record):
+            if _normalise_crashed(record, folder):
                 _write(folder, record)
             return _result(record)
 
@@ -375,7 +435,7 @@ class WorksheetCheckpointService:
                         continue
                     if canonical_path(str(saved.get("workbookPath", ""))) != target:
                         continue
-                    if durable and _normalise_crashed(record):
+                    if durable and _normalise_crashed(record, folder):
                         _write(folder, record)
                     result = _result(record)
                 except (OSError, ValueError, KeyError, TypeError):
@@ -391,6 +451,8 @@ class WorksheetCheckpointService:
                     createdAt=record.get("createdAt") if isinstance(record.get("createdAt"), str) else None,
                     planTitle=(saved.get("plan") or {}).get("title") if isinstance(saved.get("plan"), dict) else None,
                     restoreStatus=result.restore.status if result.restore else None,
+                    conversationId=saved.get("conversationId"), requestMessageId=saved.get("requestMessageId"),
+                    workbookIdentity=_display_identity(saved),
                 ))
         rows.sort(key=lambda item: (item.createdAt or "", item.operationId), reverse=True)
         return WorksheetCheckpointListResult(checkpoints=rows)
@@ -418,6 +480,7 @@ class WorksheetCheckpointService:
             if prior["request"] != payload:
                 raise ValueError("检查点标识已用于另一份计划，未重复执行。")
             if backup_consent is None or prior["result"]["status"] != "needs_backup_consent":
+                if _normalise_crashed(prior, folder): _write(folder, prior)
                 return _result(prior)  # Includes crashed/executing: never replay writes.
         actions = request.plan.actions
         if "deleteWorksheet" not in capabilities()["worksheetCheckpoint"]["allowedActions"]:
@@ -430,10 +493,14 @@ class WorksheetCheckpointService:
         if len(targets) != len(set(targets)) or not set(targets).issubset(request.authorizedSheets):
             raise ValueError("删除目标重复或超出授权范围，未执行。")
         canonical_path(request.workbookPath)
+        _display_identity(request.model_dump())  # Attribution cannot bind another workbook.
+        if _same_issued_request(request, origin):
+            raise ValueError("同一请求已有结构操作记录，请查询原检查点；不会换一个执行标识再次删除。")
         folder.mkdir(exist_ok=True)
         result = WorksheetDeleteCheckpointResult(operationId=request.operationId, status="prepared", message="正在创建完整恢复副本，尚未删除。")
         record = {"origin": origin, "createdAt": datetime.now(timezone.utc).isoformat(),
-                  "request": payload, "result": result.model_dump(), "sha256": None}
+                  "request": payload, "result": result.model_dump(), "sha256": None,
+                  "structureRecoveryVersion": 1, "verifiedDeletes": []}
         if backup_consent is not None:
             record["expectedSheetNames"] = prior["sheetNames"]
             record["backupConsent"] = list(backup_consent)
@@ -489,6 +556,7 @@ class WorksheetCheckpointService:
                         expected = [item for item in current if item != name]
                         _identity(book, request, expected)
                         result.deletedSheets.append(name)
+                        record["verifiedDeletes"].append({"actionIndex": targets.index(name), "sheet": name})
                         result.remainingSheets = expected
                         record["result"] = result.model_dump()
                         _write(folder, record)

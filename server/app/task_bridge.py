@@ -42,6 +42,7 @@ from .planning_source_guard import (
     SOURCE_CHANGED_RECEIPT_CODE,
     is_source_changed_receipt,
 )
+from .planning_host_guard import IDENTITY_UNAVAILABLE_CODE
 from .python_coordinator import coordinator
 from .python_datasets import registry
 from .models import (
@@ -53,7 +54,7 @@ from .models import (
 )
 
 TERMINAL_CANCEL_ERROR_CODES = frozenset(
-    {"cancelled", "timeout", "budget_exhausted", "source_changed", "host_unavailable"}
+    {"cancelled", "timeout", "budget_exhausted", "source_changed", "host_unavailable", "identity_unavailable"}
 )
 
 logger = logging.getLogger(__name__)
@@ -96,6 +97,7 @@ class BridgeBinding:
     source_fingerprint: str | None
     authorized_key: str
     workbook_identity: str = ""
+    planning_goal: str | None = None
 
     @property
     def identity(self) -> str:
@@ -117,6 +119,7 @@ class BridgeBinding:
             workbook_name=request.workbook.name,
             source_fingerprint=_source_key(request.workbook.sourceFingerprint),
             authorized_key=authorized_key,
+            planning_goal=request.planningGoal,
             workbook_identity=(
                 request.workbook.workbookIdentity
                 or fallback_workbook_identity(request.workbook.name)
@@ -213,6 +216,7 @@ class ToolBridgeSession:
                 {
                     "operationId": item.operation_id,
                     "tool": item.tool,
+                    "planningGoal": self.binding.planning_goal,
                     "arguments": item.arguments,
                     "requestFingerprint": item.fingerprint,
                     "expiresAt": item.created_at + ttl,
@@ -238,8 +242,8 @@ class ToolBridgeSession:
             # 来源变化不是"用户取消"：回同一个固定码，且**不**再产生一次宿主读表。
             # 回 `cancelled` 会让模型以为是用户停的，进而以为"再试一次也许可以"。
             code = (
-                SOURCE_CHANGED_RECEIPT_CODE
-                if self.cancel_reason == SOURCE_CHANGED_RECEIPT_CODE
+                self.cancel_reason
+                if self.cancel_reason in {SOURCE_CHANGED_RECEIPT_CODE, IDENTITY_UNAVAILABLE_CODE}
                 else "cancelled"
             )
             return await self._notify_complete(tool, "op_none", _error_receipt(code))
@@ -372,11 +376,18 @@ class ToolBridgeSession:
                 receipt = _error_receipt("source_changed")
             else:
                 try:
+                    from .query_recovery import query_sources, is_fixed_cell_query
+                    from .models import QueryTableArguments
+                    if self.binding.planning_goal == "read_only" and result.queryRecoveryEvidence:
+                        raise ValueError("Read-only results cannot issue recovery evidence")
+                    sources = (None if self.binding.planning_goal == "read_only" else
+                               query_sources(result, pending.arguments, pending.operation_id, pending.fingerprint, self.binding.identity))
                     registered = local_results.register(
-                        self.binding.task_id, result, source_fingerprint
+                        self.binding.task_id, result, source_fingerprint, calculation_sources=sources,
+                        address_preserving=bool(sources) and is_fixed_cell_query(QueryTableArguments.model_validate(pending.arguments))
                     )
                 except ValueError:
-                    receipt = _error_receipt("result_too_large")
+                    receipt = _error_receipt("invalid_arguments" if result.queryRecoveryEvidence else "result_too_large")
                 else:
                     receipt = {
                         "status": "ok",
@@ -403,6 +414,8 @@ class ToolBridgeSession:
             # 必须在交回这次的 `source_changed` 之后再停 —— 顺序反了，模型收到的
             # 就会是 `cancelled`，看不出真正原因。
             self.stop_for_source_change()
+        elif receipt.get("errorCode") == IDENTITY_UNAVAILABLE_CODE:
+            self.stop_for_identity_unavailable()
         return {"status": "accepted"}
 
     def _deliver_python_datasets(
@@ -430,7 +443,7 @@ class ToolBridgeSession:
         from .python_coordinator import coordinator
         from .python_datasets import DatasetRejected, registry
 
-        scope = self._build_python_scope(pending)
+        scope = self._build_python_scope(pending, datasets)
         if scope is None:
             return _error_receipt("invalid_arguments")
 
@@ -493,7 +506,7 @@ class ToolBridgeSession:
             "datasetHandles": [r.datasetHandle for r in receipts],
         }
 
-    def _build_python_scope(self, pending: _Pending) -> PythonDataScope | None:
+    def _build_python_scope(self, pending: _Pending, datasets=None) -> PythonDataScope | None:
         """从 ``prepare_python_data`` 参数构造可信 ``PythonDataScope``。
 
         ``taskId``/``hostId``/``workbookIdentityHash``/``authorizationVersion`` 全部
@@ -509,7 +522,7 @@ class ToolBridgeSession:
             # folder 宿主没有隔离 Python 读表通道。
             return None
         sources: list[PythonDataSource] = []
-        for item in sources_arg:
+        for source_index, item in enumerate(sources_arg):
             if not isinstance(item, dict):
                 return None
             sheet = item.get("sheet")
@@ -519,13 +532,17 @@ class ToolBridgeSession:
             if not isinstance(range_, str) or not range_.strip():
                 return None
             try:
-                sources.append(
-                    PythonDataSource(
-                        sheetId=sheet,
-                        sheetName=sheet,
-                        range=range_,
-                    )
-                )
+                matching = [b for b in (datasets or []) if b.sourceIndex == source_index]
+                proof = matching[0].readEvidence if len(matching) == 1 else None
+                if range_ == "used":
+                    if proof is None or proof.kind != "worksheet-used-range" or proof.workbookIdentity != self.binding.identity:
+                        return None
+                    actual_range, sheet_id = proof.range, proof.sheetIdentity
+                else:
+                    if proof is not None:
+                        return None
+                    actual_range, sheet_id = range_, sheet
+                sources.append(PythonDataSource(sheetId=sheet_id,sheetName=sheet,range=actual_range,readEvidence=proof))
             except Exception:
                 return None
         if not sources:
@@ -573,6 +590,17 @@ class ToolBridgeSession:
         self.source_stopped = True
         self.cancel(SOURCE_CHANGED_RECEIPT_CODE)
 
+    def stop_for_identity_unavailable(self) -> None:
+        """Stop dispatch only. Preserve all task, execution and recovery materials."""
+        if self.cancel_reason == SOURCE_CHANGED_RECEIPT_CODE:
+            return
+        self.cancel_reason = IDENTITY_UNAVAILABLE_CODE
+        for pending in list(self._pending.values()):
+            if not pending.future.done():
+                pending.future.set_result(_error_receipt(IDENTITY_UNAVAILABLE_CODE))
+        self._pending.clear()
+        self.updated_at = time.monotonic()
+
     def supersede(self) -> None:
         """Invalidate in-flight calls after re-authorization / turn restart."""
         self.generation += 1
@@ -615,6 +643,7 @@ class TaskToolBridge:
             or existing.binding.host_id != binding.host_id
             or existing.binding.workbook_name != binding.workbook_name
             or existing.binding.identity != binding.identity
+            or existing.binding.planning_goal != binding.planning_goal
         ):
             # Re-authorization / workbook change: drop stale in-flight work.
             existing.supersede()
@@ -630,6 +659,7 @@ class TaskToolBridge:
             workbook_identity=binding.identity,
             authorized_key=binding.authorized_key,
             source_fingerprint=binding.source_fingerprint,
+            planning_goal=binding.planning_goal,
         )
         # 开发验收入口（A1-E1）：此刻才知道"哪一次规划任务"，把用户的显式启用
         # 绑定到这个 task_id。另一本簿 / 另一个宿主的任务不会消费它。

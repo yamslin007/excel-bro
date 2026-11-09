@@ -1,4 +1,7 @@
+import {WHOLE_INPUT_UNVERIFIABLE} from "@excel-bro/core/wholeSheetInput";
+import {CALCULATED_TARGET_AMBIGUOUS,CALCULATED_SOURCE_CHANGED} from "@excel-bro/core/calculatedResultEvidence";
 import type { WpsExecutionState } from "../../excel-addin/src/contracts";
+import { FORMAT_EVIDENCE_AMBIGUOUS_MESSAGE } from "@excel-bro/core/inFlightEvidence";
 import {
   EXECUTION_RECOVERY_ACTION_LABEL,
   EXECUTION_RECOVERY_STATE_LABEL,
@@ -46,10 +49,16 @@ export function wpsIdentityVerdict(input: {
  */
 export function wpsReconcileVerdict(input: {
   state: WpsExecutionState | null;
+  targetIdentityFailure?: string | null;
+  missingAuthorization?: string[];
   resumeAvailable?: boolean;
   resumeUnavailableReason?: string | null;
   identityMatch: boolean;
   localInspection: "completed" | "not_started" | "conflict" | "unknown" | null;
+  formatEvidenceIndistinguishable?: boolean;
+  calculatedSourceChanged?: boolean;
+  calculatedSourceUnverifiable?: boolean;
+  calculatedTargetIndistinguishable?: boolean;
 }): WpsReconcileVerdict {
   if (!input.state) {
     return { kind: "insufficient", detail: "服务端没有这次执行的记录，无法判断写入现场。" };
@@ -87,6 +96,8 @@ export function wpsReconcileVerdict(input: {
       abandoned: true
     };
   }
+  if (input.missingAuthorization?.length) return {kind:"blocked",reason:"authorization_missing",detail:`请选回原任务工作表：${input.missingAuthorization.join("、")}；选回后仍须核对原表稳定身份。`};
+  if (input.targetIdentityFailure) return {kind:"blocked",detail:input.targetIdentityFailure,reason:"identity_mismatch"};
   if (input.state.status === "completed") {
     return { kind: "completed", recorded: true };
   }
@@ -99,10 +110,12 @@ export function wpsReconcileVerdict(input: {
     return { kind: "insufficient", detail: "动作总数或进度游标无效，无法安全补记。" };
   }
   if (input.localInspection === "conflict") {
-    return { kind: "blocked", detail: "现场与登记状态不一致，疑似人工修改或部分写入，需人工核对。" };
+    return { kind: "blocked", detail: "现场与登记状态不一致，疑似人工修改或部分写入，需人工核对。", reason: "target_modified" };
   }
+  if (input.calculatedSourceChanged) return {kind:"blocked",detail:CALCULATED_SOURCE_CHANGED,reason:"source_changed"};
   if (input.localInspection == null || input.localInspection === "unknown") {
-    return { kind: "insufficient", detail: "无法读取或证明当前目标现场，不能补记或重新规划写入。" };
+    return { kind: "insufficient", detail: input.calculatedSourceUnverifiable ? WHOLE_INPUT_UNVERIFIABLE : input.calculatedTargetIndistinguishable ? CALCULATED_TARGET_AMBIGUOUS : input.calculatedSourceChanged ? CALCULATED_SOURCE_CHANGED : input.formatEvidenceIndistinguishable
+      ? FORMAT_EVIDENCE_AMBIGUOUS_MESSAGE : ([3,4].includes(input.state.descriptor.resumeContext?.version ?? 0) ? input.resumeUnavailableReason : null) ?? "无法读取或证明当前目标现场，不能补记或重新规划写入。" };
   }
   // 字段缺失与显式 null 同义：都表示"服务端没给出在途动作位置"。
   const inFlight = input.state.inFlightActionIndex ?? null;

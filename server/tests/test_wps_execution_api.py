@@ -902,6 +902,73 @@ def test_wps_resume_context_roundtrip_is_value_free(version: int) -> None:
     assert "values" not in json.dumps(fetched["descriptor"])
 
 
+@pytest.mark.parametrize("issue", [None, "raw", "missing", "unauthorized", "overlap", "limit", "format"])
+def test_calculated_result_resume_context_registration(issue):
+    payload = _resume_payload()
+    evidence = {"version": 1, "resultRef": "res_" + "a" * 32, "resultFingerprint": "calc:v1:12345678",
+                "sources": [{"sheetName": "Source", "range": "A1:A2", "valueFingerprint": "calc:v1:abcdef12"}]}
+    context = {"version": 4, "hostVersion": "12.0", "sources": [], "calculatedResultEvidence": evidence}
+    payload["descriptor"]["resumeContext"] = context
+    if issue == "raw": evidence["sources"][0]["values"] = [["must-not-leave-host"]]
+    if issue == "missing": del context["calculatedResultEvidence"]
+    if issue == "unauthorized": evidence["sources"][0]["sheetName"] = "Secret"
+    if issue == "overlap": evidence["sources"][0]["sheetName"] = payload["descriptor"]["actions"][0]["sheet"]
+    if issue == "limit": evidence["sources"][0]["range"] = "A1:A1048576"
+    if issue == "format": payload["descriptor"]["actions"][0].update(type="setFont",formatFields=["bold"])
+    response = TestClient(app).post("/api/wps/executions/register", json=payload)
+    if issue:
+        assert response.status_code == 422, response.text
+    else:
+        assert response.status_code == 200, response.text
+        actual = TestClient(app).get("/api/wps/executions/" + payload["operationId"]).json()
+        assert actual["descriptor"]["resumeContext"] == context
+        assert "values" not in json.dumps(actual["descriptor"])
+
+
+@pytest.mark.parametrize("issue",[None,"identity","missing"])
+@pytest.mark.parametrize("query",[False,True])
+def test_whole_input_recovery_context_retains_source_identity(issue,query):
+    payload=_resume_payload()
+    proof={"kind":"worksheet-used-range","complete":True,"workbookIdentity":payload["workbookIdentity"],"sheetIdentity":"SId:original-source","range":"A1:A2"}
+    source={"sheetName":"Source","range":"A1:A2","valueFingerprint":"calc:v1:12345678","readKind":"worksheet-used-range","readEvidence":proof}
+    context={"version":4,"hostVersion":"12.0","sources":[],"calculatedResultEvidence":{"version":2,"resultRef":"res_"+"a"*32,"resultFingerprint":"calc:v1:12345678","sources":[source]}}
+    if query:context["calculatedResultEvidence"].update(version=3,queryReceipt={"version":1,"operationId":"op_"+"c"*32,"requestFingerprint":"d"*64,"resultFingerprint":"calc:v1:12345678"})
+    payload["descriptor"]["resumeContext"]=context
+    if issue=="identity":proof["workbookIdentity"]="wps-path:c:/data/other.xlsx"
+    if issue=="missing":del source["readEvidence"]
+    client=TestClient(app);response=client.post("/api/wps/executions/register",json=payload)
+    if issue:assert response.status_code==422,response.text
+    else:
+        assert response.status_code==200,response.text
+        saved=client.get("/api/wps/executions/"+payload["operationId"]).json()
+        assert saved["descriptor"]["resumeContext"]==context
+
+
+@pytest.mark.parametrize("issue", [None, "missing", "other_action", "broad"])
+def test_number_format_recovery_context_roundtrip_and_boundary(issue):
+    payload = _resume_payload()
+    action = payload["descriptor"]["actions"][0]
+    payload["descriptor"]["actions"] = [action]
+    action.update(type="setNumberFormat", rowCount=1, columnCount=1, cellCount=1, range="A1",
+                  previewFingerprint="f1:1:aaaaaaaa", expectedFingerprint="f1:1:bbbbbbbb",
+                  formatFields=["numberFormat"], contentFingerprint="v2:1:cccccccc")
+    payload["descriptor"]["resumeContext"] = {"version": 3, "hostVersion": "12.0", "sources": []}
+    if issue == "missing":
+        del action["contentFingerprint"]
+    if issue == "other_action":
+        action["type"] = "setFont"
+    if issue == "broad":
+        action.update(rowCount=2, cellCount=2, range="A1:A2")
+    response = TestClient(app).post("/api/wps/executions/register", json=payload)
+    if issue:
+        assert response.status_code == 422, response.text
+    else:
+        assert response.status_code == 200, response.text
+        fetched = TestClient(app).get("/api/wps/executions/" + payload["operationId"]).json()
+        assert fetched["descriptor"]["resumeContext"]["version"] == 3
+        assert "beforeValues" not in json.dumps(fetched["descriptor"])
+
+
 @pytest.mark.parametrize("issue", ["raw", "unauthorized", "overlap", "shape", "format", "fingerprint", "limit"])
 def test_wps_resume_context_rejects_unsafe_metadata(issue: str) -> None:
     """来源证据带"不该出站"或"说不通"的内容一律拒绝。

@@ -123,6 +123,15 @@ const prepared = {
 
 beforeEach(() => { localStorage.clear(); });
 
+it('三个独立单格的同次标记一次清完，保留每格的用户规则',()=>{
+ const ranges=['B2','B3','B4'];const host=installHost({ranges});
+ const marks=markWpsResult(host.application,{...prepared as object,actions:ranges.map(range=>({sheetName:'数据',range,type:'writeValues'}))} as never);
+ for(const range of ranges)host.pushForeign(range,`=${range}>0`,2);
+ clearWpsResultMarks(host.application,marks);
+ for(const range of ranges)expect(host.live(range)).toEqual([`=${range}>0`]);
+ expect(storedRecords()).toHaveLength(0);
+});
+
 describe("WPS 审阅标记", () => {
   it("删除调用静默失效时保留归属记录，重载清理也不得报告成功", () => {
     const host = installHost({ ignoreDelete: true });

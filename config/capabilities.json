@@ -729,6 +729,7 @@
     "maxOutputCharacters": 262144
   },
   "taskRecovery": {
+    "calculatedResultMaxActions": 50,
     "wpsOwnerLeaseSeconds": 120,
     "wpsResumeMaxAgeSeconds": 1800,
     "pendingDiscoveryMaxCandidates": 20,

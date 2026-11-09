@@ -4,6 +4,7 @@ import {
   WORKSHEET_CHECKPOINT_RECOVERY_HINT,
   WORKSHEET_CHECKPOINT_UNDO_LABEL,
   checkpointBindingInScope,
+  checkpointBindingFromSummary,
   describeWorksheetCheckpoint,
   isUnattributedCheckpoint,
   parseWorksheetCheckpointBindings,
@@ -11,6 +12,15 @@ import {
   withWorksheetCheckpointBinding,
   type WorksheetCheckpointBinding
 } from "./worksheetCheckpoint";
+
+it("formal discovery requires saved workbook, conversation and request attribution",()=>{
+  const scope={conversationId:"c",workbookIdentity:"url:c:/test.xlsx"};
+  const summary={operationId:"a".repeat(32),...scope,requestMessageId:"m",status:"completed" as const,
+    deletedSheets:["B"],remainingSheets:["A"],recoveryAvailable:true,message:"done",createdAt:null,planTitle:null};
+  expect(checkpointBindingFromSummary(summary,scope)).toEqual({operationId:summary.operationId,...scope,requestMessageId:"m"});
+  for(const patch of [{conversationId:null},{workbookIdentity:null},{requestMessageId:null},{conversationId:"other"},{workbookIdentity:"url:other"},{requestMessageId:3}])
+    expect(checkpointBindingFromSummary({...summary,...patch} as never,scope)).toBeNull();
+});
 
 const id = (seed: string) => seed.repeat(32).slice(0, 32);
 const binding: WorksheetCheckpointBinding = {

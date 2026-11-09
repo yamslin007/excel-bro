@@ -1,3 +1,43 @@
+## 2026-11-08：可信只读用途与写入来源证据分离
+
+正式 PlanRequest.planningGoal 在服务端绑定到 ToolBridgeSession，随只读轮询的 BridgePendingCall.planningGoal 下发；不是 query_table 参数，客户端首次绑定后核对每次调用用途。缺用途沿旧严格路径，混合或不一致调用拒绝，不默认只读。两端 read_only 查询复核当前工作簿与所选工作表，只读取解析后的区域，在现有 queryTable/宿主限额内交给本地查询器；按地址读取不推断表头，B2:B4 包含 B2。此结果不要求跨重开工作表身份，不签发 queryRecoveryEvidence，不登记写入执行。
+
+本机结果登记器从服务端 OwnerClaim 继承用途；read_only 拒收恢复来源材料，任何写入布局编译均拒绝只读引用。同任务用途变更使旧引用失效；新写入任务必须在当前授权下重新读取并取得写入要求的证据。write_preview 和旧用途缺失路径的 SId/Office 目标身份、恢复与执行边界保持。WPS 12.1.0.29158/xlsx 的持久身份缺失仍阻断 L1，不由纯查询成功推断恢复写入可用。文件夹路径未扩展。实现与实机状态见 WPS_READONLY_QUERY_FIX_2026-11-08.md。
+
+## 2026-11-06：纯删表结构回执恢复（第六批）
+
+重命名仍不在白名单，未新增结构权限。双端纯 deleteWorksheet 沿既有本机检查点通道执行：保留原生目标对象，整簿归档并校验后逐表 Delete/回读。structureRecoveryVersion=1 的 verifiedDeletes 只在实际调用和回读后记录；若所有动作回执与计划、授权、清单及归档 SHA-256 一致，可在重开时只补 completed 元数据，不访问宿主。缺回执、旧版本或归档不明仍 unknown，不凭表缺失续删；prepared 旧任务不自动取回执行权。
+
+新请求持久保存原簿展示身份和消息归属，list 只返回正式归属；共享 Hook 在索引丢失时按原簿/会话/消息找回卡片，仅查询原执行。发现失败不派发新删除；客户端防连点，服务端既有锁内按原请求去重，防换 ID 重放。纯删表不混入后续单元格动作；原地撤销、同名冲突、用户编辑保护和打开副本语义沿用原边界。未更改通用执行账本或 A2 生命周期。
+
+目标工作表稳定身份在普通单元格恢复材料中尚未统一持久化，不能用来源身份代替；此为第七批代码优先项。各子集与停止边界、原生待验见主线计划第六批。
+
+## 2026-11-06：过滤聚合查询的候选来源恢复（第五批）
+
+单表、显式表头、单 equals 条件、单 sum 指标和至多一个 groupBy，可从 query_table 真实桥生成可恢复结果。宿主将固定矩形或完整 UsedRange 的同一候选矩阵交给既有查询器并签收据，覆盖未命中行；复用第四批完整读取及稳定身份闸门，固定矩形新增 fixed-range 证据。查询结果绑定实际 operationId、原请求 SHA-256 与结果指纹，经本机结果登记和原白名单编译器产生计划。
+
+CalculatedResultEvidence v3 关联查询绑定和全部候选来源，复用 Office 账本、WPS v4 及恢复包，不新增执行权机制。重开按原候选读取语义核对，不重算替换旧结果；来源改变即使总额和输出不变也停止。截断/不完整、无历史候选、无稳定身份不开放精确续写。授权、目标手改、确认/放弃和副本生命周期保持；其他查询子集和文件夹恢复能力不扩展。分端证据、限制与计数见主线计划第五批。
+
+## 2026-11-06：整表计算输入的完整边界收据
+
+当前工作簿 `prepare_python_data` 的 range="used" 在两端读取完整 Worksheet UsedRange 矩形，包含表头、空白与格式尾部，不是 ListObject 数据区或非空行集合；显式 A1 范围仍保留原依赖语义。共享 wholeSheetInput 判定完整矩阵、稳定身份、两次完整读取及最终边界一致；Excel/WPS 适配器按本端 API 实读，无稳定身份、超限或不完整则停止，不截断签发收据。
+
+读取时的 readEvidence 随实际 Python 输入句柄贯穿 scope、协调器、结果计划和持久恢复包，CalculatedResultEvidence v2 关联读取类型、历史边界/身份、内容指纹、结果与输出。重开和首次写入前均按同一读取语义复核，新增/删除行即使旧矩形内容不变也停止；不从重开现场补造旧任务证据。WPS 复用 v4 恢复上下文，Excel 复用原账本；旧矩形 v1 不迁移扩大依赖。全表读取受现有恢复格数限额约束，WPS 另受 wpsRead 限额约束。
+
+只开放来源/目标分离的白名单值结果；query_table 混合依赖和结构化表语义未扩展，文件夹模式恢复未变。无稳定 SId 的 WPS 形状不支持；原生身份/UsedRange 行为待集中实机验收，不能用替身通过宣称已验。详情与计数见主线计划第四批。
+
+## 2026-11-06：显式输入区域的计算结果持久恢复
+
+计算来源收据贯穿 python_datasets → python_coordinator → local_results → result_plan → 两端正常面板。仅可信协调器按实际送入隔离执行器的句柄产生区域/归一值指纹，宿主与 prepare_python_data 实读收据再次核实，禁止用重开时读数补造历史基线。AnalysisPlan.calculatedResultEvidence 绑定输入、结果引用和完整输出指纹；计算输出按行分块，上限由 taskRecovery.calculatedResultMaxActions 控制，仍只产生白名单 writeValues。
+
+Excel 在登记前捕获全部待写目标指纹，与原账本计划、已写前缀检查点一起恢复。首次执行保留来源锚点核对；经完整计算证据核对的后缀避免用包含自身目标写入的整组授权指纹。WPS v4 上下文只含元数据，完整输出与原目标内容仍存本机恢复包；旧 v1/v2/v3 不变。输入数值按 IEEE-754 编码，显示归一与原 prepare 使用同一语义；缺材料、来源/授权/目标变化均停，核对和补记只读。原执行 ID、CAS、租约、完整审阅/放弃边界不变。
+
+范围仅为输入依赖可证明完整的显式矩形、来源与目标分离、互不重叠的值输出；整表 query_table、混合读取及旧任务缺来源收据仍不开放精确计算续写。文件夹模式沿用既有执行/恢复实现，不因本批当前工作簿路径获得新续写能力。两端原生均待集中验收，详见主线计划第三批。
+
+## 2026-11-06：WPS 单格数字格式应用检查点恢复
+
+纯 setNumberFormat、单格且互不重叠的计划可使用 WpsResumeContext v3。descriptor 仅增加内容 v2 指纹，原值/公式与原数字格式留在本机恢复包；期望 f1 指纹来自计划，实际回读独立记录。重开沿原任务发现、水合、只读核对、回执补记和 CAS/租约后缀链，完整审阅/放弃覆盖中断前后的三步。歧义、内容变化或材料不足停止，不由新上下文放行无来源计算结果，其他格式/结构不扩展。实现与证据见主线计划第二批。
+
 ## 2026-11-06：macOS 安装时登记 Excel/WPS
 
 macOS 安装包包含双端生产前端，冻结 runtime 绑定 Excel HTTPS 3000 与配置中的 WPS 首选 HTTP 端口，后端仍为 8765；不扩大来源白名单。新增安装器专用 --register-wps / --unregister-wps 命令，在桌面用户的 WPS jsaddons 配置中按 name=excel-bro-wps/type=et 合并或移除本插件，保留其他插件与备份；不读写工作簿、不调用模型。SDK CLI 必须随包携带并通过冻结自检；Mac 宿主 API 能力差异不由安装成功推断已支持。Windows 安装器保持原范围，原生双宿主显示待 Mac 实机验收。
@@ -3342,3 +3382,48 @@ Excel 在首次写入前按各目标表捕获动作矩形，间隙保持空白�
 展示副本清理失败按**真实副本身份**去重（`ResultReview.copyCleanup`，身份来自 `copyIdentity` 适配器或「执行身份 + 登记键」），绝不按错误文本判定同一份副本；同一份副本被多个收尾入口重复触发只更新同一份清单。业务结论与收尾结论分开陈述：`copyCleanup` 非空只表示展示副本未关闭，不表示恢复失败；跨多次 confirm / retryDecision / settleExternally / discard 持久保留，真关掉后才清。本轮未改授权范围、执行顺序、执行次数与恢复判据。
 
 高度不够时**让位的是常驻摘要**：`.composer-dock` 是 `flex: 0 0 auto`（工具栏与输入框永不被压），`.composer-pending` 是 `flex: 0 1 auto` 且详情自己滚。`.chat-shell .composer` 只加 `display: flex; flex-direction: column`，**不许写 `min-height: 0`** —— 允许底部容器缩到内容以下时，审阅/恢复面板的动作行会画到容器外（320x640 实测 `bottom=728 > 640`），这正是"按钮看不见"的成因，不是修 CSS 的问题而是布局让位方向错了。
+
+## 2026-11-06：恢复目标工作表的历史身份
+
+共享 `targetWorksheetIdentity.ts` 管理 TargetWorksheetEvidence v1 和明确的错误类型；该证据属于写入目标，不能由来源收据、比对副本或删表归档替代。Excel 登记前采集 Worksheet.id，WPS 准备时采集 SId；与原工作簿、本次执行、原授权及动作集合共同进入既有账本/恢复包。TS/Python 同步合同，无新数据库迁移、隐藏工作簿标记或白名单动作。
+
+所有目标先过元数据预检，之后才读格/补记/后缀/放弃；异步认领及动作回调之后再检查。Excel 实际对象使用历史 ID 定位，WPS 通过 SId 重新解析索引。确认与撤销的共用判据同样核身份，新建表的恢复记录保留实际 ID。旧材料缺身份只能查看/停止，不按当前表补 ID。纯删表使用完整 Delete 回执与归档证明，已删表不套现存 ID 条件，同名占位仍禁止覆盖。
+
+Mac Worksheet.id 存在微软明确记录的删后复用行为，本批不能提供同等持久恢复保证，相关身份闸明确停止。WPS 缺 SId 停止，不退回 CodeName/动态 Id/对象引用。宿主保存、关闭、重开及删后不复用均为独立实机门槛；当前证据是替身自动化。范围和最小验收清单见主线计划第七批。
+
+## 2026-11-07：明确地址的跨表静态值复制
+
+当前工作簿模式新增query_table(readSemantics=cells)的明确矩形值读取，要求单个授权来源、hasHeaders=false、无表格变换并完整读取。与普通rows表格投影区分：首格即数据，不附加工作表列。沿实际工具收据记录来源身份/固定范围/矩阵指纹；submit_result_plan(writeLayout=cells,includeHeader=false)消费同次可信结果ref，一次生成按地址顺序的单格writeValues动作。TS/Python合同同步；range布局保持兼容。新分支要求来源与目标不同表，超过恢复动作上限或缺历史材料拒绝，不扩大白名单。
+
+模型只收到引用/必要结构，显式常量仍走已有字面值工具；来自工作簿的值不能冒充用户常量。结构化source_values澄清不是用户决策，应先本地读取；真正缺目标/映射/业务决策仍可澄清。读取失败/授权缺失明确说明。复用既有持久来源和目标身份、执行权、只读补记、后缀执行与整次放弃；不变更确认或副本生命周期。范围及证据分级见[CELL_VALUE_COPY_FIX_2026-11-07.md](CELL_VALUE_COPY_FIX_2026-11-07.md)。
+
+
+## 2026-11-07：原任务内静态复制接续
+
+当前工作簿固定区域 cells 工具读取与编译器持久生成 cellCopy；原任务/消息 taskOrigin 和稳定身份随登记保存。共享层差分编译、全目标 copyTargets 保护；Excel/WPS 通过 POST /api/{office|wps}/executions/{id}/continue-copy 原子关联唯一后继，原执行事实不改且拒绝继续认领。账本 schema 15 增加父子链接及 WPS 私有恢复材料列，交接响应重试不给第二份执行权。POST /api/{host}/executions/{id}/restore-copy 独立认领恢复，不推进正向游标；实际恢复后才记录处置。WPS 材料仍受原有显式已恢复回收规则，无 A2 自动删除。协议同步 contracts.ts/models.py；无需新增环境变量，原有 EXCEL_BRO_CONFIG_DIR / CLAUDE_AGENT_SDK_STATE_DIR 用于独立验收隔离。
+
+后继审阅只承诺「撤销本次更新」而非整任务回滚。旧任务没有真实逐格映射时不补造；复杂动作、多目标表、二次差分后继重规划不开放。本批边界、启动/测试日志和原生待验见 docs/TASK_COPY_CONTINUATION_2026-11-07.md；候选和隔离验收启动说明位于 outputs/a1-native-run-20261107-task-continuation/HANDOFF.md。修改后端协议需在用户原终端切换前后端，不能只刷新窗格或只看端口连通。
+
+
+## 2026-11-07：澄清中断操作归属输入区
+
+WPS 的合法 TaskResumeRecord 进入现有事项选择，消息只留原问题与状态，原输入位置由共享 TaskResumeComposer 接管。原题尚未回答时，显式核实范围后恢复原消息的回答模式，不自动规划或提交；原题已回答时沿既有回调重新读取。Excel 保留历史原题并将其重复操作集中输入区，打开范围选择器不再隐式取消任务。恢复原因/写入状态使用结构化记录，原始读取失败说明保留，开发诊断仍独立。授权、执行、恢复点及公共协议未变；详情与验证见 [修复记录](CLARIFICATION_RECOVERY_COMPOSER_FIX_2026-11-07.md)。双端原生待验，来源读取故障独立跟踪。
+
+
+## 2026-11-08：读取身份证据能力停止
+
+Excel/WPS恢复来源读取新增共享WholeInputIdentityUnavailable，经本机桥固定码identity_unavailable和AnswerResponse.stopReason同名值传递；TypeScript/Python合同同步。SDK规划在首次已确认缺身份后停止工具派发和澄清/计划提交，保存失败工具码但不新增材料清理。最终失败前中断的检查点由服务端PLANNING_HOST_IDENTITY_UNAVAILABLE闸门拒绝继续。暂时读取失败仍沿原host_unavailable重试。不得以名称/索引/CodeName等代替持久身份。需后端和双端前端同候选加载；不迁移旧记录、不操作日常簿或账本、不另启8765。当前WPS原生缺SId的能力仍阻断，详见docs/WPS_INPUT_IDENTITY_CAPABILITY_2026-11-08.md。
+
+
+## 2026-11-09：明确来源的只读授权接续
+
+当前工作簿的 tool_request/read_only 可携带服务端派生的 sourceAuthorization。所需表来自结构化 sheets/qualified range，目录名称只是元数据，不构成授权；模型不能自行声明授权。TurnRegistry 区分 awaiting_authorization / awaiting_tool。Excel/WPS 共用选表任务状态、身份与区域规则和输入区组件，实际宿主核验留在适配层。
+
+此分支调用真实选表器，但勾选为草稿，正式「确认并继续查询」才提交既有授权并接回原 turn；不新增用户消息。查询桥保留原目标与参数，授权多表不自动读取多表；缺来源、换簿、替表不读取。普通写入、持久恢复和文件夹模式不因此扩权。重载若失去历史会话身份证据则停止，不用当前对象补造。WPS 对象身份必须正向可核实，L1 缺持久 SId 的宿主限制不变。实现和证据见 [来源授权接续](SOURCE_AUTHORIZATION_CONTINUATION_2026-11-09.md)。
+
+
+## 2026-11-09：WPS SP1 实机包装引用与事件实验准备
+
+SP1 用户复制的原生报告已归档：工作簿/表引用重复取得为 false，元数据一致，SId/CodeName 不可用，strict identity=unknown；不是用户换簿/替表的证据。原 S2/L1 保留，Excel S2 通过证据不变。新 DEV 事件探针只记录 SheetBeforeDelete、WorkbookBeforeClose、WorkbookNewSheet、WorkbookOpen、确认停点和刷新失效时间线，不读取区域、不提交选表或接续。注册返回与无事件均不构成授权依据，连续性仍 unverified；关闭取消也保守使旧选择失效。
+
+独立运行目录 outputs/a1-native-run-20261109-wps-session-events，验收顺序见 docs/WPS_READONLY_SESSION_EVENTS_2026-11-09.md。先取得12.1.0.29158/xlsx正常加载项的实际事件顺序，再决定生产接入或本次确认内完成读取的路径。当前会话只读接续/替代表保护均未通过，跨重开恢复不开放，A1未放行，A2仅设计。电脑控制初始化超时及kernel41560/helper_unknown_error已记录，没有GUI操作。

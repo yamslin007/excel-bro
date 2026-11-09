@@ -122,7 +122,6 @@ export async function markExcelResult(plan: AnalysisPlan, identity: string): Pro
 export async function clearExcelResultMarks(marks: ExcelResultMarks): Promise<void> {
   if (currentOfficeWorkbookIdentity() !== marks.identity) throw new Error('请返回本次执行的工作簿，再清除审阅标记。');
   await Excel.run(async context => {
-    const removals = new Map<string, Excel.ConditionalFormat>();
     const inRecordedRange = async (entry: ExcelResultMarks['entries'][number]) => {
       const rules = context.workbook.worksheets.getItem(entry.sheet).getRange(entry.range).conditionalFormats;
       rules.load('items/id,items/type'); await context.sync();
@@ -130,7 +129,7 @@ export async function clearExcelResultMarks(marks: ExcelResultMarks): Promise<vo
       await context.sync();
       return rules.items;
     };
-    for (const entry of marks.entries) {
+    const ownedRule = async (entry: ExcelResultMarks['entries'][number]) => {
       const rules = await inRecordedRange(entry);
       let rule = rules.find(item => item.id === entry.id);
       if (!rule) {
@@ -141,15 +140,23 @@ export async function clearExcelResultMarks(marks: ExcelResultMarks): Promise<vo
         const matches = rules.filter(item => item.type === 'Custom' && item.custom.rule.formula === marks.formula);
         if (matches.length > 1) throw new Error('审阅标记归属不唯一，保留规则等待核对。');
         rule = matches[0];
-        if (!rule) continue;
+        if (!rule) return undefined;
       }
       if (rule.type !== 'Custom' || rule.custom.rule.formula !== marks.formula)
         throw new Error('审阅标记已被修改，未删除该规则。');
-      removals.set(`${entry.sheet}\u0000${rule.id}`, rule);
+      return rule;
+    };
+    // Validate every recorded scope before removing any rule. A rule ID or
+    // loaded proxy from one range must not collapse a handle in another range.
+    for (const entry of marks.entries) await ownedRule(entry);
+    // Deletion may change collection indexes/handles. Resolve each range again
+    // after the preceding deletion is synced, including overlapping scopes.
+    for (const entry of marks.entries) {
+      if (currentOfficeWorkbookIdentity() !== marks.identity) throw new Error('标记目标工作簿已变化。');
+      const rule = await ownedRule(entry);
+      if (currentOfficeWorkbookIdentity() !== marks.identity) throw new Error('标记目标工作簿已变化。');
+      if (rule) { rule.delete(); await context.sync(); }
     }
-    if (currentOfficeWorkbookIdentity() !== marks.identity) throw new Error('标记目标工作簿已变化。');
-    removals.forEach(rule => rule.delete());
-    await context.sync();
     for (const entry of marks.entries) {
       if (currentOfficeWorkbookIdentity() !== marks.identity) throw new Error('标记目标工作簿已变化。');
       const remaining = await inRecordedRange(entry);

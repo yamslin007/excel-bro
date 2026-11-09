@@ -47,6 +47,8 @@ const fixtures = vi.hoisted(() => ({
 
 vi.mock("./api", async (importOriginal) => ({
   ...await importOriginal<typeof import("./api")>(),
+  // This fixture has no historical worksheet deletion tasks.
+  listWorksheetCheckpoints: vi.fn(async () => []),
   checkHealth: vi.fn(async () => ({ status: "ok", modelConfigured: true })),
   listModels: vi.fn(async () => ({ defaultModelId: "model-1", models: [{ id: "model-1", label: "模型", modelId: "test-model", baseUrl: "http://localhost", supportsVision: true, available: true }] })),
   getModelSettings: vi.fn(async () => ({ connectionCount: 1 })),

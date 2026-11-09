@@ -57,6 +57,10 @@ export type WpsInspectionOutcome = "completed" | "not_started" | "conflict" | "u
  * 里**唯一一处**返回点 —— 加码时不要复用"看起来差不多"的码，否则现场又分不开。
  */
 export type WpsRecoveryDiagnosticCode =
+  | `target_identity_${"missing"|"unreadable"|"replaced"|"renamed"|"binding"|"authorization"}`
+  | "calculated_source_changed"
+  | "calculated_source_unverifiable"
+  | "calculated_target_indistinguishable"
   /** 面板还没拿到服务端状态，谈不上核验现场。 */
   | "state_missing"
   /** 本次核验拿到的已选表是**空集**（授权范围还没恢复到可核验的状态）。 */
@@ -101,6 +105,8 @@ export type WpsRecoveryDiagnosticCode =
   | "format_fields_unrecognized"
   /** 格式快照不完整（有格读不到）。 */
   | "format_snapshot_incomplete"
+  | "format_evidence_indistinguishable"
+  | "number_format_recovery_missing"
   /** `Value2` / `Formula` 读回 `undefined`。 */
   | "value_read_undefined"
   /** 读回的形状不是登记的矩阵形状。 */
@@ -276,6 +282,8 @@ export function wpsRecoveryDiagnosticReport(limit = 12): string {
 
 export type WpsInspectionResult = {
   outcome: WpsInspectionOutcome;
+  /** Target readback for a reconciled number-format action. Excluded from diagnostics. */
+  observedAfterFingerprint?: string;
   /** `unknown` / `conflict` 的原因；`completed` / `not_started` 也可能带（无需码时为 undefined）。 */
   code?: WpsRecoveryDiagnosticCode;
   /** 断在哪一步。异常被吞掉时这是唯一能说明位置的信息。 */

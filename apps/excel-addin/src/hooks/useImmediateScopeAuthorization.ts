@@ -4,6 +4,8 @@ import { useEffect, useRef, useState } from "react";
  * catalog refreshes and restored UI state cannot grant access by themselves. */
 export function useImmediateScopeAuthorization(options: {
   ready: boolean;
+  /** A task-specific selection is a draft until its explicit footer confirmation. */
+  explicitOnly?: boolean;
   apply: (isCurrent: () => boolean) => Promise<boolean>;
 }) {
   const live = useRef(options); live.current = options;
@@ -16,6 +18,7 @@ export function useImmediateScopeAuthorization(options: {
   const [revision, setRevision] = useState(0);
   useEffect(() => { mounted.current = true; return () => { mounted.current = false; }; }, []);
   const request = (afterApplied?: () => void) => {
+    if (live.current.explicitOnly && !afterApplied) return;
     generation.current++;
     onApplied.current = afterApplied;
     setRevision((value) => value + 1);

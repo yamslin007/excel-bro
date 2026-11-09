@@ -1,4 +1,5 @@
 import { targetScopeLabel, type AuthorizedTarget, type TargetNoticeReason } from "@excel-bro/core/authorizedTarget";
+import { targetScopeNoticeView } from "@excel-bro/core/targetScopeNotice";
 
 /**
  * 输入框上方的范围提示（**只是状态**，不改授权）。
@@ -21,22 +22,17 @@ export function TargetScopeNotice({ notice, error, busy, onOpenScope, onRecheck,
 }) {
   const unknown = notice.reason === "unavailable";
   const confirmation = notice.reason === "confirmation_required";
-  const title = unknown ? "暂时无法核实当前目标" : confirmation
-    ? "请确认本次使用的数据范围" : notice.reason === "file_changed" ? "当前文件与已授权文件不同" : "工作表范围发生变化";
+  const view = targetScopeNoticeView(notice);
   /** 要确认的份数：确认的是**已提交的那份范围**，不是草稿。 */
   const count = (notice.current ?? notice.bound).selected.length;
   return <section className="target-scope-notice" role="status" aria-label="数据范围提示">
-    <strong>{title}</strong>
+    <strong>{view.title}</strong>
     {unknown && <span>不代表文件已变化。</span>}
     {confirmation && restoredScope && <span>
       窗格已重新加载，请确认继续使用已选的 {count} 张工作表。
     </span>}
     {confirmation && <small>工作表勾选没有变动；确认的就是当前这份范围，不需要取消勾选再勾回。</small>}
-    <span>{unknown
-      ? "已保留勾选范围，需求与回答仍保留。重新检查通过后沿用原授权；核实前保持暂停，尚未写入。"
-      : confirmation
-        ? "确认后按原授权继续这一次；同一会话内范围未变时不再重复询问。确认前保持暂停，需求与回答仍保留，尚未写入。"
-        : "请在数据范围中检查并确认；确认前保持暂停，需求与回答仍保留，尚未写入。"}</span>
+    <span>{view.detail}</span>
     {(notice.reason === "file_changed" || notice.reason === "scope_changed") && <small>
       原范围：{targetScopeLabel(notice.bound)}；当前：{notice.current ? targetScopeLabel(notice.current) : "暂不可读取"}
     </small>}

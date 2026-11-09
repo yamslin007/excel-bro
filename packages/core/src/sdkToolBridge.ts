@@ -15,8 +15,11 @@
 
 export type BridgeHostId = "excel-office" | "wps-et" | "folder";
 export type BridgeToolName = "query_table" | "prepare_python_data";
+export type BridgePlanningGoal = "read_only" | "write_preview";
 
 export interface SdkBridgeBinding {
+  /** Pinned from the server's registered task, never tool arguments. Legacy absence stays strict. */
+  planningGoal?: BridgePlanningGoal | null;
   taskId: string;
   hostId: BridgeHostId;
   workbookName: string;
@@ -43,6 +46,8 @@ export interface BridgeToolPointer {
 }
 
 export interface PendingBridgeCall {
+  /** Assigned by the backend session's immutable PlanRequest binding. */
+  planningGoal?: BridgePlanningGoal | null;
   operationId: string;
   tool: BridgeToolName;
   arguments: unknown;
@@ -173,6 +178,7 @@ export function assertBridgePollResponse(value: unknown): asserts value is Bridg
       !isBridgeToolName(call.tool) ||
       typeof call.requestFingerprint !== "string" ||
       !FINGERPRINT.test(call.requestFingerprint)
+      || (call.planningGoal != null && call.planningGoal !== "read_only" && call.planningGoal !== "write_preview")
     ) {
       throw new Error("桥轮询返回了无效的待执行调用");
     }
@@ -185,11 +191,17 @@ export function applyBridgePollResponse(
   response: BridgePollResponse
 ): SdkBridgeState {
   assertBridgePollResponse(response);
+  const goals = new Set(response.calls.map(call => call.planningGoal ?? null));
+  if (goals.size > 1 || (state.binding?.planningGoal != null && response.calls.some(call => call.planningGoal !== state.binding!.planningGoal))) {
+    throw new Error("桥调用用途与已绑定任务不一致，未读取数据");
+  }
+  const goal = response.calls[0]?.planningGoal;
   const pending = response.calls.filter(
     (call) => state.delivered[call.operationId] === undefined
   );
   return {
     ...state,
+    binding: state.binding && goal != null ? {...state.binding, planningGoal: goal} : state.binding,
     generation: response.generation,
     pending,
     pollRequested: false,
@@ -434,7 +446,7 @@ export async function serviceBridgeOnce(
   options: { isStale?: () => boolean } = {}
 ): Promise<BridgeServiceResult> {
   const isStale = options.isStale ?? (() => false);
-  const binding = state.binding;
+  let binding = state.binding;
   if (binding === null || state.cancelled) {
     return { state, polled: false, executed: 0, outcomes: [] };
   }
@@ -448,6 +460,7 @@ export async function serviceBridgeOnce(
       return { state, polled: true, executed: 0, outcomes: [], stale: true };
     }
     next = applyBridgePollResponse(next, response);
+    binding = next.binding!;
     polled = true;
   }
 

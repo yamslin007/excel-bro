@@ -1,4 +1,8 @@
+import {assertOfficeTargetWorksheets, captureOfficeTargetWorksheets, officeRecoveryTargetEvidence} from "./officeTargetWorksheetIdentity";
+import { CALCULATED_TARGET_AMBIGUOUS, calculatedEvidenceIssue, calculatedInputFingerprint, verifyCalculatedSources, CALCULATED_EVIDENCE_MISSING } from "@excel-bro/core/calculatedResultEvidence";
+import { executePreparePythonData } from "./dataTools";
 import { isTrustedLiteralPlan } from "@excel-bro/core/literalPlanOrigin";
+import { classifyInFlightEvidence, FORMAT_EVIDENCE_AMBIGUOUS_MESSAGE } from "@excel-bro/core/inFlightEvidence";
 import {
   formulaSheetReferences,
   formulaSourceEvidenceRequirement,
@@ -2978,7 +2982,8 @@ export async function executeAction(
   collector: ActionUndoCollector,
   allowedExternalFiles?: ReadonlySet<string>,
   signal?: AbortSignal,
-  onProgress?: (update: ActionProgressUpdate) => void
+  onProgress?: (update: ActionProgressUpdate) => void,
+  targetIdentity?: {evidence: NonNullable<AnalysisPlan["targetWorksheetEvidence"]>; workbookIdentity: string; authorizedNames: readonly string[]}
 ): Promise<VerificationCriterion[] | void> {
   if (action.type === "deleteWorksheet") {
     const existing = context.workbook.worksheets.getItemOrNullObject(action.sheet);
@@ -3383,7 +3388,16 @@ export async function executeAction(
     return [{ type: "worksheetExists", sheet: action.sheet }];
   }
 
-  const sheet = await getOrCreateWorksheet(context, action.sheet);
+  const sheet = targetIdentity
+    ? context.workbook.worksheets.getItem(targetIdentity.evidence.targets.find(t=>t.name===action.sheet)!.id)
+    : await getOrCreateWorksheet(context, action.sheet);
+  if(targetIdentity) {
+    await assertOfficeTargetWorksheets(context,targetIdentity.evidence,currentOfficeWorkbookIdentity() ?? "",
+      targetIdentity.evidence.targets.map(t=>t.name),targetIdentity.authorizedNames);
+    sheet.load("id,name"); await context.sync();
+    const expected=targetIdentity.evidence.targets.find(t=>t.name===action.sheet)!;
+    if(sheet.id!==expected.id || sheet.name!==expected.name) throw new Error("实际写入目标身份已变化，未执行本动作。");
+  }
 
   switch (action.type) {
     case "createWorksheet":
@@ -4860,7 +4874,8 @@ async function collectChangeReviews(
 async function captureUndoRange(
   context: Excel.RequestContext,
   action: ExcelAction,
-  actionIndex: number
+  actionIndex: number,
+  targetId?: string
 ): Promise<{
   snapshot: ExecutionUndoSnapshot["ranges"][number] | null;
   /** 写前显示值；null 表示区域过大未采集。与 snapshot 分开，避免把矩阵塞进持久化快照。 */
@@ -4868,9 +4883,10 @@ async function captureUndoRange(
 }> {
   const address = recoverableActionRange(action);
   if (!address) return { snapshot: null, beforeValues: null };
-  const sheet = context.workbook.worksheets.getItemOrNullObject(action.sheet);
-  sheet.load("isNullObject");
+  const sheet = context.workbook.worksheets.getItemOrNullObject(targetId ?? action.sheet);
+  sheet.load("isNullObject,id,name");
   await context.sync();
+  if(targetId && (sheet.isNullObject || sheet.id!==targetId || sheet.name!==action.sheet)) throw new Error("实际写前目标身份已变化，未读取目标单元格。");
   if (sheet.isNullObject) return { snapshot: null, beforeValues: null };
   const range = sheet.getRange(address);
   // values 只在双栏对照里用（展示"修改前"到底是什么值），
@@ -4964,6 +4980,7 @@ async function captureUndoRange(
   return {
     snapshot: {
       actionIndex,
+      sheetId: sheet.id,
       sheet: action.sheet,
       range: address,
       formulas: range.formulas.map((row) => row.map(normalizeValue)),
@@ -5317,7 +5334,62 @@ export interface OfficeRecoverySupport {
   sourceEvidenceSheets?: string[];
 }
 
+const officeCalculatedTargetFingerprint = (values: CellValue[][]) => calculatedInputFingerprint(values.map(row=>row.map(normalizeValue)));
+
+export async function captureOfficeCalculatedTargets(plan: AnalysisPlan, authorized: readonly string[]): Promise<AnalysisPlan> {
+  await assertOfficeCalculatedSources(plan,authorized);
+  return Excel.run(async context=>{
+    const targets=[];
+    for(const action of plan.actions) {
+      if(!authorized.includes(action.sheet) || action.type!=="writeValues") throw new Error(CALCULATED_EVIDENCE_MISSING);
+      const range=context.workbook.worksheets.getItem(action.sheet).getRange(action.range);
+      range.load("formulas"); await context.sync();
+      targets.push({sheetName:action.sheet,range:action.range,valueFingerprint:officeCalculatedTargetFingerprint(range.formulas)});
+    }
+    return {...plan,calculatedResultEvidence:{...plan.calculatedResultEvidence!,targets}};
+  });
+}
+
+export async function assertOfficeCalculatedTargets(plan: AnalysisPlan, authorized: readonly string[], completed: number, inFlight: number | null = null): Promise<void> {
+  if(!plan.calculatedResultEvidence) return;
+  const targets=plan.calculatedResultEvidence.targets;
+  if(!targets || targets.length!==plan.actions.length) throw new Error("缺少计算任务待写目标的原始证据，不能继续旧任务。");
+  await Excel.run(async context=>{
+    for(const target of plan.calculatedResultEvidence!.copyTargets ?? []) {
+      if(!authorized.includes(target.sheetName))throw new Error("原目标不在当前授权中。");
+      const id=plan.targetWorksheetEvidence?.targets.find(t=>t.name===target.sheetName)?.id;
+      if(!id)throw new Error("原目标缺少稳定身份。");
+      const range=context.workbook.worksheets.getItem(id).getRange(target.range);
+      range.load("formulas");await context.sync();
+      const actionIndex=plan.actions.findIndex(a=>a.sheet===target.sheetName && recoverableActionRange(a)===target.range);
+      const a=plan.actions[actionIndex];
+      const expected=actionIndex>=0 && actionIndex<completed && a.type==="writeValues" ? officeCalculatedTargetFingerprint(a.values) : target.valueFingerprint;
+      if(officeCalculatedTargetFingerprint(range.formulas)!==expected && !(actionIndex===inFlight && a.type==="writeValues" && officeCalculatedTargetFingerprint(range.formulas)===officeCalculatedTargetFingerprint(a.values)))throw new Error(`原目标「${target.sheetName}!${target.range}」已改变，未继续写入。`);
+    }
+    for(const [i,action] of plan.actions.entries()) {
+      const target=targets[i];
+      if(action.type!=="writeValues" || !authorized.includes(action.sheet) || target.sheetName!==action.sheet || target.range!==action.range)
+        throw new Error(CALCULATED_EVIDENCE_MISSING);
+      const range=context.workbook.worksheets.getItem(action.sheet).getRange(action.range);
+      range.load("formulas"); await context.sync();
+      const current=officeCalculatedTargetFingerprint(range.formulas), after=officeCalculatedTargetFingerprint(action.values);
+      const matches=i===inFlight ? current===target.valueFingerprint || current===after : current===(i<completed?after:target.valueFingerprint);
+      if(!matches) throw new Error("计算结果的已写或待写目标已被修改，已停止续写并保留现场。");
+    }
+  });
+}
+
+export async function assertOfficeCalculatedSources(plan: AnalysisPlan, authorized: readonly string[]): Promise<void> {
+  if (!plan.localResultRef && !plan.calculatedResultEvidence) return;
+  if (!plan.calculatedResultEvidence) throw new Error(CALCULATED_EVIDENCE_MISSING);
+  await verifyCalculatedSources(plan, authorized, sources => executePreparePythonData(sources, [...authorized]));
+}
+
 export function officeRecoverySupport(plan: AnalysisPlan): OfficeRecoverySupport {
+  if (plan.localResultRef || plan.calculatedResultEvidence) {
+    const reason = calculatedEvidenceIssue(plan);
+    if (reason) return {supported:false,reason};
+  }
   /*
    * 读写重叠只看**实际来源依赖**，不看指纹覆盖范围。
    *
@@ -5547,10 +5619,17 @@ export function classifyOfficeActionState(
           closeEnoughObserved(observed.columnWidth, action.columnWidth));
       break;
     case "setNumberFormat":
-      matchesExpected = observed.numberFormat.every((row) =>
-        row.every((value) => value === action.formatCode)
+      // A number-format-only action cannot explain changed cell contents or
+      // other fingerprinted attributes. Check shape, and distinguish a no-op
+      // from an action whose completion can actually be proved.
+      return classifyInFlightEvidence(
+        observedRangeFingerprint(observed) === undoRangeBeforeFingerprint(before),
+        observed.numberFormat.length === before.numberFormat.length &&
+          observed.numberFormat.length > 0 && observed.numberFormat.every((row, i) =>
+            row.length > 0 && row.length === before.numberFormat[i]?.length &&
+            row.every(value => value === action.formatCode)) &&
+          observedRangeFingerprint({...observed, numberFormat: before.numberFormat}) === undoRangeBeforeFingerprint(before)
       );
-      break;
     default:
       return "unknown";
   }
@@ -5579,6 +5658,7 @@ export function appendOfficeRangeCheckpoint(input: {
     planId: input.plan.id,
     executionId: input.operationId,
     workbookIdentity: input.workbookIdentity,
+    targetWorksheetEvidence: input.plan.targetWorksheetEvidence,
     capturedAt: new Date().toISOString(),
     coverage:
       completedActionCount === input.plan.actions.length ? "full" : "partial",
@@ -5600,16 +5680,26 @@ export async function reconcileOfficeRangeAction(input: {
   actionIndex: number;
   before: ExecutionUndoSnapshot["ranges"][number];
   previous?: ExecutionUndoSnapshot | null;
+  authorizedSheetNames?: readonly string[];
+  /** Read-only classification for disposal; never authorizes receipt backfill/resume. */
+  purpose?: "inspect-written";
 }): Promise<{
   outcome: OfficeActionReconciliationOutcome;
   checkpoint?: ExecutionUndoSnapshot;
+  detail?: string;
 }> {
+  const targetEvidence=officeRecoveryTargetEvidence({plan:input.plan,workbookIdentity:input.workbookIdentity,operationId:input.operationId,checkpoint:input.previous,beforeSnapshot:input.before});
+  await Excel.run(context => assertOfficeTargetWorksheets(context, targetEvidence, input.workbookIdentity, input.plan.actions.map(a=>a.sheet), input.authorizedSheetNames ?? []));
+  input={...input,plan:{...input.plan,targetWorksheetEvidence:targetEvidence}};
   const currentIdentity = currentOfficeWorkbookIdentity();
   if (!currentIdentity || currentIdentity !== input.workbookIdentity) {
     throw new Error("当前工作簿与断点记录不一致，已停止自动续跑。");
   }
+  if(input.plan.localResultRef || input.plan.calculatedResultEvidence) {
+    const issue=calculatedEvidenceIssue(input.plan);if(issue)throw new Error(issue);
+  }
   const action = input.plan.actions[input.actionIndex];
-  if (!action || !officeRecoverySupport({ ...input.plan, actions: [action] }).supported) {
+  if (!action || !officeRecoverySupport(input.plan.calculatedResultEvidence ? input.plan : { ...input.plan, actions: [action] }).supported) {
     throw new Error("在途动作不在 Office 自动恢复白名单内。");
   }
   const address = recoverableActionRange(action);
@@ -5617,10 +5707,10 @@ export async function reconcileOfficeRangeAction(input: {
     throw new Error("在途动作的目标范围与写前快照不一致。");
   }
   return Excel.run(async (context) => {
-    const sheet = context.workbook.worksheets.getItemOrNullObject(action.sheet);
-    sheet.load("isNullObject");
+    const sheet = context.workbook.worksheets.getItemOrNullObject(targetEvidence!.targets.find(t=>t.name===action.sheet)!.id);
+    sheet.load("isNullObject,id,name");
     await context.sync();
-    if (sheet.isNullObject) return { outcome: "unknown" as const };
+    if (sheet.isNullObject || sheet.name!==action.sheet || sheet.id!==targetEvidence!.targets.find(t=>t.name===action.sheet)!.id) throw new Error("目标工作表身份已变化，未读取目标单元格。");
     const range = sheet.getRange(address);
     range.load(
       "formulas,numberFormat,format/fill/color,format/font/bold,format/font/color," +
@@ -5660,7 +5750,14 @@ export async function reconcileOfficeRangeAction(input: {
       )
     };
     const outcome = classifyOfficeActionState(action, input.before, observed);
-    if (outcome !== "applied") return { outcome };
+    if (input.plan.calculatedResultEvidence && action.type==="writeValues" && outcome==="applied" &&
+        sameMatrix(input.before.formulas.map(row=>row.map(normalizeValue)),action.values.map(row=>row.map(normalizeValue))))
+      return {outcome:"unknown" as const,detail:CALCULATED_TARGET_AMBIGUOUS};
+    if (outcome !== "applied") return { outcome,
+      ...(outcome === "unknown" && action.type === "setNumberFormat" &&
+        input.before.numberFormat.length > 0 && input.before.numberFormat.every(row => row.length > 0 && row.every(code => code === action.formatCode))
+        ? {detail: FORMAT_EVIDENCE_AMBIGUOUS_MESSAGE} : {})};
+    if(input.plan.calculatedResultEvidence && input.purpose !== "inspect-written") await assertOfficeCalculatedSources(input.plan,input.authorizedSheetNames ?? input.plan.sourceFingerprintSheets ?? []);
     return {
       outcome,
       checkpoint: appendOfficeRangeCheckpoint({
@@ -5676,14 +5773,14 @@ async function readCreatedWorksheetState(
   sheetName: string
 ): Promise<UndoCreatedWorksheetState | null> {
   const sheet = context.workbook.worksheets.getItemOrNullObject(sheetName);
-  sheet.load("isNullObject");
+  sheet.load("isNullObject,id");
   await context.sync();
   if (sheet.isNullObject) return null;
   const used = sheet.getUsedRangeOrNullObject(true);
   used.load("address,rowCount,columnCount,rowIndex,columnIndex,isNullObject");
   await context.sync();
   if (used.isNullObject) {
-    return { sheet: sheetName, postFingerprint: localStateFingerprint({ empty: true }) };
+    return { sheet: sheetName, sheetId:sheet.id, postFingerprint: localStateFingerprint({ empty: true }) };
   }
   if (used.rowCount * used.columnCount > UNDO_WORKSHEET_MAX_CELLS) {
     return { sheet: sheetName };
@@ -5700,6 +5797,7 @@ async function readCreatedWorksheetState(
   await context.sync();
   return {
     sheet: sheetName,
+    sheetId:sheet.id,
     postFingerprint: localStateFingerprint({
       address: used.address.split("!").pop() ?? used.address,
       formulas: range.formulas.map((row) => row.map(normalizeValue)),
@@ -5768,6 +5866,7 @@ async function buildExecutionUndoSnapshot(
   context: Excel.RequestContext,
   input: {
     planId: string;
+    targetWorksheetEvidence?: AnalysisPlan["targetWorksheetEvidence"];
     executionId: string;
     coverage: "full" | "partial";
     completedActionCount: number;
@@ -5814,6 +5913,9 @@ async function buildExecutionUndoSnapshot(
     planId: input.planId,
     executionId: input.executionId,
     workbookIdentity: currentOfficeWorkbookIdentity(),
+    targetWorksheetEvidence: input.targetWorksheetEvidence ?? (input.ranges.length && input.ranges.every(r=>r.sheetId)
+      ? {version:1,host:"excel",workbookIdentity:currentOfficeWorkbookIdentity() ?? "",
+        targets:[...new Map(input.ranges.map(r=>[r.sheet,{name:r.sheet,id:r.sheetId!}])).values()]} : undefined),
     capturedAt: new Date().toISOString(),
     coverage: input.coverage,
     completedActionCount: input.completedActionCount,
@@ -5908,7 +6010,7 @@ async function undoRangePostStateIssue(
   if (!saved.postFingerprint) {
     return { kind: "no_evidence", detail: "撤销数据缺少目标范围的执行后校验，已停止自动覆盖。" };
   }
-  const sheet = context.workbook.worksheets.getItemOrNullObject(saved.sheet);
+  const sheet = context.workbook.worksheets.getItemOrNullObject(saved.sheetId ?? saved.sheet);
   sheet.load("isNullObject");
   await context.sync();
   if (sheet.isNullObject) {
@@ -5952,9 +6054,10 @@ async function undoRangePostStateIssue(
  * 读不到就报 `unreadable`，**不**当作"没变"：读不到不等于没变。
  */
 export async function observeOfficeExecutionPostState(
-  snapshot: Pick<ExecutionUndoSnapshot, "ranges" | "postStateCoverage">
+  snapshot: Pick<ExecutionUndoSnapshot, "ranges" | "postStateCoverage"> & Partial<ExecutionUndoSnapshot>
 ): Promise<Array<{ actionIndex: number; state: "matched" | "changed" | "unreadable" }>> {
   return Excel.run(async (context) => {
+    await assertOfficeSnapshotTargets(context,snapshot);
     const observations: Array<{
       actionIndex: number;
       state: "matched" | "changed" | "unreadable";
@@ -5962,7 +6065,7 @@ export async function observeOfficeExecutionPostState(
     for (const saved of snapshot.ranges) {
       let state: "matched" | "changed" | "unreadable";
       try {
-        const issue = await undoRangePostStateIssue(context, saved);
+        const issue = await undoRangePostStateIssue(context, {...saved,sheetId:saved.sheetId ?? snapshot.targetWorksheetEvidence?.targets.find(t=>t.name===saved.sheet)?.id});
         state = !issue ? "matched" : issue.kind === "changed" || issue.kind === "sheet_missing"
           ? "changed"
           : "unreadable";
@@ -5975,10 +6078,29 @@ export async function observeOfficeExecutionPostState(
   });
 }
 
+async function assertOfficeSnapshotTargets(context:Excel.RequestContext,snapshot:Pick<ExecutionUndoSnapshot,"ranges"> & Partial<ExecutionUndoSnapshot>):Promise<void> {
+  if(snapshot.ranges.length) {
+    if(snapshot.targetWorksheetEvidence && snapshot.ranges.some(r=>r.sheetId &&
+      snapshot.targetWorksheetEvidence!.targets.find(t=>t.name===r.sheet)?.id!==r.sheetId))
+      throw new Error("恢复快照中的目标身份证据互相冲突，已保留现场。");
+    const evidence=snapshot.targetWorksheetEvidence ?? (snapshot.workbookIdentity && snapshot.ranges.every(r=>r.sheetId)
+      ? {version:1 as const,host:"excel" as const,workbookIdentity:snapshot.workbookIdentity,
+        targets:[...new Map(snapshot.ranges.map(r=>[r.sheet,{name:r.sheet,id:r.sheetId!}])).values()]} : undefined);
+    const names=[...new Set([...(evidence?.targets.map(t=>t.name)??[]),...snapshot.ranges.map(r=>r.sheet)])];
+    await assertOfficeTargetWorksheets(context,evidence,currentOfficeWorkbookIdentity() ?? "",names,names);
+  }
+  for(const name of snapshot.createdWorksheets ?? []) {
+    const id=snapshot.createdWorksheetStates?.find(s=>s.sheet===name)?.sheetId;
+    await assertOfficeTargetWorksheets(context,id && snapshot.workbookIdentity ? {version:1,host:"excel",workbookIdentity:snapshot.workbookIdentity,targets:[{name,id}]} : undefined,
+      currentOfficeWorkbookIdentity() ?? "",[name],[name]);
+  }
+}
+
 export async function assertUndoPostState(
   context: Excel.RequestContext,
   snapshot: ExecutionUndoSnapshot
 ): Promise<void> {
+  await assertOfficeSnapshotTargets(context,snapshot);
   if (snapshot.postStateCoverage !== "complete") {
     throw new Error(
       "这份撤销数据缺少完整的执行后状态校验，已停止自动覆盖；请先人工核对当前工作簿。"
@@ -5993,7 +6115,7 @@ export async function assertUndoPostState(
     throw new Error("当前已不是生成这份撤销数据的工作簿，已停止撤销。");
   }
   for (const saved of snapshot.ranges) {
-    const issue = await undoRangePostStateIssue(context, saved);
+    const issue = await undoRangePostStateIssue(context, {...saved,sheetId:saved.sheetId ?? snapshot.targetWorksheetEvidence?.targets.find(t=>t.name===saved.sheet)?.id});
     if (issue) throw new Error(issue.detail);
   }
 
@@ -6327,7 +6449,7 @@ export async function undoExecution(
     // 只改行高的动作不写值、不写格式；只改值的动作不写任何格式。
     for (const saved of [...snapshot.ranges].reverse()) {
       const range = context.workbook.worksheets
-        .getItem(saved.sheet)
+        .getItem(snapshot.targetWorksheetEvidence?.targets.find(t=>t.name===saved.sheet)?.id ?? saved.sheetId ?? saved.sheet)
         .getRange(saved.range);
       const scope = scopeOf(saved);
       if (scope.formulas) range.formulas = saved.formulas;
@@ -6382,12 +6504,16 @@ export async function undoExecution(
     }
     // 最后移除本次执行新建的工作表。
     for (const name of snapshot.createdWorksheets) {
-      const ws = context.workbook.worksheets.getItemOrNullObject(name);
+      const ws = context.workbook.worksheets.getItemOrNullObject(snapshot.createdWorksheetStates?.find(s=>s.sheet===name)?.sheetId ?? name);
       ws.load("isNullObject");
       await context.sync();
       if (!ws.isNullObject) ws.delete();
     }
     await context.sync();
+    await assertOfficeSnapshotTargets(context,{...snapshot,createdWorksheets:[],
+      ranges:snapshot.ranges.filter(r=>!snapshot.createdWorksheets.includes(r.sheet)),
+      targetWorksheetEvidence:snapshot.targetWorksheetEvidence ? {...snapshot.targetWorksheetEvidence,
+        targets:snapshot.targetWorksheetEvidence.targets.filter(t=>!snapshot.createdWorksheets.includes(t.name))} : undefined});
   });
 }
 
@@ -6415,6 +6541,7 @@ export interface ExecutePlanOptions {
    */
   recovery?: {
     startActionIndex: number;
+    isResume?: boolean;
     undoSnapshot?: ExecutionUndoSnapshot | null;
     onBeforeAction: (input: {
       actionIndex: number;
@@ -6450,6 +6577,13 @@ export async function executePlan(
   const operationId =
     options.operationId ?? `execution-${Date.now().toString(36)}`;
   const startActionIndex = options.recovery?.startActionIndex ?? 0;
+  if (officeRecoverySupport(plan).supported) {
+    if(!plan.targetWorksheetEvidence && options.recovery?.undoSnapshot)
+      plan={...plan,targetWorksheetEvidence:officeRecoveryTargetEvidence({plan,workbookIdentity:currentOfficeWorkbookIdentity() ?? "",operationId,checkpoint:options.recovery.undoSnapshot})};
+    if (!plan.targetWorksheetEvidence && !options.recovery?.isResume && startActionIndex === 0 && !options.recovery?.undoSnapshot)
+      plan = await captureOfficeTargetWorksheets(plan, currentOfficeWorkbookIdentity() ?? "", options.authorizedSheetNames);
+
+  }
   if (startActionIndex < 0 || startActionIndex > plan.actions.length) {
     throw new PlanExecutionError(
       "Office 断点的下一动作位置无效，已停止续跑。",
@@ -6472,6 +6606,8 @@ export async function executePlan(
       incompleteActionResults(plan, new Map())
     );
   }
+  if(officeRecoverySupport(plan).supported) await Excel.run(context=>assertOfficeTargetWorksheets(context,plan.targetWorksheetEvidence,
+    currentOfficeWorkbookIdentity() ?? "",plan.actions.map(a=>a.sheet),options.authorizedSheetNames));
   let progressSequence = 0;
   const emitProgress = (
     event: Omit<
@@ -6522,7 +6658,10 @@ export async function executePlan(
    * **不拿"现在读一次"补一个基线**（那正是 2026-10-25 那个缺陷的另一种写法）。
    */
   const anchor = planSourceAnchor(plan);
-  if (!isTrustedLiteralPlan(plan) && (anchor || planHasBakedValues(plan))) {
+  if (plan.calculatedResultEvidence) await assertOfficeCalculatedTargets(plan,options.authorizedSheetNames,startActionIndex);
+  if (plan.calculatedResultEvidence || (options.recovery && plan.localResultRef))
+    await assertOfficeCalculatedSources(plan, options.authorizedSheetNames);
+  if (!(startActionIndex > 0 && options.recovery && plan.calculatedResultEvidence) && !isTrustedLiteralPlan(plan) && (anchor || planHasBakedValues(plan))) {
     if (anchor && isToolSchemaFingerprint(anchor.fingerprint)) {
       // 固化工具：基线本身就是 schema 指纹，照原样比。
       const current = toolSchemaFingerprintForSnapshot(
@@ -6761,7 +6900,9 @@ export async function executePlan(
           actionType: action.type,
           target: { sheet: action.sheet }
         });
-        const captured = await captureUndoRange(context, action, index);
+        if (plan.targetWorksheetEvidence) await assertOfficeTargetWorksheets(context, plan.targetWorksheetEvidence,
+          currentOfficeWorkbookIdentity() ?? "", plan.actions.map(a=>a.sheet), options.authorizedSheetNames);
+        const captured = await captureUndoRange(context, action, index, plan.targetWorksheetEvidence?.targets.find(t=>t.name===action.sheet)?.id);
         undoRange = captured.snapshot;
         if (captured.snapshot) {
           // 双栏的"修改前"：值是单独采的，公式沿用撤销快照，两者都留，
@@ -6822,6 +6963,12 @@ export async function executePlan(
           target: { sheet: action.sheet }
         });
         if (index === startActionIndex) await options.beforeFirstWrite?.(context);
+        if (plan.calculatedResultEvidence) {
+          await assertOfficeCalculatedSources(plan, options.authorizedSheetNames);
+          await assertOfficeCalculatedTargets(plan,options.authorizedSheetNames,index);
+        }
+        if (plan.targetWorksheetEvidence) await assertOfficeTargetWorksheets(context, plan.targetWorksheetEvidence,
+          currentOfficeWorkbookIdentity() ?? "", plan.actions.map(a=>a.sheet), options.authorizedSheetNames);
         // 窗口起点：撤销快照的读取刷新不算本动作的写入。
         flushesBeforeAction = hostFlushes;
         const actionCriteria = await executeAction(
@@ -6845,7 +6992,9 @@ export async function executePlan(
               actionCount: plan.actions.length,
               actionType: action.type,
               target: update.target
-            })
+            }),
+          plan.targetWorksheetEvidence ? {evidence:plan.targetWorksheetEvidence,
+            workbookIdentity:currentOfficeWorkbookIdentity() ?? "",authorizedNames:options.authorizedSheetNames} : undefined
         );
         if (actionCriteria) dynamicCriteria.push(...actionCriteria);
         await context.sync();
@@ -6970,6 +7119,7 @@ export async function executePlan(
         });
         const partialSnapshot = await buildExecutionUndoSnapshot(context, {
           planId: plan.id,
+          targetWorksheetEvidence: plan.targetWorksheetEvidence,
           executionId: operationId,
           coverage: "partial",
           completedActionCount: actionResults.length,
@@ -7010,8 +7160,11 @@ export async function executePlan(
         target: { sheet: action.sheet }
       });
     }
+    if(plan.targetWorksheetEvidence) await assertOfficeTargetWorksheets(context,plan.targetWorksheetEvidence,
+      currentOfficeWorkbookIdentity() ?? "",plan.actions.map(a=>a.sheet),options.authorizedSheetNames);
     const completedSnapshot = await buildExecutionUndoSnapshot(context, {
       planId: plan.id,
+      targetWorksheetEvidence: plan.targetWorksheetEvidence,
       executionId: operationId,
       coverage: "full",
       completedActionCount: actionResults.length,

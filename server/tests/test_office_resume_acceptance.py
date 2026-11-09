@@ -42,6 +42,31 @@ OPERATION_ID = "office-resume-acceptance-0001"
 IDENTITY = "url:c:/work/resume-acceptance.xlsx"
 
 
+@pytest.mark.parametrize("issue",[None,"identity","missing"])
+@pytest.mark.parametrize("query",[False,True])
+def test_whole_calculation_receipt_survives_office_ledger_roundtrip(issue,query):
+    from server.app.calculated_evidence import input_fingerprint,output_fingerprint
+    actions=[{"type":"writeValues","sheet":"结果","range":f"B{i+1}","values":[[5*i]]} for i in range(1,4)]
+    proof={"kind":"worksheet-used-range","complete":True,"workbookIdentity":IDENTITY,"sheetIdentity":"stable-source","range":"A1:A2"}
+    source={"sheetName":"数据","range":"A1:A2","valueFingerprint":input_fingerprint([[2],[3]]),"readKind":"worksheet-used-range","readEvidence":proof}
+    evidence={"version":2,"resultRef":"res_"+"a"*32,"resultFingerprint":output_fingerprint(actions),"sources":[source],
+              "targets":[{"sheetName":a["sheet"],"range":a["range"],"valueFingerprint":"calc:v1:12345678"} for a in actions]}
+    if query:evidence.update(version=3,queryReceipt={"version":1,"operationId":"op_"+"c"*32,"requestFingerprint":"d"*64,"resultFingerprint":"calc:v1:12345678"})
+    if issue=="identity":proof["workbookIdentity"]="url:c:/work/other.xlsx"
+    if issue=="missing":del source["readEvidence"]
+    plan={"id":"whole-calculation","title":"whole","summary":"whole","actions":actions,"localResultRef":evidence["resultRef"],
+          "sourceDependencySheets":["数据"],"sourceFingerprint":"source-fingerprint","sourceFingerprintSheets":["数据","结果"],"calculatedResultEvidence":evidence}
+    client=TestClient(app)
+    response=client.post("/api/office/executions/register",json={"operationId":OPERATION_ID,"workbookIdentity":IDENTITY,"confirmed":True,
+        "authorizedSheetNames":["数据","结果"],"allowedExternalFiles":[],"plan":plan})
+    if issue:assert response.status_code==422,response.text
+    else:
+        assert response.status_code==200,response.text
+        recovered=client.get("/api/office/executions/"+OPERATION_ID).json()
+        assert recovered["plan"]["calculatedResultEvidence"]==evidence
+        assert len(recovered["plan"]["actions"])==3
+
+
 @pytest.fixture(autouse=True)
 def isolate(monkeypatch: pytest.MonkeyPatch, tmp_path) -> None:
     monkeypatch.setenv("EXCEL_BRO_CONFIG_DIR", str(tmp_path / "app-data"))

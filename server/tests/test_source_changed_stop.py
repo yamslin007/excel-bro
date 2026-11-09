@@ -38,6 +38,99 @@ from server.app.planning_source_guard import (
 from server.app.task_bridge import BridgeBinding, BridgeError, TaskToolBridge
 
 TASK_ID = "turn-source-stop"
+
+
+@pytest.mark.parametrize("host_id", ["excel-office", "wps-et"])
+def test_identity_capability_stop_is_not_a_clarification_or_retry(monkeypatch, tmp_path, host_id):
+    from server.app.planning_host_guard import IDENTITY_UNAVAILABLE_MESSAGE
+
+    class IdentitySdk(_RetrySdk):
+        async def _serve(self, task, error_code):
+            if not await self._await_pending(task):
+                return
+            from server.app.task_bridge import task_tool_bridge
+            self.host_polls += 1
+            session = task_tool_bridge.session(self.task_id)
+            call = session.pending_calls[0]
+            session.deliver(operation_id=call["operationId"], request_fingerprint=call["requestFingerprint"],
+                            host_id=host_id, workbook_name=session.binding.workbook_name,
+                            workbook_identity=session.binding.identity, source_fingerprint=self.fingerprint,
+                            result=None, error_code=error_code)
+
+        async def query(self, *, prompt, options):
+            tool = options.mcp_servers["excel_bro"]["query_table"]
+            args = {"mode": "rows", "scope": "selected", "sheets": ["Sheet1"],
+                    "range": "B2:B4", "readSemantics": "cells", "hasHeaders": False, "limit": 3}
+            first = asyncio.create_task(tool.handler(args))
+            await self._serve(first, "identity_unavailable")
+            self.tool_results.append(await first)
+            # A model already sending more tools cannot bypass the deterministic stop.
+            for name, payload in [("query_table", args), ("submit_clarification", {"clarification": {}}),
+                                  ("submit_result_plan", {})]:
+                self.tool_results.append(await options.mcp_servers["excel_bro"][name].handler(payload))
+            yield _FakeResult("")
+
+    fake = IdentitySdk(attempts=1, fingerprint="fp-source-1")
+    _install(monkeypatch, tmp_path, fake)
+    events, checkpoints = [], []
+
+    async def event(payload):
+        events.append(dict(payload))
+
+    async def checkpoint(payload):
+        checkpoints.append(dict(payload))
+
+    result = asyncio.run(claude_sdk_agent.run_sdk_plan(
+        _plan_request(hostId=host_id), _connection(), on_event=event, on_checkpoint=checkpoint,
+    ))
+    assert result.kind == "answer" and result.outcome == "failed"
+    assert result.stopReason == "identity_unavailable" and result.message == IDENTITY_UNAVAILABLE_MESSAGE
+    assert result.turnId == TASK_ID and fake.host_polls == 1
+    assert _receipt_text(fake.tool_results[0])["errorCode"] == "identity_unavailable"
+    assert all(item.get("is_error") for item in fake.tool_results[1:])
+    assert checkpoints[-1]["failedTool"] == {"tool": "query_table", "errorCode": "identity_unavailable"}
+    assert checkpoints[-1]["resultRefs"] == []
+    by_step = {(item.get("stepId"), item.get("status")) for item in events}
+    assert ("planning.identity_unavailable", "failed") in by_step
+    assert ("planning.model", "failed") in by_step
+    assert ("planning.model", "completed") not in by_step
+    assert ("planning.submit", "completed") not in by_step
+
+
+def test_identity_stop_preserves_materials_and_settles_parallel_calls(monkeypatch):
+    from server.app.models import AnswerResponse, BridgeToolReceipt
+    from server.app.agent_tools import project_query_receipt
+
+    def forbidden_cleanup(*_args, **_kwargs):
+        pytest.fail("identity capability classification must not clean task materials")
+
+    async def scenario():
+        bridge = TaskToolBridge()
+        session = bridge.open(_binding(), on_request=None)
+        first = asyncio.create_task(session.request("query_table", {"mode": "rows"}))
+        second = asyncio.create_task(session.request("query_table", {"mode": "rows"}))
+        for _ in range(100):
+            if len(session.pending_calls) == 2:
+                break
+            await asyncio.sleep(0)
+        assert len(session.pending_calls) == 2
+        # Patch only around the stop itself; the existing unrelated session cleanup is unchanged.
+        with monkeypatch.context() as no_cleanup:
+            no_cleanup.setattr("server.app.task_bridge.drop_python_state", forbidden_cleanup)
+            no_cleanup.setattr("server.app.task_bridge.local_results.release", forbidden_cleanup)
+            session.stop_for_identity_unavailable()
+        assert (await first)["errorCode"] == "identity_unavailable"
+        assert (await second)["errorCode"] == "identity_unavailable"
+        assert (await session.request("query_table", {"mode": "rows"}))["errorCode"] == "identity_unavailable"
+        assert session.pending_calls == [] and session.call_count == 2
+
+    asyncio.run(scenario())
+    assert BridgeToolReceipt(errorCode="identity_unavailable").errorCode == "identity_unavailable"
+    assert AnswerResponse(message="missing identity", provider="local", outcome="failed",
+                          stopReason="identity_unavailable").stopReason == "identity_unavailable"
+    assert project_query_receipt({"status": "error", "errorCode": "identity_unavailable", "secret": "PRIVATE"}) == {
+        "tool": "query_table", "status": "error", "errorCode": "identity_unavailable",
+    }
 WORKBOOK_IDENTITY = "url:https://example.com/测试.xlsx"
 
 

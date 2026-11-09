@@ -24,7 +24,7 @@ Boundaries kept here:
   pointer plus a bounded message; the matrix stays in the registry and is fetched
   by the local renderer over the loopback result endpoint.
 * **Submitting is not executing.** ``build_result_plan_response`` compiles a
-  whitelist ``writeValues`` plan and returns it *pending user confirmation*.
+  whitelist ``writeValues`` plan and returns it for validation and one authorized execution before result review.
   Nothing is written, no host setter is called, and the panel still owns the
   confirm step.
 * **Displaying is not completing a write task.** When the model has recognised
@@ -223,9 +223,10 @@ def build_result_plan_response(
     request: PlanRequest,
     *,
     target: Any,
-    include_header: bool = True,
+    include_header: bool | None = None,
+    write_layout: str = "range",
 ) -> PlanResponse:
-    """Compile the proposal into a whitelist plan that still awaits confirmation.
+    """Compile the proposal into a whitelist plan for the existing validated execution path.
 
     All validation (source version, target authorization, range shape, host
     limits, formula text) stays in :func:`compile_result_plan`; refusals are
@@ -238,7 +239,8 @@ def build_result_plan_response(
             request,
             target_sheet=str(target.get("sheet", "")),
             target_range=str(target.get("range", "")),
-            include_header=bool(include_header),
+            include_header=include_header,
+            write_layout=write_layout,
         )
     except ResultPlanError as error:
         # 固定错误码 + 本地校验文案（只含工作表名/区域等非敏感信息）。

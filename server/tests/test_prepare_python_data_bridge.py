@@ -127,6 +127,56 @@ def test_prepare_python_data_registers_dataset_and_binds_coordinator():
     assert binding.find_receipt(handles[0]) is not None
 
 
+@pytest.mark.parametrize("host", ["excel-office", "wps-et"])
+@pytest.mark.parametrize("issue", [None,"missing","identity","incomplete"])
+def test_whole_input_bridge_to_three_result_actions(monkeypatch, host, issue):
+    """Real input-handle registration/coordinator/compiler; isolated runner fixture."""
+    from types import SimpleNamespace
+    from server.app.models import WholeSheetReadEvidence
+    from server.app.python_coordinator import execute_python_analysis
+    from server.app.local_results import local_results
+    from server.app.result_plan import compile_result_plan
+    identity="url:https://example.com/whole.xlsx" if host=="excel-office" else "wps-path:c:\\data\\whole.xlsx"
+    session=TaskToolBridge().open(_binding(host_id=host,workbook_identity=identity))
+    proof={"kind":"worksheet-used-range","complete":True,"workbookIdentity":identity,"sheetIdentity":"stable-source-id","range":"A2:B3"}
+    if issue=="identity":proof["workbookIdentity"]="url:https://example.com/other.xlsx"
+    if issue=="incomplete":
+        proof["complete"]=False
+        with pytest.raises(ValueError):WholeSheetReadEvidence.model_validate(proof)
+        return
+    async def scenario():
+        task=asyncio.create_task(session.request("prepare_python_data",{"sources":[{"sheet":"Sheet1","range":"used"}]}))
+        for _ in range(200):
+            if session.pending_calls:break
+            await asyncio.sleep(0)
+        call=session.pending_calls[0]
+        session.deliver(operation_id=call["operationId"],request_fingerprint=call["requestFingerprint"],host_id=host,
+            workbook_name="数据.xlsx",workbook_identity=identity,source_fingerprint="fp-source-1",result=None,error_code=None,
+            datasets=[BridgeDatasetReceipt(sourceIndex=0,values=[[2,0],[3,0]],**({"readEvidence":proof} if issue!="missing" else {}))])
+        return await task
+    receipt=asyncio.run(scenario())
+    if issue:
+        assert receipt["status"]!="ok"
+        return
+    def runner(**kw):
+        data=kw["data_registry"].resolve(kw["scope_token"],kw["scope"],kw["origin"],kw["receipts"])
+        total=sum(v for block in data["datasets"] for row in block["values"] for v in row)
+        return {"status":"completed","result":{"kind":"matrix","values":[[total],[total*2],[total*3]]}}
+    monkeypatch.setattr(python_analysis,"run_registered_analysis_internal",runner)
+    result=execute_python_analysis(SimpleNamespace(turnId="turn-py-data"),{"code":"result = ...","datasetHandles":receipt["datasetHandles"]})
+    assert result["status"]=="completed"
+    item=local_results.resolve("turn-py-data",result["resultHandle"])
+    request=PlanRequest.model_validate({"prompt":"write results","hostId":host,"workbook":{"name":"数据.xlsx","capturedAt":"2026-11-06T00:00:00Z","activeWorksheet":"Sheet1",
+        "worksheets":[{"name":name,"usedRange":"A1:B3","rowCount":3,"columnCount":2,"headers":[]} for name in ["Sheet1","Target"]]}})
+    plan=compile_result_plan(item,request,target_sheet="Target",target_range="A1:A3",include_header=False)
+    assert [a.values for a in plan.actions]==[[[5]],[[10]],[[15]]]
+    assert plan.calculatedResultEvidence.version==2
+    source=plan.calculatedResultEvidence.sources[0]
+    assert source.readEvidence.model_dump()==proof
+    assert source.readKind=="worksheet-used-range"
+    assert source.range=="A2:B3"
+
+
 def test_prepare_python_data_handle_consumed_by_run_python_analysis(monkeypatch):
     """正向闭环：登记 → run_python_analysis 用句柄 → 结果转本地结果。"""
     from server.app.python_coordinator import coordinator

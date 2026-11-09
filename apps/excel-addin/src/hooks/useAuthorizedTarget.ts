@@ -10,6 +10,8 @@ import capabilities from "../../../../config/capabilities.json";
 
 export function useAuthorizedTarget(options: {
   enabled: boolean;
+  /** Captured when a notice is raised; UI attention only, never part of guard eligibility. */
+  noticeTaskKey?: () => string;
   inspect: () => Promise<AuthorizedTarget>;
   adopt: (target: AuthorizedTarget) => void;
   /** A known review copy must not be adopted as an original by this guard. */
@@ -61,6 +63,7 @@ export function useAuthorizedTarget(options: {
     bound: AuthorizedTarget; current: AuthorizedTarget | null; reason: TargetNoticeReason;
     /** Stable across a rejected confirmation retry; changes only when a genuinely new round starts. */
     round: number;
+    taskKey?: string;
     /** Sheet ids to re-apply after a rejected retry dropped ids the new target lacks. */
     retrySelection?: string[];
   } | null>(null);
@@ -139,8 +142,9 @@ export function useAuthorizedTarget(options: {
     // Compare identity, not a stale selection carried by an open dialog.
     const sameShownFile = Boolean(shownCurrent && current && checkAuthorizedTarget(
       { ...shownCurrent, selected: current.selected }, current) === "same");
-    if (shown && sameShownFile) setNotice({ ...shown, current, reason });
-    else { roundRef.current += 1; setNotice({ bound: bound.current ?? missing, current, reason, round: roundRef.current }); }
+    const taskKey = live.current.noticeTaskKey?.();
+    if (shown && sameShownFile) setNotice({ ...shown, current, reason, taskKey });
+    else { roundRef.current += 1; setNotice({ bound: bound.current ?? missing, current, reason, round: roundRef.current, taskKey }); }
     return false;
   };
   /**

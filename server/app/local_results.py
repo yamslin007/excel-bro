@@ -62,12 +62,15 @@ class OwnerClaim:
     revision: int
     created_at: float
 
+    planning_goal: str | None = None
+
     def same_authorization(self, other: "OwnerClaim") -> bool:
         return (
             self.host_id == other.host_id
             and self.workbook_name == other.workbook_name
             and self.workbook_identity == other.workbook_identity
             and self.authorized_key == other.authorized_key
+            and self.planning_goal == other.planning_goal
         )
 
     def accepts(
@@ -106,6 +109,11 @@ class RegisteredResult:
     truncation: dict[str, Any] | None = None
     # 登记时的授权版本。授权一变，旧结果立刻不可解析（不靠 TTL 兜底）。
     claim_revision: int | None = None
+    # Exact normalized inputs actually supplied to the isolated calculation.
+    calculation_sources: list[dict[str, str]] | None = None
+    query_receipt: dict | None = None
+    address_preserving: bool = False
+    planning_goal: str | None = None
 
     @property
     def row_count(self) -> int:
@@ -174,6 +182,7 @@ class LocalResultRegistry:
         workbook_identity: str | None,
         authorized_key: str,
         source_fingerprint: str | None,
+        planning_goal: str | None = None,
     ) -> OwnerClaim:
         """Record the authorization a task is currently planned under.
 
@@ -189,10 +198,11 @@ class LocalResultRegistry:
                 workbook_identity=workbook_identity,
                 authorized_key=authorized_key,
                 source_fingerprint=source_fingerprint,
+                planning_goal=planning_goal,
             )
 
     def _bind_locked(self, *, task_id, host_id, workbook_name, workbook_identity,
-                     authorized_key, source_fingerprint) -> OwnerClaim:
+                     authorized_key, source_fingerprint, planning_goal=None) -> OwnerClaim:
         identity = workbook_identity or fallback_workbook_identity(workbook_name)
         existing = self._claims.get(task_id)
         revision = 1
@@ -204,6 +214,7 @@ class LocalResultRegistry:
                 workbook_identity=identity,
                 authorized_key=authorized_key,
                 source_fingerprint=source_fingerprint,
+                planning_goal=planning_goal,
             )
             if existing.same_authorization(candidate):
                 return existing
@@ -219,6 +230,7 @@ class LocalResultRegistry:
             source_fingerprint=source_fingerprint,
             revision=revision,
             created_at=time.monotonic(),
+            planning_goal=planning_goal,
         )
         self._claims[task_id] = claim
         return claim
@@ -276,20 +288,25 @@ class LocalResultRegistry:
                     self._by_task.pop(item.task_id, None)
 
     def register(
-        self, task_id: str, result: DataToolResult, source_fingerprint: str | None
+        self, task_id: str, result: DataToolResult, source_fingerprint: str | None,
+        *, calculation_sources: list[dict[str, str]] | None = None, address_preserving: bool = False
     ) -> RegisteredResult:
         with self._lock:
             self._prune_locked()
-            return self._register_locked(task_id, result, source_fingerprint)
+            return self._register_locked(task_id, result, source_fingerprint, calculation_sources=calculation_sources, address_preserving=address_preserving)
 
     def _register_locked(self, task_id: str, result: DataToolResult,
-                         source_fingerprint: str | None) -> RegisteredResult:
+                         source_fingerprint: str | None, *, calculation_sources: list[dict[str, str]] | None = None, address_preserving: bool = False) -> RegisteredResult:
         _validate_matrix(result)
         handles = self._by_task.setdefault(task_id, [])
         if len(handles) >= capability_int("agentToolBridge", "maxResultsPerTask"):
             raise ValueError("本任务登记的结果过多")
 
         claim = self._claims.get(task_id)
+        if claim is not None and claim.planning_goal == "read_only" and (
+            calculation_sources or address_preserving or result.queryRecoveryEvidence
+        ):
+            raise ValueError("Read-only results cannot carry write recovery evidence")
         payload = result.model_dump(mode="json")
         digest = hashlib.sha256(
             json.dumps(
@@ -298,6 +315,9 @@ class LocalResultRegistry:
         ).hexdigest()
         handle = f"res_{secrets.token_hex(16)}"
         registered = RegisteredResult(
+            calculation_sources=calculation_sources,
+            address_preserving=address_preserving,
+            query_receipt=(result.queryRecoveryEvidence.queryReceipt.model_dump(mode="json") if result.queryRecoveryEvidence else None),
             handle=handle,
             task_id=task_id,
             title=result.title,
@@ -321,6 +341,7 @@ class LocalResultRegistry:
             created_at=time.monotonic(),
             fingerprint=digest,
             claim_revision=claim.revision if claim is not None else None,
+            planning_goal=claim.planning_goal if claim is not None else None,
         )
         self._by_handle[handle] = registered
         handles.append(handle)

@@ -18,7 +18,7 @@ import {
   currentOfficeBridgeWorkbookIdentity,
   currentOfficeWorkbookIdentity
 } from "./excel";
-import { inspectOfficeAuthorizedTarget } from "./officeAuthorizedTarget";
+import { inspectOfficeAuthorizedTarget, officeAnalysisTargetEvidence } from "./officeAuthorizedTarget";
 import { executeQueryTableTool } from "./dataTools";
 
 const fixtures = vi.hoisted(() => ({
@@ -51,6 +51,7 @@ const fixtures = vi.hoisted(() => ({
 
 vi.mock("./api", async (importOriginal) => ({
   ...(await importOriginal<typeof import("./api")>()),
+  listWorksheetCheckpoints: vi.fn(async () => []),
   checkHealth: vi.fn(async () => ({ status: "ok", modelConfigured: true })),
   /* 发现未完成执行：默认"这个工作簿没有待续写的执行"。
      未替身时产品会真发 GET，测试的网络闸门会直接让用例失败 —— 也就是说，
@@ -134,6 +135,11 @@ vi.mock("./dataTools", async (importOriginal) => ({
 beforeEach(() => {
   localStorage.clear();
   vi.clearAllMocks();
+  fixtures.target.sheets[0].name = "Sheet1";
+  fixtures.snapshot.worksheets[0].name = "Sheet1";
+  fixtures.snapshot.worksheets[0].sourceSheet = "Sheet1";
+  fixtures.snapshot.activeWorksheet = "Sheet1";
+  vi.mocked(officeAnalysisTargetEvidence).mockResolvedValue({ key: "target-1", conclusive: true });
   vi.spyOn(console, "log").mockImplementation(() => {});
   vi.mocked(inspectOfficeAuthorizedTarget).mockResolvedValue(fixtures.target);
   vi.mocked(currentOfficeWorkbookIdentity).mockReturnValue(
@@ -192,6 +198,26 @@ const toolRequestIntent = {
 };
 
 describe("Excel 面板：SDK 适配器的意图路径", () => {
+  it.each(["task", "scope", "file"] as const)("已收起提醒后，新的 %s 阻断自动展开且不运行查询", async (change) => {
+    vi.mocked(officeAnalysisTargetEvidence).mockResolvedValue({key:"target-1",conclusive:false});
+    vi.mocked(understandMessage).mockResolvedValue({kind:"needs_workbook_context",summary:"只读查询",provider:"model"});
+    const view=await send("只读取 Sheet1!B2:B4，不修改内容。");
+    await waitFor(()=>expect(view.queryByRole("button",{name:"确认范围并继续"})).not.toBeNull());
+    const pending=view.container.querySelector<HTMLDetailsElement>(".composer-pending")!;
+    fireEvent.click(pending.querySelector("summary")!);
+    expect(pending.open).toBe(false);
+    if(change==="file") vi.mocked(inspectOfficeAuthorizedTarget).mockResolvedValue({...fixtures.target,fileKey:"office:other",name:"新文件.xlsx"});
+    if(change==="scope") vi.mocked(inspectOfficeAuthorizedTarget).mockResolvedValue({...fixtures.target,
+      sheets:[...fixtures.target.sheets,{id:"other",name:"另一张表"}],selected:["other"]});
+    const draft=view.container.querySelector<HTMLTextAreaElement>(".composer textarea")!;
+    fireEvent.change(draft,{target:{value:"只读取 Sheet1!B2:B4 的现有值，不修改内容。"}});
+    await waitFor(()=>expect((view.getByRole("button",{name:/^发送$/}) as HTMLButtonElement).disabled).toBe(false));
+    fireEvent.click(view.getByRole("button",{name:/^发送$/}));
+    await waitFor(()=>expect(pending.open).toBe(true));
+    expect(pending.querySelector("summary")?.textContent).toContain(change==="file"?"文件已变化":change==="scope"?"另一张表":"读取范围待确认");
+    expect(vi.mocked(streamAssistantResponse)).not.toHaveBeenCalled();
+    expect(executeQueryTableTool).not.toHaveBeenCalled();
+  });
   it.each(["read_only", "write_preview"] as const)("tool_request 保留目标 %s，不预置 dataResults", async (planningGoal) => {
     vi.mocked(understandMessage).mockResolvedValue({
       kind: "needs_workbook_context",
@@ -236,6 +262,8 @@ let releaseStream: () => void = () => {};
 
 function stubBridgeFetch(
   options: {
+    pollCall?: Record<string,unknown>;
+    resultFromReceipt?: boolean;
     /** `/api/sdk/tool-bridge/result` 的响应体；不给则给一份最小可用的真值。 */
     result?: unknown;
     /** result 端点的 HTTP 状态（>400 用来模拟"已过保留期/授权不符"）。 */
@@ -260,7 +288,7 @@ function stubBridgeFetch(
         const status = options.resultStatus ?? 200;
         if (status >= 400) return jsonResponse({ detail: { code: "RESULT_EXPIRED" } }, status);
         return jsonResponse(
-          options.result ?? {
+          (options.resultFromReceipt ? {...(captured.find(c=>c.url.includes("/receipt"))?.body.receipt as {result:object})?.result,resultRef:RESULT_REF} : options.result) ?? {
             resultRef: RESULT_REF,
             title: "记录数",
             headers: ["记录数"],
@@ -278,7 +306,7 @@ function stubBridgeFetch(
       return jsonResponse(
         {
           calls: [
-            {
+            options.pollCall ?? {
               operationId: OP,
               tool: "query_table",
               arguments: {
@@ -448,6 +476,55 @@ describe("Excel 面板：桥执行前重读宿主现场（不是启动快照）"
  * 界面要如实说"不可用"，绝不渲染一张空表冒充成功。
  */
 describe("Excel 面板：完成后按引用取回结果 / 结果不可用", () => {
+  it("read_only 正常面板：读取范围首次展开，收起不弹回，确认只继续原查询一次",async()=>{
+    fixtures.target.sheets[0].name="综合票房";
+    fixtures.snapshot.worksheets[0].name="综合票房";
+    fixtures.snapshot.worksheets[0].sourceSheet="综合票房";
+    fixtures.snapshot.activeWorksheet="综合票房";
+    vi.mocked(captureSelectionContext).mockResolvedValue({activeWorksheet:"综合票房",selectedRange:"B2:B4"});
+    vi.mocked(officeAnalysisTargetEvidence).mockResolvedValue({key:"target-1",conclusive:false});
+    const {createOfficeTestHost,installOfficeTestHost}=await import("./officeTestHost");
+    const host=createOfficeTestHost({url:"https://contoso.sharepoint.com/book.xlsx",sheets:[{name:"综合票房",values:[["label","value"],["a",17.125],["b",-28.75],["c",309.5]]}],activeSheet:"综合票房"});
+    installOfficeTestHost(host);const writes:unknown[]=[];host.transformWrites(()=>true,(v,e)=>{writes.push(e);return v;});
+    const captured=stubBridgeFetch({resultFromReceipt:true,pollCall:{operationId:OP,tool:"query_table",planningGoal:"read_only",requestFingerprint:FP,expiresAt:0,
+      arguments:{mode:"rows",scope:"selected",sheets:["综合票房"],range:"B2:B4",hasHeaders:false,readSemantics:"cells",limit:3}}});
+    vi.mocked(understandMessage).mockResolvedValue({kind:"needs_workbook_context",summary:"读取三格",provider:"model"});
+    vi.mocked(checkIntent).mockResolvedValue({...toolRequestIntent,planningGoal:"read_only"});
+    vi.mocked(streamAssistantResponse).mockImplementation(async(request,hooks)=>{
+      expect(request.planningGoal).toBe("read_only");
+      hooks?.onProgress?.({status:"started",stepId:"bridge.query_table",bridgeTool:{operationId:OP,tool:"query_table"}} as never);
+      await waitFor(()=>expect(captured.some(c=>c.url.includes("/receipt"))).toBe(true));
+      return {kind:"answer",provider:"model",message:"按地址读取完成",localResult:{resultRef:RESULT_REF,title:"原值",headers:["列1"],rowCount:3,columnCount:1,sourceSheets:["综合票房"],complete:true}};
+    });
+    const prompt="只读取「综合票房」B2:B4 的三个现有数值，按 B2、B3、B4 的地址顺序列出。B2也是数据，不是表头。不修改任何单元格、公式或格式。";
+    const view=await send(prompt);
+    await waitFor(()=>expect(view.queryByRole("button",{name:"确认范围并继续"})).not.toBeNull());
+    const pending=view.container.querySelector<HTMLDetailsElement>(".composer-pending")!;
+    expect(pending.open).toBe(true);
+    expect(pending.querySelector(".target-scope-notice")?.textContent).toContain("将读取：book.xlsx · 综合票房");
+    expect(pending.querySelector("summary")?.textContent).toContain("读取范围待确认");
+    const draft=view.container.querySelector<HTMLTextAreaElement>(".composer textarea")!;
+    draft.focus();
+    fireEvent.click(pending.querySelector("summary")!);
+    for(let i=0;i<3;i++) fireEvent.change(draft,{target:{value:prompt+" ".repeat(i+1)}});
+    expect(pending.open).toBe(false);
+    expect(document.activeElement).toBe(draft);
+    expect(draft.value.trim()).toBe(prompt);
+    expect(vi.mocked(streamAssistantResponse)).not.toHaveBeenCalled();
+    expect(writes).toEqual([]);
+    fireEvent.click(pending.querySelector("summary")!);
+    const confirm=view.getByRole("button",{name:"确认范围并继续"});
+    fireEvent.click(confirm);fireEvent.click(confirm);
+    await waitFor(()=>expect(view.container.querySelector(".local-result-card-table")).not.toBeNull());
+    const receipt=captured.find(c=>c.url.includes("/receipt"))!.body.receipt as {result:unknown};
+    expect(receipt).toMatchObject({result:{rows:[[17.125],[-28.75],[309.5]]}});
+    expect(receipt.result).not.toHaveProperty("queryRecoveryEvidence");
+    expect(view.container.querySelector(".local-result-card-table")!.textContent).toContain("17.125");
+    expect(writes).toEqual([]);
+    expect(vi.mocked(streamAssistantResponse)).toHaveBeenCalledTimes(1);
+    expect(view.container.querySelector(".target-scope-notice")).toBeNull();
+    expect(captured.some(c=>c.url.includes("office-execution"))).toBe(false);
+  });
   const localResultPointer = {
     resultRef: RESULT_REF,
     title: "记录数",
@@ -635,5 +712,92 @@ describe("Excel 面板：来源变化后的停止（A1-E3）", () => {
       expect(view.container.textContent).toContain("已按最新数据重新计算")
     );
     expect(vi.mocked(streamAssistantResponse)).toHaveBeenCalledTimes(2);
+  });
+});
+
+describe('明确来源缺授权：原查询进入真实选表器', () => {
+  it('等待期间零来源读取；草稿不授权；正式确认两次只接续一次，仍按原区域读取', async () => {
+    const originalSheets=[...fixtures.snapshot.worksheets], originalTarget={...fixtures.target,sheets:[...fixtures.target.sheets]};
+    const reads:Array<[string,string]>=[];
+    const {createOfficeTestHost,installOfficeTestHost}=await import('./officeTestHost');
+    const host=createOfficeTestHost({url:'https://contoso.sharepoint.com/book.xlsx',activeSheet:'汇总表',
+      sheets:[{name:'综合票房',values:[['影片','票房'],['影片1',17.125],['影片2',-28.75],['影片3',309.5]]},
+              {name:'汇总表',values:[['影片','票房'],['影片1',-101],['影片2',-202],['影片3',-303]]}],
+      onReadValues:(name,address)=>reads.push([name,address])});
+    installOfficeTestHost(host);
+    const documentRef=Office.context.document;
+    const captured=stubBridgeFetch({resultFromReceipt:true,pollCall:{operationId:OP,tool:'query_table',planningGoal:'read_only',requestFingerprint:FP,expiresAt:0,
+      arguments:{mode:'rows',sheets:['综合票房'],range:'B2:B4',hasHeaders:false,readSemantics:'cells',limit:3}}});
+    const names=['综合票房','汇总表'];
+    fixtures.snapshot.worksheets=names.map(name=>({...originalSheets[0],name,sourceSheet:name}));
+    fixtures.snapshot.activeWorksheet='汇总表';
+    Object.assign(fixtures.target,{fileRef:documentRef,sheets:names.map((name,i)=>({id:`id-${i}`,name})),selected:['id-1']});
+    vi.mocked(inspectOfficeAuthorizedTarget).mockImplementation(async(selected)=>({...fixtures.target,
+      selected:selected===null?['id-1']:selected.map(name=>fixtures.target.sheets.find(sheet=>sheet.name===name)?.id??'missing')}));
+    vi.mocked(captureSelectionContext).mockResolvedValue({activeWorksheet:'汇总表',selectedRange:'A1'});
+    vi.mocked(understandMessage).mockResolvedValue({kind:'needs_workbook_context',summary:'读取来源',provider:'model'});
+    vi.mocked(checkIntent).mockResolvedValue({...toolRequestIntent,turnId:'turn-source-auth',planningGoal:'read_only',
+      request:{id:'three-cells',tool:'query_table',arguments:{mode:'rows',sheets:['综合票房'],range:'B2:B4',hasHeaders:false,readSemantics:'cells',limit:3}}});
+    vi.mocked(streamAssistantResponse).mockImplementation(async(_request,hooks)=>{
+      hooks?.onProgress?.({status:'started',stepId:'bridge.query_table',bridgeTool:{operationId:OP,tool:'query_table'}} as never);
+      await waitFor(()=>expect(captured.some(item=>item.url.includes('/receipt'))).toBe(true));
+      return {kind:'answer',provider:'model',message:'原查询完成',localResult:{resultRef:RESULT_REF,title:'原值',headers:['列1'],rowCount:3,columnCount:1,sourceSheets:['综合票房'],complete:true}};
+    });
+    try {
+      const view=await send('只读取「综合票房」B2:B4 的三个现有数值。B2也是数据，不修改任何单元格。');
+      await waitFor(()=>expect(view.getByRole('region',{name:'原查询等待选表'})).toBeTruthy());
+      const region=view.getByRole('region',{name:'原查询等待选表'});
+      expect(region.closest('.composer-input-region')).not.toBeNull();
+      expect(view.queryByRole('button',{name:'提交回答'})).toBeNull();
+      expect(view.queryByRole('button',{name:'发送'})).toBeNull();
+      expect(streamAssistantResponse).not.toHaveBeenCalled();expect(executeQueryTableTool).not.toHaveBeenCalled();expect(reads).toEqual([]);
+      fireEvent.click(view.getByRole('button',{name:/^选择工作表$/}));
+      await waitFor(()=>expect(view.getByRole('button',{name:'确认并继续查询'})).toBeTruthy());
+      const sourceButton=Array.from(view.container.querySelectorAll<HTMLButtonElement>('.workbook-sheet-list button')).find(button=>button.textContent?.includes('综合票房'))!;
+      fireEvent.click(sourceButton);
+      await waitFor(()=>expect(sourceButton.getAttribute('class')).toContain('selected'));
+      expect(streamAssistantResponse).not.toHaveBeenCalled();
+      const confirm=view.getByRole('button',{name:'确认并继续查询'});
+      fireEvent.click(confirm);fireEvent.click(confirm);
+      await waitFor(()=>expect(streamAssistantResponse).toHaveBeenCalledTimes(1));
+      await waitFor(()=>expect(view.container.querySelector('.local-result-card-table')).not.toBeNull());
+      expect(captured.find(item=>item.url.includes('/receipt'))!.body.receipt).toMatchObject({result:{rows:[[17.125],[-28.75],[309.5]]}});
+      expect(reads.length).toBeGreaterThan(0);expect(reads.every(([name,address])=>name==='综合票房'&&address==='B2:B4')).toBe(true);
+      expect(host.originalWrites()).toEqual([]);
+      expect(checkIntent).toHaveBeenCalledTimes(1);
+      expect(vi.mocked(streamAssistantResponse).mock.calls[0][0]).toMatchObject({turnId:'turn-source-auth',planningGoal:'read_only'});
+      expect(view.container.querySelectorAll('.conversation-message.user')).toHaveLength(1);
+    } finally {
+      fixtures.snapshot.worksheets=originalSheets;fixtures.snapshot.activeWorksheet='Sheet1';Object.assign(fixtures.target,originalTarget);
+    }
+  });
+});
+
+describe('Excel 原查询等待选表的停止分支',()=>{
+  it.each(['close','defer','missing','file','sheet'] as const)('%s 不得读取来源或接续任务',async(mode)=>{
+    const oldSheets=[...fixtures.snapshot.worksheets],oldTarget={...fixtures.target,sheets:[...fixtures.target.sheets]};
+    fixtures.snapshot.worksheets=['综合票房','汇总表'].map(name=>({...oldSheets[0],name,sourceSheet:name}));fixtures.snapshot.activeWorksheet='汇总表';
+    Object.assign(fixtures.target,{fileRef:Office.context.document,sheets:[{id:'source',name:'综合票房'},{id:'current',name:'汇总表'}],selected:['current']});
+    vi.mocked(inspectOfficeAuthorizedTarget).mockImplementation(async(names)=>({...fixtures.target,selected:names===null?['current']:names.map(name=>fixtures.target.sheets.find(sheet=>sheet.name===name)?.id??'missing')}));
+    vi.mocked(understandMessage).mockResolvedValue({kind:'needs_workbook_context',summary:'读取指定来源',provider:'model'});
+    vi.mocked(checkIntent).mockResolvedValue({...toolRequestIntent,turnId:'source-negative',planningGoal:'read_only',request:{id:'q',tool:'query_table',arguments:{mode:'rows',sheets:['综合票房'],range:'B2:B4',hasHeaders:false}}});
+    try{
+      const view=await send('只读取「综合票房」B2:B4，B2也是数据，不修改内容。');
+      await waitFor(()=>expect(view.queryByRole('region',{name:'原查询等待选表'})).not.toBeNull());
+      if(mode==='defer')fireEvent.click(view.getByRole('button',{name:'稍后处理'}));
+      else{
+        fireEvent.click(view.getByRole('button',{name:/^选择工作表$/}));
+        await waitFor(()=>expect(view.queryByRole('button',{name:'确认并继续查询'})).not.toBeNull());
+        if(mode==='close')fireEvent.click(view.getByRole('button',{name:'关闭数据范围选择'}));
+        else{
+          if(mode!=='missing')fireEvent.click(Array.from(view.container.querySelectorAll<HTMLButtonElement>('.workbook-sheet-list button')).find(button=>button.textContent?.includes('综合票房'))!);
+          if(mode==='file')fixtures.target.fileKey='other-file';
+          if(mode==='sheet')fixtures.target.sheets[0]={id:'replacement',name:'综合票房'};
+          fireEvent.click(view.getByRole('button',{name:'确认并继续查询'}));
+          await waitFor(()=>expect(view.container.textContent).toMatch(/尚未选择来源|身份已变化|工作簿已变化|暂时无法/));
+        }
+      }
+      expect(executeQueryTableTool).not.toHaveBeenCalled();expect(streamAssistantResponse).not.toHaveBeenCalled();expect(checkIntent).toHaveBeenCalledTimes(1);
+    }finally{fixtures.snapshot.worksheets=oldSheets;fixtures.snapshot.activeWorksheet='Sheet1';Object.assign(fixtures.target,oldTarget);}
   });
 });

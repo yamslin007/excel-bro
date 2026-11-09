@@ -1,9 +1,16 @@
+import {assertWpsTargetWorksheets} from "./wpsTargetWorksheetIdentity";
+import {TargetWorksheetIdentityError} from "@excel-bro/core/targetWorksheetIdentity";
+import {WholeInputUnverifiable} from "@excel-bro/core/wholeSheetInput";
+import {CalculatedSourceChanged} from "@excel-bro/core/calculatedResultEvidence";
 import capabilities from "../../../config/capabilities.json";
+import { classifyInFlightEvidence } from "@excel-bro/core/inFlightEvidence";
 import type { WpsExecutionState } from "../../excel-addin/src/contracts";
 import { parseExplicitA1Rect } from "../../excel-addin/src/planCore";
 import type { WpsApplication } from "./wpsHost";
 import { wpsReadWorkbook } from "./wpsResultReviewTarget";
+import { readNumberFormatContent } from "./wpsNumberFormatRecovery";
 import {
+  assertWpsResumeSources,
   isFormatActionType,
   matrixFingerprintV2,
   wpsFormatEvidenceFingerprint
@@ -46,7 +53,7 @@ export function inspectWpsRecoveryState(application: WpsApplication, state: WpsE
 }
 
 export function inspectWpsRecoveryStateDetail(application: WpsApplication, state: WpsExecutionState,
-  selectedIndexes: readonly number[]): WpsInspectionResult {
+  selectedIndexes: readonly number[], purpose?: "inspect-written"): WpsInspectionResult {
   /*
    * `phase` / `actionIndex` 是**给异常用的**：抛出去以后只有它们能说明"断在哪一步"。
    * 每个会抛的调用前先更新 `phase`，这样 `catch` 里的原因码才有位置信息。
@@ -103,11 +110,22 @@ export function inspectWpsRecoveryStateDetail(application: WpsApplication, state
     phase = "descriptor";
     if (!state.descriptor.actions.length) return stop("unknown", "descriptor_empty");
     if (state.descriptor.actions.length !== state.totalActions) return stop("unknown", "descriptor_action_count");
+    phase="identity";
+    try {assertWpsTargetWorksheets(application,state.descriptor.targetWorksheetEvidence,state.workbookIdentity,
+      state.descriptor.actions.map(a=>a.sheet),authorization.sheets.map(s=>s.name));} catch(error) {
+      if(error instanceof TargetWorksheetIdentityError) return stop("unknown",`target_identity_${error.code}`);
+      throw error;
+    }
     phase = "sheets";
     const allowed = new Map(authorization.sheets.map((sheet) => [sheet.name, sheet.index]));
     if (state.authorizedSheetNames.some((name) => !allowed.has(name))) {
       return stop("unknown", "authorized_sheet_not_allowed");
     }
+    // The receipt can advance the durable cursor before a suffix is claimed.
+    // Check the same workbook, exact authorization and host version at both boundaries.
+    if (purpose === "inspect-written" && state.descriptor.actions.some(a=>a.type!=="writeValues"||a.cellCount!==1))
+      return stop("unknown", "descriptor_action_count");
+    if (purpose !== "inspect-written" && [3,4].includes(state.descriptor.resumeContext?.version ?? 0)) assertWpsResumeSources(application, state, selectedIndexes);
     phase = "actions";
     let cells = 0;
     // Validate EVERY target before any Value2/Formula read, so a later unauthorized
@@ -132,6 +150,7 @@ export function inspectWpsRecoveryStateDetail(application: WpsApplication, state
     if (cells > capabilities.wpsWrite.maxCells) return stop("unknown", "cell_budget_exceeded");
     actionIndex = undefined;
     let inFlight: "completed" | "not_started" | null = null;
+    let observedAfterFingerprint: string | undefined;
     for (const action of state.descriptor.actions) {
       actionIndex = action.actionIndex;
       phase = "read";
@@ -141,6 +160,13 @@ export function inspectWpsRecoveryStateDetail(application: WpsApplication, state
       const sheet = book.Worksheets.Item(allowed.get(action.sheet)!);
       const range = sheet.Range?.(action.range);
       if (!range) return stop("unknown", "host_range_unreadable");
+      if(action.type==="setNumberFormat" && (state.descriptor.resumeContext?.version!==3 || !action.contentFingerprint))
+        return stop("unknown","number_format_recovery_missing");
+      if (state.descriptor.resumeContext?.version === 3) {
+        const content = readNumberFormatContent(range);
+        if (!content) return stop("unknown", "value_shape_unexpected");
+        if (content.fingerprint !== action.contentFingerprint) return stop("conflict", "in_flight_unexpected");
+      }
       // 宿主交出的区域形状必须与登记一致；不一致就不能拿它去算指纹。
       if ((range.Rows && range.Rows.Count !== action.rowCount) ||
           (range.Columns && range.Columns.Count !== action.columnCount)) {
@@ -179,7 +205,17 @@ export function inspectWpsRecoveryStateDetail(application: WpsApplication, state
           normalizeWpsMatrix(rawFormulas, action.rowCount, action.columnCount));
       }
       if (action.actionIndex === state.inFlightActionIndex) {
-        if (fingerprint === action.expectedFingerprint) inFlight = "completed";
+        if (state.descriptor.resumeContext?.version===4 && fingerprint===action.previewFingerprint && fingerprint===action.expectedFingerprint)
+          return stop("unknown","calculated_target_indistinguishable");
+        if (isFormatActionType(action.type)) {
+          const verdict = classifyInFlightEvidence(fingerprint === action.previewFingerprint, fingerprint === action.expectedFingerprint);
+          if (verdict === "unknown" && fingerprint === action.previewFingerprint)
+            return stop("unknown", "format_evidence_indistinguishable");
+        }
+        if (fingerprint === action.expectedFingerprint) {
+          inFlight = "completed";
+          if ([3,4].includes(state.descriptor.resumeContext?.version ?? 0)) observedAfterFingerprint = fingerprint;
+        }
         else if (fingerprint === action.previewFingerprint) inFlight = "not_started";
         else return stop("conflict", "in_flight_unexpected");
       } else if (fingerprint !== (action.actionIndex < state.nextActionIndex
@@ -190,8 +226,11 @@ export function inspectWpsRecoveryStateDetail(application: WpsApplication, state
     actionIndex = undefined;
     const outcome: WpsInspectionOutcome =
       inFlight ?? (state.nextActionIndex === state.totalActions ? "completed" : "not_started");
-    return { outcome, phase, selectedSheetCount, authorizedSheetCount };
+    return { outcome, phase, selectedSheetCount, authorizedSheetCount,
+      ...(observedAfterFingerprint ? { observedAfterFingerprint } : {}) };
   } catch (error) {
+    if(error instanceof WholeInputUnverifiable) return stop("unknown","calculated_source_unverifiable");
+    if(error instanceof CalculatedSourceChanged) return stop("unknown","calculated_source_changed");
     /*
      * 以前这里只回一句 `unknown`，异常本身被彻底吞掉 —— 真机上就只剩"证据不足"四个字。
      * 现在把**阶段**和异常 `name`（白名单正则，不收 message：WPS 的异常消息常把完整

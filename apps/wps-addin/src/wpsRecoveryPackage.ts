@@ -1,3 +1,5 @@
+import {assertWpsTargetWorksheets} from "./wpsTargetWorksheetIdentity";
+import {sameJsonEvidence} from "@excel-bro/core/jsonEvidence";
 /**
  * WPS 未完成任务恢复包：构建、写前落盘、跨进程读回与水合。
  *
@@ -41,9 +43,12 @@ import { wpsReadWorkbook } from "./wpsResultReviewTarget";
 import {
   adoptWpsUndoRecord,
   matrixFingerprintV2,
+  formatExpectedFingerprint,
+  asFormatFields,
   wpsUndoRecordFor,
   type WpsUndoRecord
 } from "./wpsPlanExecutor";
+import { numberFormatSnapshot } from "./wpsNumberFormatRecovery";
 
 /** 只有带 `resume` 的登记执行才需要恢复包；没有它本来就不支持精确续跑。 */
 export function requiresWpsRecoveryPackage(record: WpsUndoRecord): boolean {
@@ -53,16 +58,17 @@ export function requiresWpsRecoveryPackage(record: WpsUndoRecord): boolean {
 /**
  * 从本机撤销记录构建恢复包。
  *
- * 只接受当前**真正支持精确续跑**的形状：`writeValues` / `writeFormulas` 动作 + 完整来源
+ * 只接受当前**真正支持精确续跑**的形状：值/公式动作 + 完整来源，或 v3 单格数字格式。
+ * 数字格式保留原内容与原格式，期望格式与实际回读分离。其余格式/结构仍不开放。
+ * `writeValues` / `writeFormulas` 动作 + 完整来源
  * 证据 + 矩阵齐全。公式动作落盘的是**公式文本**，不是计算值 —— 两者在真机上可以"数对公式错"，
- * 拿值当目标续写会把公式变成常量。格式/结构动作的写前材料是执行期逐动作采集的，
- * 本批仍不承诺跨进程恢复：与其存一份不完整的材料让人误以为能恢复，不如在这里返回
+ * 拿值当目标续写会把公式变成常量。其他格式/结构动作的材料仍不完整，返回
  * `null` 并让界面明说"需要重新规划"。
  */
 export function buildWpsRecoveryPackage(record: WpsUndoRecord): ExecutionRecoveryPackage | null {
   if (!record.resume || record.version !== 2) return null;
   if (!record.actions.length ||
-      record.actions.some(action => action.type !== "writeValues" && action.type !== "writeFormulas")) return null;
+      record.actions.some(action => action.type !== "writeValues" && action.type !== "writeFormulas" && action.type!=="setNumberFormat")) return null;
   // "宿主这次没交出 Value2" 的动作不能冒充有写前值：缺了它既判不出是否写过，也撤不回。
   if (record.actions.some(action => action.beforeValuesCaptured === false)) return null;
   /*
@@ -76,6 +82,7 @@ export function buildWpsRecoveryPackage(record: WpsUndoRecord): ExecutionRecover
   }
   const packageJson: ExecutionRecoveryPackage = {
     schemaVersion: 1,
+    targetWorksheetEvidence: record.targetWorksheetEvidence,
     host: "wps",
     operationId: record.executionId,
     taskId: record.resume.taskId,
@@ -94,7 +101,7 @@ export function buildWpsRecoveryPackage(record: WpsUndoRecord): ExecutionRecover
       previewFingerprint: action.beforeFingerprint,
       // 计划的目标指纹只能由**目标值**算出（`afterFingerprint` 是写后回读的现场，
       // 崩溃时可能还没有）。用回读值顶替会让恢复包与账本登记的计划对不上。
-      expectedFingerprint: matrixFingerprintV2(action.values, action.values)
+      expectedFingerprint: action.type==="setNumberFormat" ? formatExpectedFingerprint(asFormatFields(action),1,1) : matrixFingerprintV2(action.values, action.values)
     }))),
     hostVersion: record.resume.context.hostVersion,
     createdAt: record.createdAt,
@@ -102,7 +109,8 @@ export function buildWpsRecoveryPackage(record: WpsUndoRecord): ExecutionRecover
       const formula = action.type === "writeFormulas";
       return {
         actionIndex: index,
-        type: formula ? ("writeFormulas" as const) : ("writeValues" as const),
+        type: action.type==="setNumberFormat" ? "setNumberFormat" as const : formula ? ("writeFormulas" as const) : ("writeValues" as const),
+        ...(action.type==="setNumberFormat" ? {numberFormatRecovery:action.numberFormatRecovery} : {}),
         sheet: action.sheetName,
         range: action.range,
         rowCount: action.rowCount,
@@ -112,8 +120,8 @@ export function buildWpsRecoveryPackage(record: WpsUndoRecord): ExecutionRecover
         // 写后指纹只能由**目标矩阵**算出：恢复时用它证明"这一步写成没有"。
         // `afterFingerprint` 是写后回读的现场，崩溃时可能还没有，不能拿来顶替登记的目标。
         // 公式动作的目标矩阵就是公式文本，指纹口径（formula-first）与账本登记一致。
-        expectedFingerprint: matrixFingerprintV2(action.values, action.values),
-        values: formula ? null : action.values.map(row => [...row]),
+        expectedFingerprint: action.type==="setNumberFormat" ? formatExpectedFingerprint(asFormatFields(action),1,1) : matrixFingerprintV2(action.values, action.values),
+        values: formula || action.type==="setNumberFormat" ? null : action.values.map(row => [...row]),
         formulas: formula ? (action.values as string[][]).map(row => [...row]) : null,
         beforeValues: action.beforeValues.map(row => [...row]),
         beforeFormulas: action.beforeFormulas.map(row => [...row])
@@ -121,6 +129,7 @@ export function buildWpsRecoveryPackage(record: WpsUndoRecord): ExecutionRecover
     }),
     sourceEvidence: {
       version: record.resume.context.version,
+      ...(record.resume.context.calculatedResultEvidence ? {calculatedResultEvidence:record.resume.context.calculatedResultEvidence} : {}),
       hostVersion: record.resume.context.hostVersion,
       sources: record.resume.context.sources.map(source => ({ ...source }))
     }
@@ -217,12 +226,10 @@ export function wpsRecordWithLedgerProgress(
   let changed = false;
   const actions = record.actions.map((action) => {
     /*
-     * 只补"矩阵类值动作"：恢复包只装 `writeValues` / `writeFormulas`（`buildWpsRecoveryPackage`
-     * 会拒绝别的形状），所以只有这两种可能来自"重开后水合出来的缓存"。
-     * 格式动作的"已写入"由逐格格式快照证明，`clearRange` 不进恢复包、执行期已按
-     * 实际影响记进记录 —— 两者都不在这里补算。
+     * 值/公式与 v3 数字格式按已验证的账本进度投影。数字格式的实际后态仍在
+     * rebuildNumberFormatRecovery 中读取核实，不从计划期望构造宿主回读。
      */
-    if (action.type !== "writeValues" && action.type !== "writeFormulas") return action;
+    if (action.type !== "writeValues" && action.type !== "writeFormulas" && action.type!=="setNumberFormat") return action;
     const evidence = wpsLedgerProgress(facts, action);
     const appliedRows = Math.max(action.appliedRows, evidence.appliedRows);
     // 写后指纹只补空缺：已有的是执行期回读的真实现场，不被"账本里的登记值"顶替。
@@ -342,6 +349,12 @@ export async function ensureWpsRecoveryMaterial(
   if (registered !== packageJson.planFingerprint || packageJson.actions.length !== state.totalActions)
     return { kind: "unavailable", detail: "恢复包与账本登记的计划不是同一版。" };
 
+  try {
+    assertWpsTargetWorksheets(application,packageJson.targetWorksheetEvidence,state.workbookIdentity,
+      state.descriptor.actions.map(a=>a.sheet),state.authorizedSheetNames);
+    if(!sameJsonEvidence(packageJson.targetWorksheetEvidence,state.descriptor.targetWorksheetEvidence) ||
+      (existing && !sameJsonEvidence(existing.targetWorksheetEvidence,packageJson.targetWorksheetEvidence))) throw new Error("恢复包与账本的目标身份证据不一致。");
+  } catch(error) {return {kind:"unavailable",detail:error instanceof Error?error.message:"目标身份无法核实。"};}
   if (existing) {
     // 宿主缓存还在：补上"持久材料的到期时间"，让长会话/跨天也能续跑。
     // 这不是延长有效期 —— 时间点来自服务端记录的原始保留期。
@@ -365,7 +378,7 @@ export async function ensureWpsRecoveryMaterial(
      * 并按 `type` 决定它装的是值还是公式。公式动作的 `values` 在包里是 `null`、
      * 公式在 `formulas` 里 —— 这里如果忘了搬，续跑就会拿空矩阵去写。
      */
-    const target = action.type === "writeFormulas" ? action.formulas : action.values;
+    const target = action.type === "setNumberFormat" ? action.beforeValues : action.type === "writeFormulas" ? action.formulas : action.values;
     if (!target) throw new Error(`恢复包动作 ${action.actionIndex} 缺少目标矩阵。`);
     const evidence = wpsLedgerProgress(
       {
@@ -378,7 +391,10 @@ export async function ensureWpsRecoveryMaterial(
     );
     return {
       actionIndex: action.actionIndex,
-      type: action.type === "writeFormulas" ? ("writeFormulas" as const) : ("writeValues" as const),
+      type: action.type === "setNumberFormat" ? "setNumberFormat" as const : action.type === "writeFormulas" ? ("writeFormulas" as const) : ("writeValues" as const),
+      ...(action.type==="setNumberFormat" ? {numberFormatRecovery:action.numberFormatRecovery,
+        formatAction:{type:"setNumberFormat" as const,formatCode:action.numberFormatRecovery!.formatCode},
+        beforeFormatSnapshot:numberFormatSnapshot(action.numberFormatRecovery!.beforeFormat)} : {}),
       sheetIndex: sheetIndexByName(application, action.sheet),
       sheetName: action.sheet,
       range: action.range,
@@ -416,6 +432,7 @@ export async function ensureWpsRecoveryMaterial(
   const record: WpsUndoRecord = {
     version: 2,
     executionId: packageJson.operationId,
+    targetWorksheetEvidence: packageJson.targetWorksheetEvidence,
     planId: packageJson.planId,
     planTitle: packageJson.planTitle,
     createdAt: packageJson.createdAt,

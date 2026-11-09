@@ -33,9 +33,11 @@ export type CurrentActionView = Exclude<CurrentActionKind, "none">;
 export function ComposerActionDock({
   selection,
   views,
-  onSwitch
+  onSwitch,
+  clarificationSwitchable = false
 }: {
   selection: CurrentActionSelection;
+  clarificationSwitchable?: boolean;
   /** 各视图的节点；`null` = 这件事现在没有界面可展开。澄清不在这里（见上）。 */
   views: { review: ReactNode; recovery: ReactNode };
   /** 切到另一件事。没给 = 只说明不切（例如澄清就在下方）。 */
@@ -52,7 +54,7 @@ export function ComposerActionDock({
   if (primary !== null && !views[primary] && others.length === 0) return null;
 
   const switchable = (kind: CurrentActionView): boolean =>
-    Boolean(onSwitch) && (kind === "review" || kind === "recovery");
+    Boolean(onSwitch) && (kind === "review" || kind === "recovery" || (kind === "clarification" && clarificationSwitchable));
 
   return (
     <section

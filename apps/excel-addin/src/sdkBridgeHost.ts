@@ -1,3 +1,11 @@
+import { sameQueryReadTarget } from '@excel-bro/core/sourceAuthorization';
+import {executeRecoverableQuery} from "./queryRecoveryHost";
+import {executeReadonlyQuery,isTrustedReadonlyQuery} from "./readonlyQuery";
+import {readOfficeReadonlyQueryInput} from "./officeReadonlyQueryInput";
+import {readOfficeWholeSheetInput} from "./wholeSheetInput";
+import {WholeInputIdentityUnavailable} from "@excel-bro/core/wholeSheetInput";
+import {recordQueryInputs} from "@excel-bro/core/calculatedResultEvidence";
+import { recordCalculatedInputs, invalidateCalculatedReads } from "@excel-bro/core/calculatedResultEvidence";
 /**
  * Excel（Office.js）侧的桥宿主适配器。
  *
@@ -62,6 +70,7 @@ export interface SdkBridgeBindingOptions {
 
 /** 只影响「怎么执行」的部分。 */
 export interface SdkBridgeExecutionOptions {
+  queryFence?: (taskId: string) => import('./contracts').QueryTableArguments | undefined | Promise<import("./contracts").QueryTableArguments | undefined>;
   /**
    * 每次执行前调用一次，**重新读**当前授权、工作簿身份与来源指纹。
    *
@@ -96,8 +105,11 @@ export function createSdkBridgeBinding(
 
 /** 本地确定性查询失败 → 服务端固定错误码。绝不把异常文本回给模型。 */
 export function bridgeErrorCode(reason: unknown): string {
+  if (reason instanceof WholeInputIdentityUnavailable) return "identity_unavailable";
   if (reason instanceof DataToolExecutionError) {
     switch (reason.code) {
+      case "HOST_UNAVAILABLE":
+        return "host_unavailable";
       case "SCOPE_VIOLATION":
         return "unauthorized_scope";
       case "TOOL_LIMIT_EXCEEDED":
@@ -144,7 +156,7 @@ export function createSdkBridgeHostPorts(
     verify: (_current, call) =>
       verifyBridgeAuthorizationOrRefuse(binding, call, () => options.liveContext()),
 
-    execute: async (_current, call): Promise<BridgeCallOutcome> => {
+    execute: async (current, call): Promise<BridgeCallOutcome> => {
       let live: SdkBridgeLiveContext;
       try {
         /*
@@ -157,6 +169,24 @@ export function createSdkBridgeHostPorts(
         return { kind: "error", errorCode: BRIDGE_UNVERIFIABLE_ERROR_CODE };
       }
       try {
+        const fence = await options.queryFence?.(current.taskId);
+        if (fence) {
+          if (current.planningGoal !== 'read_only' || call.tool !== 'query_table' ||
+              !sameQueryReadTarget(fence, call.arguments as QueryTableArguments, live.authorizedSheetNames))
+            return { kind: 'error', errorCode: 'unauthorized_scope' };
+          call = { ...call, arguments: fence };
+        }
+        const readonly=isTrustedReadonlyQuery(current,call);
+        if(readonly && call.tool==="query_table") {
+          const verdict=await verifyBridgeAuthorizationOrRefuse(current,call,()=>live);
+          if(!verdict.ok)return {kind:"error",errorCode:verdict.errorCode};
+          const result=await executeReadonlyQuery(call,live.authorizedSheetNames,live.activeWorksheet,
+            (name,range,budget)=>readOfficeReadonlyQueryInput(name,live.authorizedSheetNames,range,budget,options.signal));
+          const after=await verifyBridgeAuthorizationOrRefuse(current,call,()=>options.liveContext());
+          if(!after.ok)return {kind:"error",errorCode:after.errorCode};
+          invalidateCalculatedReads(current.taskId);
+          return {kind:"result",result};
+        }
         if (call.tool === "prepare_python_data") {
           const sources = asPreparePythonSources(call.arguments);
           const blocks = await prepareData(
@@ -173,8 +203,18 @@ export function createSdkBridgeHostPorts(
             binding.taskId,
             blocks.map((block) => sources[block.sourceIndex]?.sheet ?? "").filter(Boolean)
           );
+          recordCalculatedInputs(binding.taskId, sources, blocks);
           return { kind: "result", result: { datasets: blocks } };
         }
+        const query=await executeRecoverableQuery(call,live.authorizedSheetNames,live.activeWorksheet,
+          (name,range)=>readOfficeWholeSheetInput(name,live.authorizedSheetNames,options.signal,range));
+        if(query) {
+          recordTrustedToolReads(binding.taskId,query.sourceSheets);
+          if(query.queryRecoveryEvidence)recordQueryInputs(binding.taskId,query.queryRecoveryEvidence);
+          else invalidateCalculatedReads(binding.taskId);
+          return {kind:"result",result:query};
+        }
+        invalidateCalculatedReads(binding.taskId);
         const result = await execute(
           {
             // 用桥上的操作 ID 作为请求身份，便于把本地结果与那次调用对上。

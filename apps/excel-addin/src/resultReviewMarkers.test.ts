@@ -18,12 +18,15 @@ import {
   recoverExcelResultMarks
 } from "./resultReviewMarkers";
 
-type RuleState = { id: string; type: string; formula: string; deleted: boolean; borderColor: string; fillColor: string | null; sheet?: string; range?: string };
+type RuleState = { id: string; type: string; formula: string; deleted: boolean; borderColor: string; fillColor: string | null; sheet?: string; range?: string; visibleIn?: string[] };
 
-function installExcel(options: { failOnAdd?: number; failOnDelete?: boolean; ignoreDelete?: boolean } = {}) {
+function installExcel(options: { failOnAdd?: number; failOnDelete?: boolean; ignoreDelete?: boolean; invalidateHandlesOnDelete?: boolean } = {}) {
   const rules: RuleState[] = [];
   let seq = 0;
-  const makeRule = (state: RuleState) => ({
+  let generation = 0;
+  const makeRule = (state: RuleState) => {
+    const observedGeneration = generation;
+    return {
     id: state.id,
     type: state.type,
     custom: {
@@ -44,10 +47,11 @@ function installExcel(options: { failOnAdd?: number; failOnDelete?: boolean; ign
     },
     load: () => {},
     delete: () => {
+      if (options.invalidateHandlesOnDelete && observedGeneration !== generation) throw new Error("stale conditional-format proxy");
       if (options.failOnDelete) throw new Error("删除被宿主拒绝");
-      if (!options.ignoreDelete) state.deleted = true;
+      if (!options.ignoreDelete) { state.deleted = true; generation += 1; }
     }
-  });
+  }; };
   const contexts = {
     sync: async () => {},
     workbook: {
@@ -70,7 +74,7 @@ function installExcel(options: { failOnAdd?: number; failOnDelete?: boolean; ign
                 return rule;
               },
               get items() {
-                return rules.filter(rule => !rule.deleted && (!rule.sheet || rule.sheet === sheet) && (!rule.range || rule.range === range)).map(makeRule);
+                return rules.filter(rule => !rule.deleted && (!rule.sheet || rule.sheet === sheet) && (!rule.range || rule.range === range || rule.visibleIn?.includes(range))).map(makeRule);
               },
               load: () => {}
             },
@@ -264,4 +268,41 @@ it('ID 丢失且同区域出现多个完全相同的归属公式时拒绝猜测'
  host.rules[0].id='recreated';host.rules.push({...host.rules[0],id:'duplicate'});
  await expect(clearExcelResultMarks(marks)).rejects.toThrow('归属不唯一');
  expect(host.live()).toHaveLength(3);expect(loadExcelResultMarks()).not.toBeNull();
+});
+
+it.each(['direct','reload'] as const)('三个区域返回相同规则 ID：%s 一次清完本次标记，保留各区用户规则',async route=>{
+ const host=installExcel();
+ const ranges=['B2','B3','B4'];
+ const marks=await markExcelResult({actions:ranges.map(range=>({type:'writeValues',sheet:'Sheet1',range,values:[[1]]}))} as never,identity.value);
+ // ID is observed through different range collections; never use it alone to
+ // collapse independently verified handles from those collections.
+ for(const rule of host.rules)rule.id='same-id';
+ for(const entry of marks.entries)entry.id='same-id';
+ for(const range of ranges)host.rules.push({id:`user-${range}`,sheet:'Sheet1',range,type:'Custom',formula:`=${range}>0`,deleted:false,borderColor:'#B8860B',fillColor:'#FFF3B0'});
+ if(route==='direct')await clearExcelResultMarks(marks);
+ else expect(await recoverExcelResultMarks()).toContain('已清理');
+ expect(host.live().map(r=>r.id)).toEqual(ranges.map(r=>`user-${r}`));
+ expect(loadExcelResultMarks()).toBeNull();
+});
+
+it('删除前重新取得当前区域句柄，其他区域的代理失效不会导致只清掉一格',async()=>{
+ const host=installExcel({invalidateHandlesOnDelete:true});
+ const marks=await markExcelResult({actions:['B2','B3','B4'].map(range=>({type:'writeValues',sheet:'Sheet1',range,values:[[1]]}))} as never,identity.value);
+ await clearExcelResultMarks(marks);
+ expect(host.live()).toHaveLength(0);expect(loadExcelResultMarks()).toBeNull();
+});
+
+it('相交区域重新枚举规则，不重用前一区域已失效的代理',async()=>{
+ const host=installExcel({invalidateHandlesOnDelete:true});const ranges=['B2:B3','B3:B4'];
+ const marks=await markExcelResult({actions:ranges.map(range=>({type:'writeValues',sheet:'Sheet1',range,values:[[1],[2]]}))} as never,identity.value);
+ for(const rule of host.rules)rule.visibleIn=ranges;
+ await clearExcelResultMarks(marks);
+ expect(host.live()).toHaveLength(0);
+});
+
+it('后一个区域归属已改动时，在删除前一个区域前停止，保留全部规则',async()=>{
+ const host=installExcel();const marks=await markExcelResult(plan,identity.value);
+ host.rules[1].formula='=B1>100';
+ await expect(clearExcelResultMarks(marks)).rejects.toThrow('标记已被修改');
+ expect(host.live()).toHaveLength(2);expect(loadExcelResultMarks()).not.toBeNull();
 });

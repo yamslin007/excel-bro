@@ -50,6 +50,16 @@ describe("Office action checkpoint recovery", () => {
     fontColor: "#000000"
   };
 
+  it("number-format recovery requires distinguishable evidence and unchanged content", () => {
+    const action: ExcelAction = {type:"setNumberFormat",sheet:"Sheet1",range:"A1",formatCode:"0.00"};
+    expect(classifyOfficeActionState(action,before,{...baseObserved,numberFormat:[["0.00"]]})).toBe("applied");
+    expect(classifyOfficeActionState(action,before,baseObserved)).toBe("not_applied");
+    expect(classifyOfficeActionState(action,{...before,numberFormat:[["0.00"]]},
+      {...baseObserved,numberFormat:[["0.00"]]})).toBe("unknown");
+    expect(classifyOfficeActionState(action,before,{...baseObserved,numberFormat:[["0.00"]],formulas:[["manual edit"]]})).toBe("unknown");
+    expect(classifyOfficeActionState(action,before,{...baseObserved,numberFormat:[]})).toBe("unknown");
+  });
+
   it("distinguishes an applied write, an untouched range and an unknown conflict", () => {
     const action: ExcelAction = {
       type: "writeValues",

@@ -1,4 +1,4 @@
-import { act, useEffect, type ReactElement, type ReactNode } from "react";
+import { act, useEffect, useState, type ReactElement, type ReactNode } from "react";
 import type { AuthorizedTarget } from "@excel-bro/core/authorizedTarget";
 import { SCOPE_ADMISSION_MESSAGES } from "@excel-bro/core/scopeAdmission";
 import { createRoot } from "react-dom/client";
@@ -28,17 +28,25 @@ vi.mock("./WpsAgentPanel", () => ({
     selectedSheetIndexes,
     scopeDock,
     scopeOverlay,
+    onAuthorizeTarget,
+    resolveSelectedSheetIndexes,
     onScopeConfirmationReady
   }: {
     selectedSheetIndexes: readonly number[];
     scopeDock?: ReactNode;
     scopeOverlay?: ReactNode;
+    onAuthorizeTarget?: (indexes:number[])=>void;
+    resolveSelectedSheetIndexes?: ()=>readonly number[];
     onScopeConfirmationReady?: (handler: ((target: AuthorizedTarget) => Promise<boolean>) | null) => void;
   }) {
+    const [resolved,setResolved]=useState<string|null>(null);
     useEffect(() => { onScopeConfirmationReady?.(scopeAuthorization); return () => onScopeConfirmationReady?.(null); }, [onScopeConfirmationReady]);
     return (
     <div>
       <div className="panel-committed">{selectedSheetIndexes.join(",")}</div>
+      <button className="test-adopt" onClick={()=>onAuthorizeTarget?.([1])}>模拟已通过守卫的范围确认</button>
+      <button className="test-resolve" onClick={()=>setResolved((resolveSelectedSheetIndexes?.()??[]).join(","))}>解析已确认范围</button>
+      <div className="panel-resolved">{resolved}</div>
       {scopeDock}
       {/* 面板本体住在独立呈现层里；替身要把它也渲染出来，否则判据查不到它。 */}
       {scopeOverlay ? <div className="scope-layer">{scopeOverlay}</div> : null}
@@ -159,6 +167,22 @@ afterEach(() => {
 });
 
 describe("数据范围：勾选即授权", () => {
+  it("analysis confirmation from automatic scope keeps the selected worksheet when resolving immediately afterwards",async()=>{
+    const {container}=await mount(<WpsProbePanel/>);
+    expect(committed(container)).toBe("1");
+    await click(container.querySelector(".test-adopt"));
+    await click(container.querySelector(".test-resolve"));
+    expect(container.querySelector(".panel-resolved")?.textContent).toBe("1");
+    expect(container.textContent).not.toContain("固定工作表身份已变化");
+  });
+  it("confirmed scope does not survive a later workbook change",async()=>{
+    const {container}=await mount(<WpsProbePanel/>);
+    await click(container.querySelector(".test-adopt"));
+    listWpsWorksheetsMock.mockReturnValue({...metadataWith([{index:1,name:"订单",isActive:true},{index:2,name:"明细"}]),name:"另一簿.xlsx",fullName:"C:\\数据\\另一簿.xlsx"});
+    await click(container.querySelector(".test-resolve"));
+    expect(container.querySelector(".panel-resolved")?.textContent).toBe("");
+    expect(committed(container)).toBe("1"); // Fail closed without silently adopting the new workbook.
+  });
   it("a rejected footer confirmation keeps the picker open and the old authorization", async () => {
     const { container } = await mount(<WpsProbePanel />);
     getWpsApplicationMock.mockReturnValue(hostApplication(2));

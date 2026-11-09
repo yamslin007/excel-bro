@@ -807,8 +807,9 @@ def test_sdk_unsupported_combine_reports_capability_without_host_read(monkeypatc
         asyncio.run(claude_sdk_agent.run_sdk_plan(_plan_request(hostId=host_id), _connection()))
 
 
+@pytest.mark.parametrize("goal", [None, "read_only"])
 def test_sdk_query_table_loop_returns_typed_receipt_then_local_result(
-    monkeypatch, tmp_path
+    monkeypatch, tmp_path, goal
 ):
     """完整闭环：query_table → 桥 → 真实登记 → 有类型回执 → submit_local_result。"""
     def step_1(_results):
@@ -826,7 +827,7 @@ def test_sdk_query_table_loop_returns_typed_receipt_then_local_result(
         [step_1, step_2], task_id="turn-bridge-0001", delivered_result=_result(),
     )
     _install(monkeypatch, tmp_path, fake)
-    request = _plan_request()
+    request = _plan_request(planningGoal=goal)
     response = asyncio.run(claude_sdk_agent.run_sdk_plan(request, _connection()))
 
     assert response.kind == "answer"
@@ -910,10 +911,11 @@ def _binding_body(task_id: str) -> dict:
     }
 
 
-def test_bridge_endpoints_poll_then_receipt():
+@pytest.mark.parametrize("goal", [None, "read_only", "write_preview"])
+def test_bridge_endpoints_poll_then_receipt(goal):
     from server.app.task_bridge import task_tool_bridge
 
-    binding = _binding()
+    binding = _binding(planning_goal=goal)
 
     async def scenario():
         session = task_tool_bridge.open(binding)
@@ -932,6 +934,7 @@ def test_bridge_endpoints_poll_then_receipt():
             calls = poll.json()["calls"]
             assert len(calls) == 1
             call = calls[0]
+            assert call["planningGoal"] == goal
             assert call["arguments"] == {"mode": "rows", "fields": ["类别"]}
             posted = await client.post(
                 "/api/sdk/tool-bridge/receipt",

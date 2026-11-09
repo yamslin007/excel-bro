@@ -922,6 +922,7 @@ async function officeExecutionResponse(
 }
 
 export async function registerOfficeExecution(input: {
+  taskOrigin?:import("./contracts").ExecutionTaskOrigin;
   operationId: string;
   plan: AnalysisPlan;
   authorizedSheetNames: string[];
@@ -1143,6 +1144,7 @@ async function wpsExecutionResponse(
  * 想传整份计划在编译期就过不去。
  */
 export async function registerWpsExecution(input: {
+  taskOrigin?:import("./contracts").ExecutionTaskOrigin;
   operationId: string;
   descriptor: WpsRecoveryDescriptor;
   authorizedSheetNames: string[];
@@ -2093,4 +2095,47 @@ export async function confirmWorksheetCheckpointBackup(input: import("./contract
   }));
   assertWorksheetCheckpointResult(result, input.operationId);
   return result;
+}
+
+
+/** Idempotent task-linked successor. Returning a record is not permission to write:
+ * only the winning creator has ownerToken; retries must use existing claim rules. */
+export async function continueOfficeCellCopy(parentOperationId:string, expectedRevision:number,
+  registration:Parameters<typeof registerOfficeExecution>[0], noWrite=false):Promise<OfficeExecutionState> {
+  const response=await fetch(`${API_BASE_URL}/api/office/executions/${encodeURIComponent(parentOperationId)}/continue-copy`,{
+    method:"POST",headers:{"Content-Type":"application/json"},body:JSON.stringify({expectedRevision,noWrite,registration:{...registration,confirmed:true}})});
+  return officeExecutionResponse(response,"无法交接原复制任务");
+}
+export async function continueWpsCellCopy(parentOperationId:string, expectedRevision:number,
+  registration:Parameters<typeof registerWpsExecution>[0],recoveryPackageJson:string,noWrite=false):Promise<WpsExecutionState> {
+  assertWpsRecoveryDescriptor(registration.descriptor);
+  const response=await fetch(`${API_BASE_URL}/api/wps/executions/${encodeURIComponent(parentOperationId)}/continue-copy`,{
+    method:"POST",headers:{"Content-Type":"application/json"},body:JSON.stringify({expectedRevision,noWrite,recoveryPackageJson,registration:{...registration,confirmed:true}})});
+  return wpsExecutionResponse(response,"无法交接原复制任务");
+}
+
+/** Follow only committed links, keeping the original task and workbook binding. Read-only. */
+export async function getOfficeExecutionContinuation(id:string,load=getOfficeExecutionStatus):Promise<OfficeExecutionState>{
+ let state=await load(id);const identity=state.workbookIdentity,task=state.taskId,seen=new Set([id]);
+ while(state.successorOperationId){
+  const parent=state.operationId,next=state.successorOperationId;
+  if(seen.has(next)||seen.size>20)throw new Error("后继关联异常，保留现场。");seen.add(next);
+  state=await load(next);
+  if(state.parentOperationId!==parent||state.workbookIdentity!==identity||state.taskId!==task)throw new Error("后继身份归属不一致。");
+ }return state;
+}
+export async function getWpsExecutionContinuation(id:string,load=getWpsExecutionStatus):Promise<WpsExecutionState>{
+ let state=await load(id);const identity=state.workbookIdentity,task=state.taskId,seen=new Set([id]);
+ while(state.successorOperationId){
+  const parent=state.operationId,next=state.successorOperationId;
+  if(seen.has(next)||seen.size>20)throw new Error("后继关联异常，保留现场。");seen.add(next);
+  state=await load(next);
+  if(state.parentOperationId!==parent||state.workbookIdentity!==identity||state.taskId!==task)throw new Error("后继身份归属不一致。");
+ }return state;
+}
+
+export async function claimCellCopyRestore(host:"office"|"wps",operationId:string,expectedRevision:number):Promise<void>{
+ const response=await fetch(`${API_BASE_URL}/api/${host}/executions/${encodeURIComponent(operationId)}/restore-copy`,{
+  method:"POST",headers:{"Content-Type":"application/json"},body:JSON.stringify({expectedRevision,confirmed:true})});
+ await responseJson<unknown>(response);
 }

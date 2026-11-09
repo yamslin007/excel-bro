@@ -50,7 +50,7 @@ export function capabilityHost(names = ["明细"], rows = 8, columns = 8) {
       });
       return result;
     };
-    return {Name,Index:index+1,ProtectContents:false,Range, get UsedRange() { return Range(`A1:${String.fromCharCode(64 + columns)}${rows}`); }};
+    return {Name,SId:index+101,Index:index+1,ProtectContents:false,Range, get UsedRange() { return Range(`A1:${String.fromCharCode(64 + columns)}${rows}`); }};
   });
   const storage=new Map<string,unknown>();
   const book={Name:"test.xlsx",FullName:"C:\\Data\\test.xlsx",Path:"C:\\Data",ReadOnly:false,

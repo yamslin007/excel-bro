@@ -162,8 +162,10 @@ export function clearPendingWpsExecution(
  * 因为 `declaredFormatFields` 只会产出已验证的属性。
  */
 export function wpsRecoveryDescriptor(prepared: WpsPreparedPlan): WpsRecoveryDescriptor {
+  const resumeContext = wpsResumeContext(prepared);
   return {
-    ...(wpsResumeContext(prepared) ? {resumeContext: wpsResumeContext(prepared)} : {}),
+    ...(resumeContext ? {resumeContext} : {}),
+    targetWorksheetEvidence: prepared.targetWorksheetEvidence,
     actions: prepared.actions.map((action, index) => {
       const source = prepared.plan.actions[action.actionIndex];
       const shared = {
@@ -202,7 +204,8 @@ export function wpsRecoveryDescriptor(prepared: WpsPreparedPlan): WpsRecoveryDes
             action.rowCount,
             action.columnCount
           ),
-          formatFields: [...formatFields]
+          formatFields: [...formatFields],
+          ...(resumeContext?.version === 3 ? { contentFingerprint: action.previewFingerprint } : {})
         };
       }
       return {
@@ -221,6 +224,7 @@ export function wpsRecoveryDescriptor(prepared: WpsPreparedPlan): WpsRecoveryDes
  * 一次性完成，注册请求里不出现任何单元格矩阵。
  */
 export async function registerWpsWriteIntent(input: {
+  taskOrigin?:import("../../excel-addin/src/contracts").ExecutionTaskOrigin;
   operationId: string;
   prepared: WpsPreparedPlan;
   authorizedSheetNames: string[];
@@ -229,6 +233,7 @@ export async function registerWpsWriteIntent(input: {
 }): Promise<WpsExecutionState> {
   return registerWpsExecution({
     operationId: input.operationId,
+    taskOrigin:input.taskOrigin,
     descriptor: wpsRecoveryDescriptor(input.prepared),
     authorizedSheetNames: input.authorizedSheetNames,
     workbookIdentity: input.workbookIdentity,

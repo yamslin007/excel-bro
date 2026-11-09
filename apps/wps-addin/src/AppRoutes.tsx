@@ -14,6 +14,9 @@ import { isDev } from "./isDev";
  * 「WPS 格式能力 · 受控探测」三颗按钮）。它在真实宿主里独占一整行、又只是开发诊断入口，
  * 已按产品要求**整条移除**。诊断页本身保留：DEV 下直接改地址栏 hash
  * （`#/wide-view-poc` / `#/dev-format-probe`）仍可进入，非 DEV 依旧打不开。
+ *
+ * 原生选区探测（InputBox Type=8）不是独立路由页：它作为内嵌折叠区挂在
+ * 主面板「来源读取诊断」里（可点击展开），避免要求用户寻找地址栏 hash。
  */
 export function AppRoutes() {
   const { hash } = useWpsHashRoute();

@@ -226,11 +226,15 @@ describe("composerPrimaryAction 的可辨识性", () => {
 
 describe("running draft safety", () => {
   it.each([false, true])("write/readback blocks dispatch even with draft=%s", (hasInput) => {
-    const action = composerPrimaryAction({hasInput, taskRunning:true, controllerAlive:true, uninterruptible:true});
+    // Writing/readback is still running; it has not reached a paused safe boundary.
+    const action = composerPrimaryAction({ hasInput, paused: false, taskRunning: true, controllerAlive: true, uninterruptible: true });
     expect(action.disabled).toBe(true); expect(action.invoke).toBeNull();
+    expect(action.reason).toBe(PRIMARY_PAUSE_UNINTERRUPTIBLE);
   });
   it("a draft cannot restart a task whose controller is already gone", () => {
-    const action = composerPrimaryAction({hasInput:true, taskRunning:true, controllerAlive:false});
+    // A lost controller leaves an unresolved running task, not a confirmed pause.
+    const action = composerPrimaryAction({ hasInput: true, paused: false, taskRunning: true, controllerAlive: false });
     expect(action.disabled).toBe(true); expect(action.invoke).toBeNull();
+    expect(action.reason).toBe(PRIMARY_PAUSE_UNAVAILABLE);
   });
 });

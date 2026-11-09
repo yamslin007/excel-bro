@@ -15,6 +15,7 @@ import type {
 } from "../contracts";
 import {
   checkpointBindingInScope,
+  checkpointBindingFromSummary,
   parseWorksheetCheckpointBindings,
   serializeWorksheetCheckpointBindings,
   withWorksheetCheckpointBinding,
@@ -66,6 +67,7 @@ export function useWorksheetCheckpoint(host: "excel" | "wps-et") {
   const bindings = useRef<WorksheetCheckpointBinding[]>([]);
   /** 本次挂载已经查过状态的 operationId；刷新后不重复查询，更不会重新执行。 */
   const hydrated = useRef(new Set<string>());
+  const discovered = useRef(new Map<string,Promise<boolean>>());
   const storageKey = `excel-bro.worksheet-checkpoints.${host}.v1`;
   const entriesRef = useRef<WorksheetCheckpointEntry[]>(entries);
   entriesRef.current = entries;
@@ -125,6 +127,27 @@ export function useWorksheetCheckpoint(host: "excel" | "wps-et") {
    * 从「备份与恢复」按工作簿身份找回。
    */
   async function hydrate(scope: WorksheetCheckpointScope) {
+    const key=JSON.stringify(scope);
+    const identity=scope.workbookIdentity;
+    if(identity && !discovered.current.has(key)) {
+      const discover=async()=>{try {
+        const workbookPath=host==="wps-et"?identity.replace(/^wps-path:/,""):identity;
+        const summaries=await listWorksheetCheckpoints({workbookPath,host});
+        for(const summary of summaries) {
+          const binding=checkpointBindingFromSummary(summary,scope);
+          if(!binding)continue;
+          const existing=findBinding(binding.operationId);
+          if(existing && (existing.conversationId && existing.conversationId!==binding.conversationId ||
+            existing.workbookIdentity && existing.workbookIdentity!==binding.workbookIdentity ||
+            existing.requestMessageId && existing.requestMessageId!==binding.requestMessageId))continue;
+          rememberBinding(binding);
+        }
+        return true;
+      } catch { return false; /* Existing bindings remain readable; never assume absence. */ }};
+      discovered.current.set(key,discover());
+    }
+    const discoveryOk=await discovered.current.get(key) ?? false;
+    if(!discoveryOk)discovered.current.delete(key);
     const targets = bindings.current.filter(binding =>
       checkpointBindingInScope(binding, scope) && !hydrated.current.has(binding.operationId));
     for (const binding of targets) {
@@ -133,6 +156,7 @@ export function useWorksheetCheckpoint(host: "excel" | "wps-et") {
       if (entriesRef.current.some(entry => entry.operationId === binding.operationId && entry.result)) continue;
       await refresh(binding.operationId);
     }
+    return discoveryOk;
   }
 
   async function refresh(operationId: string) {
@@ -156,12 +180,19 @@ export function useWorksheetCheckpoint(host: "excel" | "wps-et") {
     if (!context.conversationId || !context.workbookIdentity) {
       throw new Error("无法确认本次操作属于哪个会话或工作簿，未删除。");
     }
-    const existing = issued.current.get(key);
+    inFlight.current=true;setPending(true);
+    try {
+    const discoveryOk=await hydrate(context);
+    const matches=context.requestMessageId?bindings.current.filter(binding=>
+      checkpointBindingInScope(binding,context)&&binding.requestMessageId===context.requestMessageId):[];
+    if(matches.length>1)throw new Error("该请求对应多条结构操作记录，已保留现场；请到备份与恢复分别核对，不重复删除。");
+    const existing = issued.current.get(key) ?? matches[0]?.operationId;
     if (existing) {
       // 同一任务只允许一次原生删除：重新进入只查状态。
       if (context.beforeResume || context.onCompleted) contexts.current.set(existing, context);
       return (await refresh(existing))?.status === "completed";
     }
+    if(!discoveryOk)throw new Error("未能查询本次请求的结构操作记录，未派发新的删除；请恢复连接后重试核对。");
     const operationId = crypto.randomUUID().replace(/-/g, "");
     const binding: WorksheetCheckpointBinding = {
       operationId,
@@ -173,13 +204,13 @@ export function useWorksheetCheckpoint(host: "excel" | "wps-et") {
     rememberBinding(binding);
     issued.current.set(key, operationId);
     contexts.current.set(operationId, context);
-    inFlight.current = true; setPending(true);
     patchEntry(operationId, { result: undefined, error: undefined });
     try {
       const result = await executeWorksheetDeletion({
         ...input,
         host,
         operationId,
+        workbookIdentity: binding.workbookIdentity ?? undefined,
         conversationId: binding.conversationId ?? undefined,
         requestMessageId: binding.requestMessageId ?? undefined
       });
@@ -187,6 +218,7 @@ export function useWorksheetCheckpoint(host: "excel" | "wps-et") {
       return result.status === "completed";
     } catch {
       return (await refresh(operationId))?.status === "completed";
+    }
     } finally { inFlight.current = false; setPending(false); }
   }
 

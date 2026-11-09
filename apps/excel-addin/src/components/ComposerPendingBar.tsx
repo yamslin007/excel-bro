@@ -1,4 +1,4 @@
-import { useEffect, useState, type ReactNode } from "react";
+import { useEffect, useRef, useState, type ReactNode } from "react";
 import {
   composerPendingSummary,
   type ComposerPendingItem
@@ -24,7 +24,19 @@ export function ComposerPendingBar({
   children: ReactNode;
 }) {
   const summary = composerPendingSummary(items);
-  const [open, setOpen] = useState(summary.defaultOpen);
+  const attentionKeys = items.flatMap(item => item.attentionKey ? [item.attentionKey] : []);
+  const attentionKey = JSON.stringify([...attentionKeys].sort());
+  const seenAttention = useRef(new Set<string>());
+  const previousAttentionCount = useRef(0);
+  const [open, setOpen] = useState(summary.defaultOpen || attentionKeys.length > 0);
+  useEffect(() => {
+    const keys: string[] = JSON.parse(attentionKey);
+    const hasNew = keys.some(key => !seenAttention.current.has(key));
+    keys.forEach(key => seenAttention.current.add(key));
+    if (hasNew) setOpen(true);
+    else if (!keys.length && previousAttentionCount.current > 0 && !summary.defaultOpen) setOpen(false);
+    previousAttentionCount.current = keys.length;
+  }, [attentionKey, summary.defaultOpen]);
   // 一旦出现必须点的事项（例如进入正式待审阅），立刻展开，不等用户去找。
   useEffect(() => {
     if (summary.defaultOpen) setOpen(true);
