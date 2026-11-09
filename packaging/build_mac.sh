@@ -1,6 +1,14 @@
 #!/bin/bash
 set -euo pipefail
 
+# No Developer ID / notarization pipeline is configured yet. Never silently
+# turn a release request into an unsigned installer.
+DISTRIBUTION="${MACOS_DISTRIBUTION:-development}"
+if [[ "$DISTRIBUTION" != "development" ]]; then
+    echo "Release blocked: Developer ID signing and Apple notarization are not configured. Only MACOS_DISTRIBUTION=development is supported." >&2
+    exit 2
+fi
+
 PROJECT_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 WORK_DIR="$PROJECT_ROOT/.tmp/installer-mac"
 APP_STAGE_DIR="$WORK_DIR/app"
@@ -12,7 +20,7 @@ MANIFEST_PATH="$PROJECT_ROOT/apps/excel-addin/manifest.xml"
 
 APP_VERSION="$(python3 -c 'import json; print(json.load(open("'"$PROJECT_ROOT"'/package.json"))["version"])')"
 ARCH="$(uname -m)"
-INSTALLER_NAME="Excel-Bro-Setup-$APP_VERSION-$ARCH.pkg"
+INSTALLER_NAME="Excel-Bro-Dev-Unsigned-$APP_VERSION-$ARCH.pkg"
 INSTALLER_PATH="$OUTPUT_DIR/$INSTALLER_NAME"
 
 python3 - "$MANIFEST_PATH" <<'PY'
@@ -99,5 +107,10 @@ productbuild \
     --package "$WORK_DIR/excel-bro-component.pkg" \
     "$INSTALLER_PATH"
 shasum -a 256 "$INSTALLER_PATH" > "$INSTALLER_PATH.sha256"
+cat > "$INSTALLER_PATH.distribution.json" <<EOF
+{"distribution":"development","developerIdSigned":false,"appleNotarized":false,"gatekeeperApproved":false,"architecture":"$ARCH","version":"$APP_VERSION"}
+EOF
+cp "$PROJECT_ROOT/packaging/mac/INSTALL-DEVELOPMENT.md" "$OUTPUT_DIR/INSTALL-DEVELOPMENT.md"
 
-echo "已生成：$INSTALLER_PATH"
+echo "已生成未签名内部测试包：$INSTALLER_PATH"
+echo "未取得 Apple 公证，不是可默认通过 Gatekeeper 的正式发行包。参阅 INSTALL-DEVELOPMENT.md。"

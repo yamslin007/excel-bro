@@ -1,6 +1,11 @@
 from __future__ import annotations
 
 from pathlib import Path
+import os
+import shutil
+import subprocess
+
+import pytest
 
 
 PROJECT_ROOT = Path(__file__).resolve().parents[2]
@@ -121,4 +126,26 @@ def test_workflow_builds_arm64_mac_installer() -> None:
     assert "arm64" in workflow
     assert "workflow_dispatch" in workflow
     assert "bash packaging/build_mac.sh" in workflow
-    assert "dist/Excel-Bro-Setup-*.pkg" in workflow
+    assert "dist/Excel-Bro-Dev-Unsigned-*.pkg" in workflow
+    assert "softprops/action-gh-release" not in workflow
+
+
+@pytest.mark.parametrize("mode", ["release", "signed", "unknown"])
+def test_unsigned_pipeline_rejects_release_before_running_any_build_tool(tmp_path, mode) -> None:
+    if os.name == "nt":
+        git = shutil.which("git")
+        bash = Path(git).parents[1] / "bin/bash.exe" if git else None
+        if not bash or not bash.exists():
+            pytest.skip("Git Bash is unavailable; never substitute WSL")
+    else:
+        bash = shutil.which("bash")
+        if not bash:
+            pytest.skip("Bash unavailable")
+    # The guard precedes even PROJECT_ROOT resolution and external tool calls.
+    # A no-tools PATH prevents a regression from starting npm, rm or pkgbuild.
+    env = {**os.environ, "MACOS_DISTRIBUTION": mode, "PATH": str(tmp_path)}
+    result = subprocess.run([str(bash), "--noprofile", "--norc", str(BUILD_SCRIPT_PATH)],
+                            env=env, capture_output=True, text=True, timeout=10)
+    assert result.returncode == 2, result.stderr
+    assert "Developer ID signing and Apple notarization are not configured" in result.stderr
+    assert not list(tmp_path.iterdir())

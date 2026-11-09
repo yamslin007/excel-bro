@@ -1,0 +1,54 @@
+/* Temporary A/B probe, not a permanent theme or a confirmed black-screen fix. */
+html {
+  --color-background: #ffffff !important;
+  --color-background-subtle: #ffffff !important;
+  --color-surface: #f8faf8 !important;
+  --color-text-primary: #27352e !important;
+  --color-text-secondary: #57665e !important;
+  --color-text-tertiary: #57665e !important;
+  --appearance-reading-bg: #ffffff !important;
+  --appearance-reading-secondary: #57665e !important;
+  --appearance-input-bg: #ffffff !important;
+  --appearance-card-bg: #ffffff !important;
+}
+html, body, #root, .probe-shell, .wps-chat-shell {
+  background: #ffffff !important;
+  color: #27352e !important;
+  color-scheme: light !important;
+}
+.wps-chat-shell, .wps-chat-shell *,
+.wps-chat-shell::before, .wps-chat-shell::after,
+.wps-chat-shell *::before, .wps-chat-shell *::after {
+  -webkit-backdrop-filter: none !important;
+  backdrop-filter: none !important;
+  filter: none !important;
+  animation: none !important;
+  transition: none !important;
+}
+/* Remove only the decorative wallpaper layers, never dialogs or notices. */
+.wps-chat-shell::before, .wps-chat-shell::after {
+  content: none !important;
+  background-image: none !important;
+  transform: none !important;
+}
+.wps-chat-shell .message-stream-shell,
+.wps-chat-shell .message-stream,
+.wps-chat-shell .composer,
+.wps-chat-shell .composer-box,
+.wps-chat-shell .conversation-reading {
+  background: #ffffff !important;
+  color: #27352e !important;
+}
+/* Independent paint marker: its position also exposes the WebView's right edge. */
+body::after {
+  content: "纯色绘制诊断（非正式修复）";
+  position: fixed;
+  top: 0;
+  right: 0;
+  z-index: 2147483647;
+  background: #fff0a3;
+  color: #202020;
+  padding: 4px 6px;
+  font: 12px/1.4 sans-serif;
+  pointer-events: none;
+}
