@@ -1,9 +1,12 @@
+import { ReviewTargetConflictError } from '@excel-bro/core/resultReview';
 import {assertOfficeTargetWorksheets, captureOfficeTargetWorksheets, officeRecoveryTargetEvidence} from "./officeTargetWorksheetIdentity";
 import { CALCULATED_TARGET_AMBIGUOUS, calculatedEvidenceIssue, calculatedInputFingerprint, verifyCalculatedSources, CALCULATED_EVIDENCE_MISSING } from "@excel-bro/core/calculatedResultEvidence";
 import { executePreparePythonData } from "./dataTools";
 import { isTrustedLiteralPlan } from "@excel-bro/core/literalPlanOrigin";
 import { classifyInFlightEvidence, FORMAT_EVIDENCE_AMBIGUOUS_MESSAGE } from "@excel-bro/core/inFlightEvidence";
+import {buildPendingTargetEvidence,assertPendingTarget,pendingTargetMissing,type PendingTargetProjection} from '@excel-bro/core/pendingTargetState';
 import {
+  assertFormulaPlanReference,
   formulaSheetReferences,
   formulaSourceEvidenceRequirement,
   verifyFormulaResumeSources
@@ -2983,7 +2986,7 @@ export async function executeAction(
   allowedExternalFiles?: ReadonlySet<string>,
   signal?: AbortSignal,
   onProgress?: (update: ActionProgressUpdate) => void,
-  targetIdentity?: {evidence: NonNullable<AnalysisPlan["targetWorksheetEvidence"]>; workbookIdentity: string; authorizedNames: readonly string[]}
+  targetIdentity?: {evidence: NonNullable<AnalysisPlan["targetWorksheetEvidence"]>; workbookIdentity: string; authorizedNames: readonly string[]; beforeMutation?:()=>Promise<void>}
 ): Promise<VerificationCriterion[] | void> {
   if (action.type === "deleteWorksheet") {
     const existing = context.workbook.worksheets.getItemOrNullObject(action.sheet);
@@ -3399,6 +3402,8 @@ export async function executeAction(
     if(sheet.id!==expected.id || sheet.name!==expected.name) throw new Error("实际写入目标身份已变化，未执行本动作。");
   }
 
+  // Last awaited identity/read stage before the setter, not the earlier claim-time read.
+  await targetIdentity?.beforeMutation?.();
   switch (action.type) {
     case "createWorksheet":
       return;
@@ -4996,6 +5001,46 @@ async function captureUndoRange(
   };
 }
 
+async function officePendingProjection(context:Excel.RequestContext,plan:AnalysisPlan,index:number):Promise<{sheetId:string;projection:PendingTargetProjection}> {
+  const action=plan.actions[index];
+  const id=plan.targetWorksheetEvidence?.targets.find(t=>t.name===action.sheet)?.id;
+  if(!id)throw new Error(pendingTargetMissing);
+  const saved=(await captureUndoRange(context,action,index,id)).snapshot;
+  if(!saved)throw new Error(pendingTargetMissing);
+  const projection:PendingTargetProjection={content:saved.formulas};
+  if(action.type==='setNumberFormat')projection.numberFormat=saved.numberFormat;
+  else if(!['writeValues','writeFormulas'].includes(action.type)){
+    const state=await readUndoGuardState(context,context.workbook.worksheets.getItem(id).getRange(saved.range),undoRestoreScope(action),saved.formatFields);
+    projection.otherFormatDigest=state.scopeDigest;
+  }
+  return {sheetId:id,projection};
+}
+
+/** Capture all original targets before registration; only hashes go into the plan/ledger. */
+export async function captureOfficePendingTargets(plan:AnalysisPlan,executionId:string,authorized:readonly string[]):Promise<AnalysisPlan> {
+  const workbookIdentity=currentOfficeWorkbookIdentity()??'';
+  return Excel.run(async context=>{
+    await assertOfficeTargetWorksheets(context,plan.targetWorksheetEvidence,workbookIdentity,plan.actions.map(a=>a.sheet),authorized);
+    const originals=[];
+    for(let i=0;i<plan.actions.length;i++)originals.push(await officePendingProjection(context,plan,i));
+    return {...plan,pendingTargetEvidence:buildPendingTargetEvidence({executionId,planId:plan.id,workbookIdentity,actions:plan.actions,originals})};
+  });
+}
+
+export async function assertOfficePendingTargets(plan:AnalysisPlan,executionId:string,authorized:readonly string[],completed:number,checkpoint?:ExecutionUndoSnapshot|null):Promise<void> {
+  if(completed>=plan.actions.length)return;
+  const evidence=plan.pendingTargetEvidence??checkpoint?.pendingTargetEvidence;
+  if(!evidence)throw new Error(pendingTargetMissing);
+  plan={...plan,targetWorksheetEvidence:plan.targetWorksheetEvidence??checkpoint?.targetWorksheetEvidence};
+  await Excel.run(async context=>{
+    await assertOfficeTargetWorksheets(context,plan.targetWorksheetEvidence??checkpoint?.targetWorksheetEvidence,currentOfficeWorkbookIdentity()??'',plan.actions.map(a=>a.sheet),authorized);
+    for(let i=completed;i<plan.actions.length;i++){
+      const observed=await officePendingProjection(context,plan,i);
+      assertPendingTarget({evidence,executionId,planId:plan.id,workbookIdentity:currentOfficeWorkbookIdentity()??'',actions:plan.actions,index:i,completed,authorized,...observed});
+    }
+  });
+}
+
 interface DeletedWorksheetCapture {
   snapshot: UndoWorksheetSnapshot | null;
   skipped: boolean;
@@ -5659,6 +5704,7 @@ export function appendOfficeRangeCheckpoint(input: {
     executionId: input.operationId,
     workbookIdentity: input.workbookIdentity,
     targetWorksheetEvidence: input.plan.targetWorksheetEvidence,
+    pendingTargetEvidence: input.plan.pendingTargetEvidence ?? input.previous?.pendingTargetEvidence,
     capturedAt: new Date().toISOString(),
     coverage:
       completedActionCount === input.plan.actions.length ? "full" : "partial",
@@ -5866,6 +5912,7 @@ async function buildExecutionUndoSnapshot(
   context: Excel.RequestContext,
   input: {
     planId: string;
+    pendingTargetEvidence?: AnalysisPlan['pendingTargetEvidence'];
     targetWorksheetEvidence?: AnalysisPlan["targetWorksheetEvidence"];
     executionId: string;
     coverage: "full" | "partial";
@@ -5911,6 +5958,7 @@ async function buildExecutionUndoSnapshot(
   }
   return {
     planId: input.planId,
+    pendingTargetEvidence: input.pendingTargetEvidence,
     executionId: input.executionId,
     workbookIdentity: currentOfficeWorkbookIdentity(),
     targetWorksheetEvidence: input.targetWorksheetEvidence ?? (input.ranges.length && input.ranges.every(r=>r.sheetId)
@@ -6114,10 +6162,14 @@ export async function assertUndoPostState(
   ) {
     throw new Error("当前已不是生成这份撤销数据的工作簿，已停止撤销。");
   }
+  const contentConflicts: Array<{sheet:string;range:string}> = [];
+  const conflictDiagnostics: string[] = [];
   for (const saved of snapshot.ranges) {
     const issue = await undoRangePostStateIssue(context, {...saved,sheetId:saved.sheetId ?? snapshot.targetWorksheetEvidence?.targets.find(t=>t.name===saved.sheet)?.id});
-    if (issue) throw new Error(issue.detail);
+    if (issue?.kind === 'changed') { contentConflicts.push({sheet:saved.sheet,range:saved.range}); conflictDiagnostics.push(issue.detail); }
+    else if (issue) throw new Error(issue.detail);
   }
+  if (contentConflicts.length) throw new ReviewTargetConflictError(contentConflicts,conflictDiagnostics.join(' '));
 
   const createdStates = new Map(
     (snapshot.createdWorksheetStates ?? []).map((state) => [state.sheet, state])
@@ -6574,6 +6626,7 @@ export async function executePlan(
   plan: AnalysisPlan,
   options: ExecutePlanOptions
 ): Promise<PlanExecutionResult> {
+  assertFormulaPlanReference(plan);
   const operationId =
     options.operationId ?? `execution-${Date.now().toString(36)}`;
   const startActionIndex = options.recovery?.startActionIndex ?? 0;
@@ -6608,6 +6661,13 @@ export async function executePlan(
   }
   if(officeRecoverySupport(plan).supported) await Excel.run(context=>assertOfficeTargetWorksheets(context,plan.targetWorksheetEvidence,
     currentOfficeWorkbookIdentity() ?? "",plan.actions.map(a=>a.sheet),options.authorizedSheetNames));
+  const protectPendingTargets=Boolean(options.recovery && officeRecoverySupport(plan).supported);
+  if(options.recovery && protectPendingTargets){
+    plan={...plan,pendingTargetEvidence:plan.pendingTargetEvidence??options.recovery.undoSnapshot?.pendingTargetEvidence};
+    if(!plan.pendingTargetEvidence && startActionIndex===0 && !options.recovery.isResume && !options.recovery.undoSnapshot)
+      plan=await captureOfficePendingTargets(plan,operationId,options.authorizedSheetNames);
+    await assertOfficePendingTargets(plan,operationId,options.authorizedSheetNames,startActionIndex,options.recovery.undoSnapshot);
+  }
   let progressSequence = 0;
   const emitProgress = (
     event: Omit<
@@ -6963,6 +7023,8 @@ export async function executePlan(
           target: { sheet: action.sheet }
         });
         if (index === startActionIndex) await options.beforeFirstWrite?.(context);
+        // onBeforeAction awaited a durable claim. Re-read against the original evidence after it.
+        if(protectPendingTargets)await assertOfficePendingTargets(plan,operationId,options.authorizedSheetNames,index);
         if (plan.calculatedResultEvidence) {
           await assertOfficeCalculatedSources(plan, options.authorizedSheetNames);
           await assertOfficeCalculatedTargets(plan,options.authorizedSheetNames,index);
@@ -6994,7 +7056,8 @@ export async function executePlan(
               target: update.target
             }),
           plan.targetWorksheetEvidence ? {evidence:plan.targetWorksheetEvidence,
-            workbookIdentity:currentOfficeWorkbookIdentity() ?? "",authorizedNames:options.authorizedSheetNames} : undefined
+            workbookIdentity:currentOfficeWorkbookIdentity() ?? "",authorizedNames:options.authorizedSheetNames,
+            beforeMutation:protectPendingTargets?()=>assertOfficePendingTargets(plan,operationId,options.authorizedSheetNames,index):undefined} : undefined
         );
         if (actionCriteria) dynamicCriteria.push(...actionCriteria);
         await context.sync();
@@ -7119,6 +7182,7 @@ export async function executePlan(
         });
         const partialSnapshot = await buildExecutionUndoSnapshot(context, {
           planId: plan.id,
+          pendingTargetEvidence: plan.pendingTargetEvidence,
           targetWorksheetEvidence: plan.targetWorksheetEvidence,
           executionId: operationId,
           coverage: "partial",
@@ -7164,6 +7228,7 @@ export async function executePlan(
       currentOfficeWorkbookIdentity() ?? "",plan.actions.map(a=>a.sheet),options.authorizedSheetNames);
     const completedSnapshot = await buildExecutionUndoSnapshot(context, {
       planId: plan.id,
+      pendingTargetEvidence: plan.pendingTargetEvidence,
       targetWorksheetEvidence: plan.targetWorksheetEvidence,
       executionId: operationId,
       coverage: "full",

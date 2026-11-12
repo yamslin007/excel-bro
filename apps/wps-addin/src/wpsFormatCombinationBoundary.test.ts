@@ -250,9 +250,10 @@ function combinationHost(): CombinationHost {
   let copyClosed = false;
 
   const sheetCache = new Map<string, WpsWorksheet>();
+  let sheetIdentitySequence = 0;
   function buildSheet(name: string, sheetState: SheetState): WpsWorksheet {
     return {
-      Name: name,
+      Name: name, SId: `format-sheet-${++sheetIdentitySequence}`,
       ProtectContents: false,
       Range: (address: unknown) => makeRange(sheetState, parseA1(String(address)))
     };

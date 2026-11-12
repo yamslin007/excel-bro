@@ -294,7 +294,7 @@ function clarificationCard(headerRows: string[][] = [["类别", "归属"]]) {
 async function pendingClarification() {
   const { container } = await mount(panel());
   await until(() => container.querySelector<HTMLButtonElement>(".model-picker-trigger")?.title.includes("当前模型：第一个连接") ?? false, "应加载模型");
-  const composer = container.querySelector<HTMLTextAreaElement>(".composer textarea");
+  const composer = container.querySelector<HTMLTextAreaElement>(".composer-input-region textarea:not([readonly])");
   await type(composer, "帮我处理表格");
   await submit(composer);
   await until(() => Boolean(container.querySelector(".clarification-card, .composer-box .clarification-composer")), "应显示澄清卡");
@@ -343,9 +343,23 @@ describe("身份判据的必要性（表头/尺寸/数据值全部相同的替�
     );
     expect(runTurnMock).toHaveBeenCalledTimes(1);
     expect(textOf(container)).toContain("数据范围已经变化");
-    expect(
-      container.querySelector<HTMLTextAreaElement>(".composer textarea")?.value
-    ).toContain("帮我处理表格");
+    // The original task owns the composer after invalidation; ordinary sending stays unavailable.
+    expect(container.querySelector(".composer-input-region textarea:not([readonly])")).toBeNull();
+    expect(container.querySelector(".message-stream .task-resume-composer")).toBeNull();
+    const recovery = container.querySelector<HTMLElement>(".composer-input-region .task-resume-composer")!;
+    expect(recovery).not.toBeNull();
+    const taskId = recovery.getAttribute("data-task-id");
+    expect(taskId).toBeTruthy();
+    expect(localStorage.getItem("excel-bro.wps.chat.v1")).toContain("帮我处理表格");
+    expect(localStorage.getItem("excel-bro.wps.chat.v1")).toContain(taskId!);
+    expect(recovery.querySelectorAll("button.recovery-composer-primary")).toHaveLength(1);
+    expect(container.querySelector('button[aria-label="发送"]')).toBeNull();
+    // Explicitly cancel only this task; no second planning call is made.
+    const cancel = [...recovery.querySelectorAll<HTMLButtonElement>("button")].find(button => button.textContent === "取消任务")!;
+    await click(cancel);
+    await until(() => container.querySelector(".task-resume-composer") === null, "取消后应退出原任务恢复区");
+    expect(runTurnMock).toHaveBeenCalledTimes(1);
+    expect(container.querySelector(".composer-input-region textarea:not([readonly])")).not.toBeNull();
   });
 
   it("工作表重排：每张表的表头与尺寸都不变 —— 必须失效", async () => {

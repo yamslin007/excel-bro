@@ -7,12 +7,14 @@ import {
   dedupeReviewCopyCleanupIssues,
   type ReviewCopyCleanupIssue
 } from './operationFeedback';
-export type ResultReviewPhase = 'idle' | 'executing' | 'reviewing' | 'confirmed' | 'discarded' | 'not_started' | 'failed';
+export type ResultReviewPhase = 'idle' | 'executing' | 'reviewing' | 'confirmed' | 'discarded' | 'not_started' | 'failed' | 'retained';
 export type ResultReviewState = {
   phase: ResultReviewPhase;
   key: string | null;
   executionId: string | null;
   pending: boolean;
+  conflict?: ReviewTargetConflict | null;
+  retentionError?: string | null;
   comparing: boolean;
   comparisonSheets?: string[];
   comparisonSheet?: string;
@@ -50,7 +52,14 @@ export type ResultReviewState = {
 };
 /** 一次审阅决定：确认接受现有结果 / 放弃并恢复 / 确认之后又撤销。 */
 export type ResultReviewDecision = 'confirmed' | 'discarded' | 'undone';
-export type ResultReviewReceipt = { executionId: string; verified: boolean; undoable: boolean };
+export type ResultReviewReceipt = {
+  executionId: string; verified: boolean; undoable: boolean;
+  /** Local execution evidence, never inferred from a missing ledger response.
+   * Omitted legacy/restored receipts still require their persistence adapter.
+   * session proves this successful execution did not register a durable execution.
+   */
+  persistence?: 'session' | 'ledger';
+};
 /**
  * **当前性校验失败**（工作簿/授权/计划已变），与"标记清理失败"是两回事。
  *
@@ -58,6 +67,15 @@ export type ResultReviewReceipt = { executionId: string; verified: boolean; undo
  * "重试清理标记"是误导——重试也清不掉"目标不对"这件事，还会让人以为
  * 确认只是收尾没做完。所以界面遇到这一类不显示「重试清理标记」。
  */
+export interface ReviewTargetConflict { code: 'target_content_changed'; targets: Array<{sheet:string;range:string}> }
+export class ReviewTargetConflictError extends Error {
+  readonly conflict: ReviewTargetConflict;
+  constructor(targets: ReviewTargetConflict['targets'], diagnostic?: string) {
+    super(diagnostic ?? `目标内容已变化：${targets.map(t=>`${t.sheet}!${t.range}`).join('、')}；当前内容已保留。`);
+    this.name = 'ReviewTargetConflictError';
+    this.conflict = {code:'target_content_changed',targets};
+  }
+}
 export class ReviewNotCurrentError extends Error {
   constructor(message = '工作簿、授权或计划已变化，请返回本次执行的原工作簿核对。') {
     super(message);
@@ -105,6 +123,8 @@ export interface ResultReviewOperations<Before, Receipt extends ResultReviewRece
    * 绝不能在没写成功的情况下宣告"处理完了"；重试只重发这一条决定，不碰单元格。
    */
   settle?(receipt: Receipt, decision: ResultReviewDecision): Promise<void>;
+  /** Metadata only. Must return the authoritative ledger decision, including a racing winner. */
+  retain?(receipt: Receipt): Promise<'retained' | 'confirmed' | 'discarded' | 'undone'>;
   accepted(receipt: Receipt): void;
 }
 
@@ -140,7 +160,7 @@ export class ResultReview<Before, Receipt extends ResultReviewReceipt, Marker, C
   private assertCurrent() {
     if (!this.operations?.isCurrent()) throw new ReviewNotCurrentError();
   }
-  private reason(reason: unknown) { return reason instanceof Error ? reason.message : '操作未完成，请核对当前工作簿。'; }
+  private reason(reason: unknown) { if (reason instanceof ReviewTargetConflictError) this.update({conflict:reason.conflict}); return reason instanceof Error ? reason.message : '操作未完成，请核对当前工作簿。'; }
   async start(key: string, operations: ResultReviewOperations<Before, Receipt, Marker, Copy>): Promise<boolean> {
     if (!key || this.state.pending || this.state.phase === 'reviewing' || this.attempted.has(key)) return false;
     // Reserve before the first await, including failures: never silently replay writes.
@@ -151,7 +171,7 @@ export class ResultReview<Before, Receipt extends ResultReviewReceipt, Marker, C
     this.cleanupIssues.clear();
     this.cleanupNotice = undefined;
     this.comparisonRestoreIssue = undefined;
-    this.update({ phase: 'executing', key, pending: true, executionId: null, comparing: false, comparisonHelp: undefined, notice: null, marked: false, comparisonSheets: [], comparisonSheet: undefined, copyCleanup: null });
+    this.update({ phase: 'executing', conflict:null, retentionError:null, key, pending: true, executionId: null, comparing: false, comparisonHelp: undefined, notice: null, marked: false, comparisonSheets: [], comparisonSheet: undefined, copyCleanup: null });
     let executionStarted = false;
     try {
       this.assertCurrent();
@@ -195,7 +215,7 @@ export class ResultReview<Before, Receipt extends ResultReviewReceipt, Marker, C
     this.cleanupIssues.clear();
     this.cleanupNotice = undefined;
     this.comparisonRestoreIssue = undefined;
-    this.update({phase:'executing', key, executionId:receipt.executionId, pending:true,
+    this.update({phase:'executing', conflict:null, retentionError:null, key, executionId:receipt.executionId, pending:true,
       comparing:false, comparisonHelp:undefined, notice:null, marked:false, markerPending:false, decisionPending:null,
       comparisonSheets: operations.comparisonSheets?.(before) ?? [], comparisonSheet: undefined, copyCleanup:null});
     try {
@@ -218,6 +238,21 @@ export class ResultReview<Before, Receipt extends ResultReviewReceipt, Marker, C
       this.update({phase:'reviewing'}); return true;
     } catch(reason) {this.update({phase:'failed',notice:this.reason(reason)});return false;}
     finally {this.update({pending:false});}
+  }
+  async retainCurrent(key: string): Promise<boolean> {
+    if (key !== this.state.key || !this.state.conflict || this.state.pending || !this.receipt || !this.operations?.retain) return false;
+    this.update({pending:true,retentionError:null});
+    try {
+      this.assertCurrent();
+      const decision = await this.operations.retain(this.receipt);
+      // No restore, accepted, mark, clearMarker, closeBefore, or recovery deletion here.
+      this.update({phase:decision === 'undone' ? 'discarded' : decision,comparing:false,conflict:null,decisionPending:null,markerPending:false,notice:decision === 'retained'
+        ? '已保留当前内容并结束审阅' : '本次审阅已由另一窗口处理，以已记录的决定为准。'});
+      return true;
+    } catch(error) {
+      this.update({retentionError:`未能记录结束审阅，当前内容未改变。请重试：${this.reason(error)}`});
+      return false;
+    } finally { this.update({pending:false}); }
   }
   private async clearMarker() {
     if (this.marker !== undefined) {
@@ -307,7 +342,7 @@ export class ResultReview<Before, Receipt extends ResultReviewReceipt, Marker, C
   }
   /** 只写"这次决定"这一条持久事实；没有适配器 = 没有持久账本（不假装写过）。 */
   private async persistDecision(decision: ResultReviewDecision): Promise<void> {
-    if (!this.operations?.settle || !this.receipt) return;
+    if (!this.operations?.settle || !this.receipt || this.receipt.persistence === 'session') return;
     await this.operations.settle(this.receipt, decision);
   }
   async compare(key: string, sheet?: string): Promise<boolean> {

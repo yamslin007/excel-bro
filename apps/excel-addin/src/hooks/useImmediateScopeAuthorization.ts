@@ -6,6 +6,7 @@ export function useImmediateScopeAuthorization(options: {
   ready: boolean;
   /** A task-specific selection is a draft until its explicit footer confirmation. */
   explicitOnly?: boolean;
+  beforeRequest?: () => void;
   apply: (isCurrent: () => boolean) => Promise<boolean>;
 }) {
   const live = useRef(options); live.current = options;
@@ -19,8 +20,18 @@ export function useImmediateScopeAuthorization(options: {
   useEffect(() => { mounted.current = true; return () => { mounted.current = false; }; }, []);
   const request = (afterApplied?: () => void) => {
     if (live.current.explicitOnly && !afterApplied) return;
+    live.current.beforeRequest?.();
     generation.current++;
     onApplied.current = afterApplied;
+    setRevision((value) => value + 1);
+  };
+  /** Discard a task-specific draft, not an authorization. Invalidate a late
+   * verifier and release the UI gate without publishing or retrying a commit. */
+  const abandon = () => {
+    const turn = ++generation.current;
+    attempted.current = turn;
+    applied.current = turn;
+    onApplied.current = undefined;
     setRevision((value) => value + 1);
   };
   useEffect(() => {
@@ -40,6 +51,6 @@ export function useImmediateScopeAuthorization(options: {
       if (mounted.current) setRevision((value) => value + 1);
     });
   }, [revision, options.ready]);
-  return { request, pending: generation.current > applied.current,
+  return { request, abandon, pending: generation.current > applied.current,
     isPending: () => generation.current > applied.current };
 }

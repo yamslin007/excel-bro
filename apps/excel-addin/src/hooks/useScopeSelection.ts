@@ -124,6 +124,9 @@ export function useScopeSelection() {
    */
   const commitAuthorizedScope = useCallback(
     (sheetNames: string[], mode?: WorkbookScopeMode) => {
+      committedSeededRef.current=true;
+      committedNamesRef.current=[...sheetNames];
+      if(mode)liveScope.current={...liveScope.current,workbookScopeMode:mode};
       setCommittedSheetNames([...sheetNames]);
       if (mode) setCommittedScopeMode(mode);
       setSelectionConfirmed(true);

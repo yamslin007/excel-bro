@@ -1,5 +1,12 @@
+import { ReviewTargetConflictError } from '@excel-bro/core/resultReview';
+import { ReviewConflictNotice } from '../../excel-addin/src/components/ReviewConflictNotice';
+import { useReviewHistoryStatus } from '../../excel-addin/src/hooks/useReviewHistoryStatus';
+import { retainExecutionReview } from '../../excel-addin/src/api';
 import { TaskResumeComposer } from "../../excel-addin/src/components/TaskResumeComposer";
 import {WpsInputReadProbe} from "./WpsInputReadProbe";
+import {WpsSelectionProbePanel} from "./WpsSelectionProbePanel";
+import {WpsReadonlySelection} from './wpsReadonlySelection';
+import {isSdkPlanningModel} from '../../excel-addin/src/modelSelection';
 import {canContinueCellCopy,CopyAuthorizationMissing} from "@excel-bro/core/cellCopyContinuation";
 import {inspectWpsCellCopy} from "./wpsCellCopyLatest";
 import {adoptWpsUndoRecord} from "./wpsPlanExecutor";
@@ -173,7 +180,7 @@ import { executeQueryTableData } from "../../excel-addin/src/dataTools";
 import TaskProgressTimeline from "../../excel-addin/src/components/TaskProgressTimeline";
 import { ProcessResultSummary } from "../../excel-addin/src/components/ProcessResultSummary";
 import { ComposerActionDock } from "../../excel-addin/src/components/ComposerActionDock";
-import { processOutcomePhaseFrom } from "@excel-bro/core/processOutcome";
+import { processOutcomePhaseFrom,processMessageExecutionId } from "@excel-bro/core/processOutcome";
 import { reviewBlockerMessage, reviewNeedsAttention, reviewRestoreVerdict } from "@excel-bro/core/reviewLifecycle";
 import { backupEmptyState } from "@excel-bro/core/backupEmptyState";
 import {
@@ -195,7 +202,7 @@ import { ClarificationComposer } from "../../excel-addin/src/components/Clarific
 import { RecoveryComposer, RecoveryPendingEntry } from "../../excel-addin/src/components/RecoveryComposer";
 import { SaveToolDialog } from "../../excel-addin/src/components/SaveToolDialog";
 import MessageCopyButton from "../../excel-addin/src/components/MessageCopyButton";
-import { ExecutionResultCard, ExecutionResultDetails } from "../../excel-addin/src/components/ExecutionResultCard";
+import { HistoricalExecutionText, ExecutionResultCard, ExecutionResultDetails } from "../../excel-addin/src/components/ExecutionResultCard";
 import ScrollToLatestButton from "../../excel-addin/src/components/ScrollToLatestButton";
 import ConversationNavigation from "../../excel-addin/src/components/ConversationNavigation";
 import { ChangeReviewUndoNote } from "../../excel-addin/src/components/ChangeReviewPresentation";
@@ -1497,7 +1504,7 @@ export default function WpsAgentPanel({
     "snapshot" | "writing" | "verifying" | "undoing" | null
   >(null);
   const [pendingPlan, setPendingPlan] = useState<WpsPreparedPlan | null>(null);
-  type ResultReceipt = { executionId: string; verified: boolean; undoable: boolean; record: WpsUndoRecord | null };
+  type ResultReceipt = { executionId: string; verified: boolean; undoable: boolean; record: WpsUndoRecord | null; persistence?: 'session' | 'ledger' };
   const [resultReview] = useState(() => new ResultReview<WpsBeforeResult, ResultReceipt, WpsResultMarks, WpsNativeComparison>());
   /*
    * 刷新/重载后认领上一次遗留的审阅标记：只按持久记录里的随机公式匹配，
@@ -1936,13 +1943,58 @@ export default function WpsAgentPanel({
             ? { ...message, planPreview: { ...message.planPreview, status: "cancelled" as const } } : message) })) }));
     }
   });
+  // Restored source tasks run capability checks during render, so model selection
+  // must be initialized before the authorization hook reads it.
+  /** 读取失败保留原有模型选择，不把后台不可用误报成用户没有配置模型。 */
+  const refreshModelCatalog = useCallback(async () => {
+    setCatalogStatus((current) => (current === "ready" ? current : "loading"));
+    try {
+      const catalog = await listModels();
+      setModels(catalog.models);
+      setDefaultModelId(catalog.defaultModelId);
+      setCatalogStatus("ready");
+      return {
+        modelOptions: catalog.models,
+        defaultModelId: catalog.defaultModelId
+      };
+    } catch {
+      setCatalogStatus("failed");
+      return null;
+    }
+  }, []);
+
+  const modelManagement = useModelManagement({
+    refreshServiceHealth: refreshModelCatalog
+  });
+
+  /**
+   * 界面展示的模型必须与请求实际发送的 modelId 完全一致：
+   * 这里和 Excel 端共用同一份选择规则，解析不出有效连接时就是「未配置」，
+   * 绝不回退到目录首项，也不再有任何虚拟的基础模式占位项。
+   */
+  const effectiveModelId = useMemo(
+    () => chooseAvailableModel(models, modelManagement.selectedModelId, defaultModelId),
+    [models, modelManagement.selectedModelId, defaultModelId]
+  );
+
   const sourceRequestCatalog = useRef<{ prompt: string; conversationId: string; target: AuthorizedTarget; objects: ReturnType<typeof captureWpsObjectIdentity> } | null>(null);
   const sourceObjectBindings = useRef(new Map<string, ReturnType<typeof captureWpsObjectIdentity>>());
+  const nativeReadonlyRef = useRef<WpsReadonlySelection | null>(null);
+  if (!nativeReadonlyRef.current) nativeReadonlyRef.current = new WpsReadonlySelection(() => getWpsApplication());
+  const nativeReadonly = nativeReadonlyRef.current;
+  useEffect(() => () => nativeReadonly.dispose(), [nativeReadonly, chatHistory.activeConversationId]);
   const sourceAuthorization = useSourceAuthorizationTask({
     host: 'wps', conversationId: chatHistory.activeConversationId,
     conversationIds: chatHistory.conversations.map(conversation => conversation.id),
     onStateChange: (id, state) => setChatHistory(history => ({ ...history, conversations: history.conversations.map(conversation => ({ ...conversation, messages: conversation.messages.map(message => message.sourceAuthorizationTaskId === id ? { ...message, text: sourceAuthorizationStatus(state) } : message) })) })),
     inspect: () => inspectWpsAuthorizedTarget(resolveSelectedSheetIndexes?.() ?? selectedSheetIndexes),
+    freshSelection: {
+      supports: intent => isSdkPlanningModel(effectiveModelId) && nativeReadonly.supports(intent),
+      open: task => nativeReadonly.open(task),
+      capture: (task, target) => nativeReadonly.capture(task, target),
+      verify: task => nativeReadonly.valid(task),
+      dispose: () => nativeReadonly.dispose()
+    },
     capture: (id, target, required) => {
       const saved = sourceRequestCatalog.current?.objects;
       if (!saved) throw new Error('缺少原查询的来源会话证据。');
@@ -2075,10 +2127,12 @@ export default function WpsAgentPanel({
         {
           ...options,
           liveContext: () => wpsBridgeLiveContextRef.current(),
+          confirmedReadonlyTask: id => nativeReadonly.has(id),
+          confirmedReadonlyInput: (id, operation, sheet, range, budget) => nativeReadonly.read(id, operation, sheet, range, budget),
           queryFence: id => {
             const fence = sourceQueryFences.current.get(id);
             const saved = sourceObjectBindings.current.get(id);
-            if (fence && (!saved || verifyWpsObjectIdentity(getWpsApplication(), saved) !== 'same'))
+            if (fence && !nativeReadonly.has(id) && (!saved || verifyWpsObjectIdentity(getWpsApplication(), saved) !== 'same'))
               throw new Error('来源工作表身份已变化，未读取来源。');
             return fence;
           }
@@ -2577,43 +2631,6 @@ export default function WpsAgentPanel({
     }
   }, [running]);
 
-  /**
-   * 读取模型目录。
-   *
-   * 返回 null 表示本次读取失败：调用方必须保留原有选择，不能把失败当成
-   * “用户没有配置模型”——那会把一次后台不可用误报成用户从没配过。
-   */
-  const refreshModelCatalog = useCallback(async () => {
-    setCatalogStatus((current) => (current === "ready" ? current : "loading"));
-    try {
-      const catalog = await listModels();
-      setModels(catalog.models);
-      setDefaultModelId(catalog.defaultModelId);
-      setCatalogStatus("ready");
-      return {
-        modelOptions: catalog.models,
-        defaultModelId: catalog.defaultModelId
-      };
-    } catch {
-      setCatalogStatus("failed");
-      return null;
-    }
-  }, []);
-
-  const modelManagement = useModelManagement({
-    refreshServiceHealth: refreshModelCatalog
-  });
-
-  /**
-   * 界面展示的模型必须与请求实际发送的 modelId 完全一致：
-   * 这里和 Excel 端共用同一份选择规则，解析不出有效连接时就是「未配置」，
-   * 绝不回退到目录首项，也不再有任何虚拟的基础模式占位项。
-   */
-  const effectiveModelId = useMemo(
-    () => chooseAvailableModel(models, modelManagement.selectedModelId, defaultModelId),
-    [models, modelManagement.selectedModelId, defaultModelId]
-  );
-
   const selectedModel = useMemo(
     () => models.find((model) => model.id === effectiveModelId) ?? null,
     [effectiveModelId, models]
@@ -2813,6 +2830,7 @@ export default function WpsAgentPanel({
     state: WpsExecutionState,
     isCurrent: () => boolean
   ): Promise<"restorable" | "blocked" | "abandoned"> => {
+    if (resultReview.getSnapshot().executionId===state.operationId && resultReview.getSnapshot().phase==='retained') return 'abandoned';
     const application = getWpsApplication();
     const recorded = state.authorizedSheetNames;
     let currentSheets: string[] = [];
@@ -2953,8 +2971,10 @@ export default function WpsAgentPanel({
           if (inspection.kind === "not_started") {
             throw new Error("核对到目标区域仍是执行前状态，未接受本次结果。");
           }
+          if (inspection.kind === 'conflict' && inspection.targets?.length) throw new ReviewTargetConflictError(inspection.targets,inspection.detail);
           throw new Error(inspection.detail);
         },
+        retain: receipt => retainExecutionReview('wps', receipt.executionId, currentWpsWorkbookIdentity(getWpsApplication()) ?? ''),
         settle: async (receipt, decision) => {
           await sendExecutionReview("wps", receipt.executionId, decision);
           await deleteReviewBefore('wps', state.workbookIdentity, receipt.executionId).catch(() => undefined);
@@ -2969,6 +2989,10 @@ export default function WpsAgentPanel({
     );
     if (!isCurrent()) return "abandoned";
     if (!adopted) {
+      if (resultReview.getSnapshot().executionId === state.operationId && (resultReview.getSnapshot().conflict || resultReview.getSnapshot().pending)) {
+        setWpsRecovery(current=>current?.operationId===state.operationId?null:current);
+        return "blocked";
+      }
       setWpsDiscoveryFailure(
         "找到了这次执行未处理的审阅，但重建审阅入口没有成功；原表内容保持原样，执行记录仍在。"
       );
@@ -3579,6 +3603,10 @@ export default function WpsAgentPanel({
     }));
     if (owned.messageId) {
       setExecutedPlan({ messageId: owned.messageId, plan: owned.plan, revised: owned.revised });
+      // Persist the original message's execution binding for the shared current
+      // outcome projection; do not infer it from another task's review state.
+      updateMessages(previous=>previous.map(message=>message.id===owned.messageId
+        ? {...message,changeReviewExecutionId:operationId}:message));
     }
     markPlanPreview("executed", owned.messageId);
     setPendingPlan(null);
@@ -3732,10 +3760,12 @@ export default function WpsAgentPanel({
           },
           validateResult: async receipt => {
             const inspection = inspectWpsConfirmedResult(application, receipt.executionId);
+            if (inspection.kind === 'conflict' && inspection.targets?.length) throw new ReviewTargetConflictError(inspection.targets,inspection.detail);
             if (inspection.kind !== 'completed') throw new Error(inspection.kind === 'not_started'
               ? '核对到目标区域仍是执行前状态，未接受本次结果。'
               : inspection.detail);
           },
+          retain: receipt => retainExecutionReview('wps',receipt.executionId,currentWpsWorkbookIdentity(getWpsApplication()) ?? ''),
           accepted: receipt => { verifiedPlanForSaveRef.current = {plan: prepared.plan,
             sourceSheetNames: prepared.authorization.sheets.map(sheet => sheet.name), executionId: receipt.executionId}; }
         });
@@ -4712,7 +4742,7 @@ export default function WpsAgentPanel({
     };
     if (!options.intentOverride && sourceAuthorization.task && sourceAuthorization.task.status !== 'deferred') return;
     if (!text || busy || preparingImages) return;
-    if (options.showUser !== false) sourceQueryFences.current.clear();
+    if (options.showUser !== false) { sourceQueryFences.current.clear(); nativeReadonly.dispose(); }
     if (sentImages.length && !selectedModel?.supportsVision) {
       setImageError("当前模型不支持图片，请切换到支持视觉输入的模型后发送。附件已保留。");
       setModelMenuOpen(true);
@@ -4920,9 +4950,21 @@ export default function WpsAgentPanel({
     }
     // The message-only model call grants no data access. Recheck the live scope now,
     // before reading fields, including changes that happened while understanding.
-    if (!(await targetGuard.checkForAnalysis(() => retryTurnRef.current(text, {
+    // A changing worksheet wrapper will require the stronger business-answer
+    // check later. Ask for the existing scope consent before any field/data read.
+    // This only strengthens the gate; it never grants authorization by reference.
+    let requireFreshSheetConsent = true;
+    try {
+      const indexes = [...(resolveSelectedSheetIndexes?.() ?? selectedSheetIndexes)];
+      const first = captureWpsObjectIdentity(getWpsApplication(), indexes);
+      const repeated = captureWpsObjectIdentity(getWpsApplication(), indexes);
+      requireFreshSheetConsent = first.sheets.length !== repeated.sheets.length ||
+        first.sheets.some((sheet, index) => sheet.ref !== repeated.sheets[index]?.ref);
+    } catch { /* Unknown metadata stays on the explicit confirmation path. */ }
+    const capturedNativeQuery = Boolean(options.intentOverride?.turnId && options.intentOverride.planningGoal === 'read_only' && nativeReadonly.has(options.intentOverride.turnId));
+    if (!capturedNativeQuery && !(await targetGuard.checkForAnalysis(() => retryTurnRef.current(text, {
       ...options, images: sentImages, targetConfirmedRetry: true, messageUnderstanding
-    })))) {
+    }), {requireExplicitConsent: requireFreshSheetConsent}))) {
       /*
        * 目标需要重新确认：这条需求**还没有被接受**，输入框里那句话说到底还是
        * 用户的草稿。清空过的草稿要放回去（不覆盖用户在此之后又写的内容），
@@ -4990,6 +5032,10 @@ export default function WpsAgentPanel({
         conversation,
         signal: controller.signal,
         beforeRead: async () => {
+          if (capturedNativeQuery) {
+            if (!nativeReadonly.has(options.intentOverride!.turnId!)) throw new TargetConfirmationRequiredError();
+            return;
+          }
           if (!(await targetGuard.checkForAnalysis())) throw new TargetConfirmationRequiredError();
         },
         preparePlanningBridge: async (turnId) => {
@@ -5434,7 +5480,7 @@ export default function WpsAgentPanel({
        * `review` = 审阅栏**在等你决定**（与组件读同一份判据）：纯状态行（未执行 /
        * 正在执行 / 需要核对）不参与主视图竞争，否则它会把要点的恢复卡挤成 chip。
        */
-      review: resultReviewNeedsDecision(resultReviewState),
+      review: !resultReviewState.conflict && resultReviewNeedsDecision(resultReviewState),
       /*
        * 恢复：写入恢复卡 / 多候选 / 读不到 / 规划暂停卡 —— 都用**已经算好的事实**，
        * 不按"有没有某张卡"猜。终态（撤销/放弃/收尾）**一律不进固定区域**：摘要已经
@@ -6160,7 +6206,8 @@ export default function WpsAgentPanel({
       const preflightReason = !saved ? 'missing_context'
         : saved.prompt !== text || saved.conversationId !== chatHistory.activeConversationId ? 'task_mismatch'
         : verifyWpsObjectIdentity(getWpsApplication(), { ...saved.objects, sheets: saved.objects.sheets.filter(sheet => required.includes(sheet.name)) });
-      if (preflightReason !== 'same') {
+      const freshNativeSelection = preflightReason === 'unknown' && isSdkPlanningModel(effectiveModelId) && nativeReadonly.supports(result.intent);
+      if (preflightReason !== 'same' && !freshNativeSelection) {
         const messages = {
           missing_context: '缺少原查询选表前的会话记录，原需求保留，未读取来源。',
           task_mismatch: '原查询与当前对话或任务不对应，已停止，未读取来源。',
@@ -6170,7 +6217,7 @@ export default function WpsAgentPanel({
         throw new Error(messages[preflightReason]);
       }
       if (!saved) throw new Error('缺少原查询会话记录，未读取来源。');
-      if (await sourceAuthorization.wait(result.intent, text, saved.target)) {
+      if (await sourceAuthorization.wait(result.intent, text, saved.target, freshNativeSelection)) {
         append({ role: 'assistant', sourceAuthorizationTaskId: result.intent.turnId ?? undefined, text: sourceAuthorizationStatus('waiting') });
         endActivity(activity, 'awaiting_input');
         return;
@@ -7022,7 +7069,7 @@ export default function WpsAgentPanel({
  * 参数化而不是复制一份函数，就是为这个：复制出来的"直接执行版"迟早会少一两道闸，
  * 而且没人能一眼看出少在哪。
  */
-const confirmPendingPlan = async (direct = false, afterExecutionReview = false): Promise<WpsUndoRecord | undefined> => {
+const confirmPendingPlan = async (direct = false, afterExecutionReview = false, onReviewRegistration?: (registered: boolean) => void): Promise<WpsUndoRecord | undefined> => {
     /*
      * 写回入口的**唯一闸门**（见 `wpsWriteBackBlockReason`）。
      *
@@ -7517,6 +7564,7 @@ const confirmPendingPlan = async (direct = false, afterExecutionReview = false):
           }))
         }
       });
+      onReviewRegistration?.(wpsLedgerState !== null);
       return record;
     } catch (error) {
       // CAP-03：写失败时把服务端账本挂起（有在途动作则 needs_reconciliation）。
@@ -7871,6 +7919,7 @@ const confirmPendingPlan = async (direct = false, afterExecutionReview = false):
       }
       return true;
     } catch (error) {
+      if (origin === "discard" && error instanceof ReviewTargetConflictError) throw error;
       try {
         setUndoRecord(latestWpsUndo(getWpsApplication()));
       } catch {
@@ -7982,7 +8031,8 @@ const confirmPendingPlan = async (direct = false, afterExecutionReview = false):
         return captureWpsBeforeResult(getWpsApplication(), prepared);
       },
       execute: async before => {
-        const record = await confirmPendingPlan(true, true);
+        let persistence: 'session' | 'ledger' = 'ledger';
+        const record = await confirmPendingPlan(true, true, registered => { persistence = registered ? 'ledger' : 'session'; });
         if (!record) {
           /*
            * **写前中止 = 未执行**（`not_started`），不是"需要核对"。
@@ -8001,7 +8051,7 @@ const confirmPendingPlan = async (direct = false, afterExecutionReview = false):
         }
         if (!await saveReviewBefore('wps', currentWpsWorkbookIdentity(getWpsApplication()) ?? '', record.executionId, prepared.authorization.sheets.map(sheet => sheet.name), before))
           append({ role: 'system', text: '执行前快照保留在当前窗格；本机持久存储不可用，刷新后可能无法重新打开完整比对。' });
-        return { record, executionId: record.executionId, verified: true, undoable: true };
+        return { record, executionId: record.executionId, persistence, verified: true, undoable: true };
       },
       mark: () => {
         // 公式在**第一次 Add 之前**就交给这里：标记建到一半失败时双视图仍能按它
@@ -8078,6 +8128,7 @@ const confirmPendingPlan = async (direct = false, afterExecutionReview = false):
        * 把"这次审阅处理过了"写进执行账本。没有它，刷新窗格后待审阅整段消失。
        * 写失败只记成 `decisionPending`（可只重试这一条），不回滚已经成立的宿主结论。
        */
+      retain: receipt => retainExecutionReview('wps', receipt.executionId, currentWpsWorkbookIdentity(getWpsApplication()) ?? ''),
       settle: async (receipt, decision) => {
         await sendExecutionReview("wps", receipt.executionId, decision);
         await deleteReviewBefore('wps', `wps-path:${String(prepared.authorization.workbookFullName).trim().toLowerCase()}`, receipt.executionId).catch(() => undefined);
@@ -9634,7 +9685,9 @@ const confirmPendingPlan = async (direct = false, afterExecutionReview = false):
    * 审阅栏节点只构造一次：有决定要做时它是固定区域的主视图；只是**状态**
    * （未执行 / 正在执行 / 需要核对）时单独排在容器上方，不参与主视图竞争。
    */
-  const reviewComposerMode = resultReviewComposerActive(resultReviewState, answeringClarification, composerComposing) && !taskResumeComposerMode;
+  const reviewComposerMode = !resultReviewState.conflict && resultReviewComposerActive(resultReviewState, answeringClarification, composerComposing) && !taskResumeComposerMode;
+  const outcomeExecutionIds=messages.map(m=>m.changeReviewExecutionId);
+  const reviewHistoryStatus = useReviewHistoryStatus('wps', workbookIdentityKey, outcomeExecutionIds, resultReviewState);
   const wpsReviewBarNode = (
     <ResultReviewBar updateOnly={reviewUpdateOnly} inComposer={reviewComposerMode} paneNeedsResize={reviewPaneNeedsResize} state={resultReviewState} title={resultTitle}
       onComparisonSheet={sheet => void resultReview.compare(resultReviewState.key ?? '', sheet)}
@@ -9895,7 +9948,7 @@ const confirmPendingPlan = async (direct = false, afterExecutionReview = false):
     if (node === null || node === false || node === undefined) return;
     pendingNodes.push({ item, node });
   };
-  const wpsReviewStatusBarVisible = !reviewComposerMode && resultReviewVisible(resultReviewState)
+  const wpsReviewStatusBarVisible = !resultReviewState.conflict && resultReviewState.phase !== 'retained' && !reviewComposerMode && resultReviewVisible(resultReviewState)
     && !resultReviewNeedsDecision(resultReviewState)
     && !reviewStatusBarSuppressedByRecovery({
       recoveryComposerActive: wpsRecoveryComposerMode && resultReviewState.phase === "failed" && !resultReviewState.markerPending,
@@ -9904,6 +9957,10 @@ const confirmPendingPlan = async (direct = false, afterExecutionReview = false):
       failedExecution: wpsReviewExecutionOperationIdRef.current,
       recoveryOperationId: wpsRecovery?.operationId ?? null
     });
+  pushPending(
+    {id:`review-conflict:${resultReviewState.executionId}`,label:'目标内容已变化，等待处理',kind:'decision',attentionKey:`${resultReviewState.executionId}:target_content_changed`},
+    Boolean(resultReviewState.conflict) && <ReviewConflictNotice key={resultReviewState.executionId} state={resultReviewState} onRetain={()=>void resultReview.retainCurrent(resultReviewState.key ?? '')} />
+  );
   pushPending(
     { id: "review-status", label: "本次执行状态", kind: resultReviewState.phase === "reviewing" ? "decision" : "status" },
     wpsReviewStatusBarVisible && wpsReviewBarNode
@@ -9946,8 +10003,8 @@ const confirmPendingPlan = async (direct = false, afterExecutionReview = false):
   );
   pushPending(
     { id: "task-status", label: "任务状态", kind: "status" },
-    !wpsRecoveryComposerMode && !reviewComposerMode && Boolean(taskExecutionNoticeText(composerPrimary, resultReviewState.phase === "reviewing")) && <TaskExecutionNotice
-      action={composerPrimary} reviewing={resultReviewState.phase === "reviewing"} />
+    !wpsRecoveryComposerMode && !reviewComposerMode && Boolean(taskExecutionNoticeText(composerPrimary, resultReviewState.phase === "reviewing", resultReviewState.conflict)) && <TaskExecutionNotice
+      action={composerPrimary} reviewing={resultReviewState.phase === "reviewing"} reviewConflict={resultReviewState.conflict} />
   );
   const composerPendingItems = pendingNodes.map(({ item }) => item);
 
@@ -10204,7 +10261,7 @@ const confirmPendingPlan = async (direct = false, afterExecutionReview = false):
                 ? <ExecutionFeedbackSummary records={feedbackGrouping.byAnchor.get(message.id)!} /> : undefined}>
               {message.resultContext ? (
                 <section className="query-result-card">
-                  <p className="message-text">{message.text}</p>
+                  <HistoricalExecutionText status={reviewHistoryStatus(message.changeReviewExecutionId)} text={message.text} />
                   <div className="wps-query-result-meta">
                     <strong>{message.resultContext.title}</strong>
                     <span>显示 {Math.min(20, message.resultContext.rows.length)} / {message.resultContext.rows.length} 行</span>
@@ -10239,7 +10296,7 @@ const confirmPendingPlan = async (direct = false, afterExecutionReview = false):
               ) : message.text && !message.planningPause &&
                   !prePlanningPause.entries.some((entry) => entry.messageId === message.id) ? (
                 <>
-                  <p className="message-text">{message.text}</p>
+                  <HistoricalExecutionText status={reviewHistoryStatus(message.changeReviewExecutionId)} text={message.text} />
                   {/*
                     失败/冲突的诊断详情：默认折叠，用户点开才看。
                     首屏只放真实状态的结论，不被诊断文字淹没；但结论与详情同在一条
@@ -10304,9 +10361,10 @@ const confirmPendingPlan = async (direct = false, afterExecutionReview = false):
                 下一步点哪"必须一直看得见。
               */}
               {(message.activityLog || message.verification || message.changeReviewExecutionId) && (
-                <ProcessResultSummary input={{
+                <ProcessResultSummary reviewStatus={reviewHistoryStatus(message.changeReviewExecutionId)} input={{
                   live: activeActivityMessageId === message.id,
                   phase: processOutcomePhaseFrom({
+                    currentExecutionPhase:reviewHistoryStatus.executionPhase(processMessageExecutionId(message,outcomeExecutionIds)),
                     undone: message.verification?.status === "undone",
                     reviewPhase: message.id === lastExecutionMessageId ? resultReviewState.phase : null
                   }),
@@ -10489,7 +10547,7 @@ const confirmPendingPlan = async (direct = false, afterExecutionReview = false):
                 );
               })()}
               {message.verification && (
-                <ExecutionResultCard
+                <ExecutionResultCard reviewStatus={reviewHistoryStatus(message.changeReviewExecutionId)}
                   className="wps-verification-card"
                   tone={wpsExecutionCardTone({
                     outcome: normalizeWpsExecutionOutcome(message.verification.outcome),
@@ -10997,8 +11055,12 @@ const confirmPendingPlan = async (direct = false, afterExecutionReview = false):
               : `当前仍可查询；写入将在满足条件后开放：${writeStatusReason}`}
           </p>
         )}
-        {import.meta.env.DEV && scopeSource === "workbook" && <WpsInputReadProbe indexes={() => resolveSelectedSheetIndexes?.() ?? selectedSheetIndexes} disabled={busy} />}
-        {(import.meta.env.DEV || import.meta.env.VITE_ENABLE_RECOVERY_PROBE === "true") && <RecoveryProbeControl identity={(checkpointWorkbookPath ? wpsWorkbookIdentity(checkpointWorkbookPath) : null)} disabled={busy} />}
+        {import.meta.env.DEV && scopeSource === "workbook" && !readonlySourceSelection && (
+          import.meta.env.VITE_ENABLE_LEGACY_PROBES === "true"
+            ? <WpsInputReadProbe indexes={() => resolveSelectedSheetIndexes?.() ?? selectedSheetIndexes} disabled={busy} />
+            : <WpsSelectionProbePanel disabled={busy} />
+        )}
+        {import.meta.env.VITE_ENABLE_LEGACY_PROBES === "true" && (import.meta.env.DEV || import.meta.env.VITE_ENABLE_RECOVERY_PROBE === "true") && <RecoveryProbeControl identity={(checkpointWorkbookPath ? wpsWorkbookIdentity(checkpointWorkbookPath) : null)} disabled={busy} />}
         {/*
           A1-E1 验收入口：让本工作簿的下一次规划任务的第一条 Python 结果引用在
           "已登记、尚未首次写入"处失效。可见性与文案都来自共享层（Excel 端读同一份），
@@ -11006,7 +11068,7 @@ const confirmPendingPlan = async (direct = false, afterExecutionReview = false):
           的那一刻，界面无法伪造"已过期"。
         */}
         <ResultRefFaultControl
-          visible={resultRefFaultVisible(
+          visible={import.meta.env.VITE_ENABLE_LEGACY_PROBES === "true" && resultRefFaultVisible(
             import.meta.env.DEV || import.meta.env.VITE_ENABLE_RECOVERY_PROBE === "true"
           )}
           disabled={busy}

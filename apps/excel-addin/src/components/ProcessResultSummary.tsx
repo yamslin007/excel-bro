@@ -16,10 +16,11 @@ import "./processResultSummary.css";
  * 这里**不做任何文案判断**，只把不会为 null 的那几行画出来。
  */
 export function ProcessResultSummary({
-  input,
+  input, reviewStatus,
   className = ""
 }: {
   input: ProcessOutcomeInput;
+  reviewStatus?: "conflict"|"retained"|null;
   className?: string;
 }) {
   const summary = processOutcomeSummary(input);
@@ -35,9 +36,9 @@ export function ProcessResultSummary({
         <p data-result-line="changed">{changedWhere}</p>
       )}
       {verification && (
-        <p data-result-line="verification">{verification}</p>
+        <p data-result-line="verification">{reviewStatus ? `执行时回读：${verification}` : verification}</p>
       )}
-      <p data-result-line="next">{nextStep}</p>
+      <p data-result-line="next">{reviewStatus === 'conflict' ? '目标内容已变化，等待处理' : reviewStatus === 'retained' ? '已保留当前内容并结束审阅' : nextStep}</p>
     </section>
   );
 }

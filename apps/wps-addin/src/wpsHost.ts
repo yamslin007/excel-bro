@@ -181,8 +181,8 @@ export type WpsApplication = {
   Caption?: string;
   /**
    * 官方 Application.InputBox。文档：`Type=8` 返回用户确认的 `Range`、取消返回
-   * `false`。**标可选**：是否在当前桌面版本照此工作尚未实机验证（本类型补齐
-   * 不等于已验证）。仅在 DEV 选区能力探测中使用，生产代码不得依赖它。
+   * `false`。标可选。Windows 12.1.0.29158/xlsx 已有 SEL1/3/4/5/6 分项证据；
+   * 生产只读新授权须核实返回的同一 Range，并在本次确认中读取。不是持久身份。
    */
   InputBox?: (
     prompt: string,

@@ -86,11 +86,30 @@ def _clean(monkeypatch):
     local_results.reset()
 
 
-def test_python_completion_emits_event_with_result_handle():
+@pytest.fixture
+def isolated_result_runner(monkeypatch):
+    """Stub only the isolated runner; registry, coordinator and event projection stay real."""
+    from server.app import python_analysis
+
+    def install(values):
+        def run(code, datasets, *, cancel_check=None, on_runner_start=None):
+            assert isinstance(code, str) and datasets["datasets"]
+            assert not cancel_check or not cancel_check()
+            if on_runner_start:
+                on_runner_start()
+            return {"status": "completed", "reasonCategory": "none",
+                    "result": {"kind": "matrix", "values": values}}
+        monkeypatch.setattr(python_analysis, "run_isolated_analysis_internal", run)
+    return install
+
+
+def test_python_completion_emits_event_with_result_handle(isolated_result_runner):
     """Python 分析成功完成时，应发送包含 resultHandle 的事件。"""
     # 模拟请求对象
     class FakeRequest:
         turnId = "test-turn-123"
+
+    isolated_result_runner([[10, 20], [30, 40]])
 
     # 1. 先登记数据（使用现有辅助函数）
     _, receipt = _bind(task_id="test-turn-123", values=[[1, 2], [3, 4]])
@@ -208,10 +227,12 @@ def test_python_failure_does_not_emit_completion_event():
     )
 
 
-def test_python_event_includes_only_result_handle_not_values():
+def test_python_event_includes_only_result_handle_not_values(isolated_result_runner):
     """Python 完成事件只含 resultHandle，不含任何数据值。"""
     class FakeRequest:
         turnId = "test-turn-789"
+
+    isolated_result_runner([["ANALYZED_123"]])
 
     # 登记敏感数据（2x2 匹配 A1:B2）
     _, receipt = _bind(task_id="test-turn-789", values=[["SECRET_VALUE_123", "DATA1"], ["CONFIDENTIAL", "DATA2"]])
@@ -231,6 +252,7 @@ def test_python_event_includes_only_result_handle_not_values():
     ))
 
     assert result["status"] == "completed"
+    assert local_results.resolve("test-turn-789", result["resultHandle"]).rows == [["ANALYZED_123"]]
     completion = [item for item in emitted_events if "pythonResult" in item]
     assert len(completion) == 1, emitted_events
     event = completion[0]

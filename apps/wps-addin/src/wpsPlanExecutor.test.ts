@@ -30,6 +30,15 @@ function clone(matrix: CellValue[][]): CellValue[][] {
   return matrix.map((row) => [...row]);
 }
 
+it('rejects V2 formula result references before accessing any host data', () => {
+  let reads=0;
+  const application={get Version(){reads++; throw Error('host must not be read');}} as WpsApplication;
+  const invalid:AnalysisPlan={id:'v2-ref',title:'formula',summary:'formula',assumptions:[],warnings:[],
+    localResultRef:`res_${'a'.repeat(32)}`,actions:[{type:'writeFormulas',sheet:'Target',range:'B2',formulas:[['=Source!B2*1']]}]};
+  expect(()=>prepareWpsPlan(application,[1,2],invalid)).toThrow('公式计划不能携带本地结果引用');
+  expect(reads).toBe(0);
+});
+
 function host(
   initial: CellValue[][],
   evaluateFormula?: (formula: CellValue) => CellValue,

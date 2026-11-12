@@ -74,6 +74,7 @@ export interface TestHostOptions {
   workbookNameCount?: number;
   /** 模拟"目标区域含合并单元格"：`range.getMergedAreasOrNullObject()` 返回非空对象。 */
   mergedAreas?: boolean;
+  mergedAddresses?: string[];
   /**
    * 模拟"目标区域含数据验证"：这些单元格地址（如 `"A1"`、`"B2:C3"`）上附着数据验证。
    *
@@ -906,6 +907,13 @@ export function createOfficeTestHost(options: TestHostOptions): TestOfficeHost {
         options.onReadValues?.(sheet.name, bareAddress(rect.r0, rect.c0, rect.r1, rect.c1));
         return matrixOf(sheet, bounds(), "values");
       },
+      get valueTypes() {
+        return Array.from({length:rect.r1-rect.r0+1},(_,r)=>Array.from({length:rect.c1-rect.c0+1},(_,c)=>{
+          const cell=sheet.cells.get(cellKey(rect.r0+r,rect.c0+c));
+          return cell?.value==null || (cell.value==='' && !cell.formula)?'Empty':
+            typeof cell.value==='number'?'Double':typeof cell.value==='boolean'?'Boolean':'String';
+        }));
+      },
       set values(matrix: CellValue[][]) {
         assertMatrixShape(matrix, rect);
         commitWrite(store, sheet, rect, matrix, "values");
@@ -1302,8 +1310,11 @@ export function createOfficeTestHost(options: TestHostOptions): TestOfficeHost {
           return rect.c0 + index;
         }
       }),
-      getMergedAreasOrNullObject: () =>
-        options.mergedAreas ? { isNullObject: false, load: () => undefined } : nullObject(),
+      getMergedAreasOrNullObject: () => options.mergedAddresses?.length ? {
+        isNullObject:false, load:()=>undefined, areas:{load:()=>undefined,
+          items:options.mergedAddresses.map(address=>{const area=parseAddress(address);return {
+            rowIndex:area.r0,columnIndex:area.c0,rowCount:area.r1-area.r0+1,columnCount:area.c1-area.c0+1};})}
+      } : options.mergedAreas ? { isNullObject: false, load: () => undefined } : nullObject(),
       getSpecialCellsOrNullObject: (kind: string) => {
         if (kind !== "Formulas") return nullObject();
         const items: Array<{ rowIndex: number; columnIndex: number; rowCount: number; columnCount: number }> = [];

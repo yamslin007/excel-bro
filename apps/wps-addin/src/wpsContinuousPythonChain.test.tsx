@@ -388,7 +388,7 @@ function membershipHost(
     });
     return {
       Name: name,
-      CodeName: `Code_${name}`,
+      CodeName: `Code_${name}`, SId: `chain-original-${name}`,
       ProtectContents: false,
       UsedRange: usedRange,
       Range: (first: unknown, last?: unknown) => {

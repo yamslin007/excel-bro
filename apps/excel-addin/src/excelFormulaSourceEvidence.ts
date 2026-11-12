@@ -1,4 +1,4 @@
-import { formulaSourceEvidenceRequirement } from '@excel-bro/core/formulaWriteback';
+import { assertFormulaPlanReference, formulaSourceEvidenceRequirement } from '@excel-bro/core/formulaWriteback';
 import { attestSourceDependency } from '@excel-bro/core/planSourceDependency';
 import type { AnalysisPlan } from './contracts';
 
@@ -9,6 +9,7 @@ export async function prepareFormulaSourceEvidence(
   readFingerprint: (sheets: string[]) => Promise<string>,
   isCurrent: () => boolean
 ): Promise<AnalysisPlan> {
+  assertFormulaPlanReference(plan);
   // Mixed/baked plans retain their original planning-time evidence.
   if (!plan.actions.length || !plan.actions.every(action => action.type === 'writeFormulas')) return plan;
   const requirement = formulaSourceEvidenceRequirement(plan);

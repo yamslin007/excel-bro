@@ -1,3 +1,7 @@
+import {StrictMode} from 'react';
+import {buildPendingTargetEvidence} from '@excel-bro/core/pendingTargetState';
+import {parsePythonPrepareRect} from '@excel-bro/core/pythonPrepare';
+import {retainExecutionReview} from './api';
 import {continueOfficeCellCopy,claimCellCopyRestore} from "./api";
 import {captureOfficeTargetWorksheets} from "./officeTargetWorksheetIdentity";
 import type {TargetWorksheetEvidence} from "@excel-bro/core/targetWorksheetIdentity";
@@ -45,8 +49,8 @@ const RECOVERY_RESUME_BUTTON = /^继续剩余 \d+ 步$/;
 import { act } from "react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import App from "./App";
-import { closeExcelReviewCopy, selectExcelReviewCopySheet, prepareExcelReviewLayout, arrangeExcelReviewLayout, executeWorksheetDeletion, openWorksheetCheckpoint, restoreWorksheetCheckpoint, confirmWorksheetCheckpointBackup } from "./api";
-import { inspectOfficeAuthorizedTarget } from "./officeAuthorizedTarget";
+import { closeExcelReviewCopy, selectExcelReviewCopySheet, setExcelReviewCopyViewing, prepareExcelReviewLayout, arrangeExcelReviewLayout, executeWorksheetDeletion, openWorksheetCheckpoint, restoreWorksheetCheckpoint, confirmWorksheetCheckpointBackup } from "./api";
+import { inspectOfficeAuthorizedTarget,inspectOfficeScopeAdmission } from "./officeAuthorizedTarget";
 import { checkIntent, streamAssistantResponse, understandMessage, continuePlanningTask, getPlanningTaskStatus } from "./api";
 import {
   reportOfficeHostWrites,
@@ -208,6 +212,7 @@ vi.mock("./api", async (importOriginal) => ({
   recordExecutionDisposition: vi.fn(async () => undefined),
   /* 审阅决定落账（审阅生命周期）：也是真实网络出口（POST /api/{ns}/executions/{id}/review）。
      不替身就会让结果审阅的确认/放弃真的发到用户服务端。 */
+  retainExecutionReview: vi.fn(),
   sendExecutionReview: vi.fn(async () => undefined),
   // 工具桥：走真实状态机，只把"网络"换成替身（请求体与回执仍是产品代码拼的）。
   executeWorksheetDeletion: vi.fn(),
@@ -289,7 +294,17 @@ function officeLedgerState(overrides: Record<string, unknown> = {}) {
 
 let historicalTargets:TargetWorksheetEvidence;
 function historicalTargetEvidence(names:readonly string[]) {return {...historicalTargets,workbookIdentity:`url:${BOOK_URL}`,targets:historicalTargets.targets.filter(t=>names.includes(t.name))};}
+/** These historical fixtures start with empty target cells; never read the edited current host. */
+function historicalPendingState<T extends {operationId:string;workbookIdentity:string;plan:any}>(state:T):T {
+  if(!state.plan.pendingTargetEvidence)state.plan={...state.plan,pendingTargetEvidence:buildPendingTargetEvidence({
+    executionId:state.operationId,workbookIdentity:state.workbookIdentity,planId:state.plan.id,actions:state.plan.actions,
+    originals:state.plan.actions.map((a:any)=>{const r=parsePythonPrepareRect(a.range)!;return {sheetId:historicalTargetEvidence([a.sheet]).targets[0].id,
+      projection:{content:Array.from({length:r.r2-r.r1+1},()=>Array(r.c2-r.c1+1).fill(''))}};})})};
+  return state;
+}
 beforeEach(async () => {
+  // This suite deliberately exercises legacy fault-injection controls.
+  vi.stubEnv("VITE_ENABLE_LEGACY_PROBES", "true");
   BOOK_URL = "https://contoso.sharepoint.com/book.xlsx";
   localStorage.clear();
   vi.clearAllMocks();
@@ -323,6 +338,7 @@ beforeEach(async () => {
 });
 afterEach(() => {
   cleanup();
+  vi.unstubAllEnvs();
   vi.unstubAllGlobals();
   vi.restoreAllMocks();
 });
@@ -749,6 +765,13 @@ async function clickSave(view: ReturnType<typeof render>) {
 const text = (view: ReturnType<typeof render>) => view.container.textContent ?? "";
 
 describe("主表执行结果审阅（真实 App/执行器，宿主与网络替身）", () => {
+  it("默认开发面板不显示旧故障注入入口", async () => {
+    vi.stubEnv("VITE_ENABLE_LEGACY_PROBES", "false");
+    const view = await bootApp();
+    expect(view.container.querySelector("details.recovery-probe-control")).toBeNull();
+    expect(view.container.querySelector(".result-ref-fault-control")).toBeNull();
+  });
+
   it.each(["confirm", "discard", "sourceChanged"])("acceptance entry interrupts after second write; remount %s", async outcome => {
     const sourceChanged = outcome === "sourceChanged";
     [111,222,333].forEach((v,i)=>host.setCell(SHEET, `B${i+2}`, v));
@@ -1207,17 +1230,20 @@ describe("主表执行结果审阅（真实 App/执行器，宿主与网络替�
     expect(vi.mocked(recordExecutionDisposition)).not.toHaveBeenCalled();
     expect(host.cell(SHEET, "G1")).toBe("合计");
   });
-  it("执行后目标被人工修改，确认与放弃都不覆盖该修改", async () => {
+  it.each(['确认全部变更', '放弃全部变更'])("执行后目标被人工修改，%s不覆盖且只保留一个冲突待办", async decision => {
     const view = await sendPlan(reviewPlan); await stageReview(view);
     host.setCell(SHEET, "G1", "人工修改");
     const count = contentWrites(host.originalWrites()).length;
-    fireEvent.click(view.getByRole("button", { name: "确认全部变更" }));
-    await waitFor(() => expect(text(view)).toContain("又发生了变化"));
-    fireEvent.click(view.getByRole("button", { name: "放弃全部变更" }));
-    await waitFor(() => expect(text(view)).toContain("未能放弃"));
+    fireEvent.click(view.getByRole("button", { name: decision }));
+    await waitFor(() => expect(view.getByRole('button',{name:'保留当前内容并结束审阅'})).toBeTruthy());
+    expect(view.queryByRole('button',{name:'放弃全部变更'})).toBeNull();
     expect(host.cell(SHEET, "G1")).toBe("人工修改");
     expect(contentWrites(host.originalWrites())).toHaveLength(count);
-    expect(view.container.querySelector(".result-review-bar")?.textContent).not.toContain("已确认变更");
+    expect(view.getByRole("status",{name:"目标内容已变化"}).textContent).not.toContain("已确认变更");
+    const guide = view.queryByRole('button', {name: '以后再设置'});
+    if (guide) fireEvent.click(guide);
+    await waitFor(() => expect(text(view)).toContain('待处理 1 项'));
+    expect(view.container.querySelectorAll('[data-notice="reviewing"]')).toHaveLength(0);
     /*
      * ★ 恢复没发生 ⇒ 两种留痕一个都不写（`abandoned` 也不行）。
      * 这条同时钉住 `revertedByDiscard` 的清理：失败分支必须把"这次是放弃"的标记撤掉，
@@ -1373,6 +1399,18 @@ describe("Excel 写侧：三步公式计划自动执行（阻断条件回归）"
     };
   }
 
+  it("V2模型公式携带结果引用时在正常面板写入前停止，不降级普通执行", async () => {
+    installFormulaHost();
+    const invalid = {...threeFormulaPlan('v2-invalid-result-ref'),localResultRef:`res_${'a'.repeat(32)}`};
+    const view = await sendPlan(invalid, '写三条公式', {authorize:FORMULA_SCOPE,authorizePool:FORMULA_SCOPE});
+    await waitFor(() => expect(view.container.textContent).toContain('公式计划不能携带本地结果引用'));
+    expect(contentWrites(host.originalWrites())).toEqual([]);
+    expect(registerOfficeExecution).not.toHaveBeenCalled();
+    expect(view.container.querySelector('.result-review-bar')?.textContent).toContain('未执行');
+    expect(view.queryByRole('button',{name:'放弃全部变更'})).toBeNull();
+    expect(view.queryByRole('button',{name:'确认全部变更'})).toBeNull();
+  });
+
   it.each([[true, true], [false, true], [false, false]])("三张结果表的公式计划自动执行并在第二步中断（模型读取=%s，同一执行=%s）", async (modelRead, sameExecution) => {
     installFormulaHost();
     const plan = threeFormulaPlan("plan-formula-three");
@@ -1482,14 +1520,18 @@ describe("Excel 写侧：三步公式计划自动执行（阻断条件回归）"
    * 这里用**值**计划而不是公式计划：公式计划的 `verified` 依赖服务端补
    * `formulasEqual`（替身服务端没有），会先卡在"结果未完整验证"上，测不到降级这段。
    */
-  it("多张目标表按各自执行前快照切换对比，确认不重写", async () => {
+  it.each(['确认全部变更', '放弃全部变更'] as const)("多张目标表异表退出重入后%s", async decision => {
     BOOK_URL = 'file:///c:/work/multi-review.xlsx';
     vi.mocked(registerOfficeExecution).mockResolvedValue(officeLedgerState() as never);
     vi.mocked(startOfficeAction).mockResolvedValue(officeLedgerState() as never);
     vi.mocked(completeOfficeAction).mockResolvedValue(officeLedgerState() as never);
-    vi.mocked(finishOfficeExecution).mockResolvedValue(officeLedgerState({status:'finished'}) as never);
+    vi.mocked(finishOfficeExecution).mockImplementation(async (operationId, input) => {
+      const registration = vi.mocked(registerOfficeExecution).mock.calls.at(-1)![0];
+      return {...officeLedgerState(), ...registration, operationId, status:'completed', nextActionIndex:3,
+        checkpoint:'undoSnapshot' in input.result ? input.result.undoSnapshot : null, result:input.result} as never;
+    });
 
-    vi.mocked(closeExcelReviewCopy).mockResolvedValue({status:'closed',copyClosed:true,recoveryCopyPath:null} as never);
+    vi.mocked(closeExcelReviewCopy).mockResolvedValue({status:'closed',layoutVersion:4,copyClosed:true,recoveryCopyPath:'E:/test-only/review-copy.xlsx'});
     installFormulaHost();
     FORMULA_TARGETS.forEach((name,index)=>host.setCell(name,'A1',`执行前${index+1}`));
     const rows = [["甲", 1200], ["乙", 980], ["甲", 30]];
@@ -1550,17 +1592,35 @@ describe("Excel 写侧：三步公式计划自动执行（阻断条件回归）"
     expect(host.seedEntries(0)['xl/worksheets/sheet2.xml']).not.toContain('980');
     expect(host.originalWrites()).toHaveLength(written);
     await waitFor(()=>expect((view.getByRole('button', {name:'结果二'}) as HTMLButtonElement).disabled).toBe(false));
+    // Native tab navigation does not change the review's selected comparison tab.
+    // The suspend bridge must receive the owned copy, not create another one or
+    // rewrite the result merely because the original is now on a different tab.
+    host.activateSheet('结果三');
     fireEvent.click(view.getByRole('button', {name:'退出双视图'}));
     await view.findByRole('button', {name:'双视图对比'});
+    expect(host.activeSheetName()).toBe('结果三');
+    expect(setExcelReviewCopyViewing).toHaveBeenLastCalledWith(expect.objectContaining({copySheetName: expect.stringMatching(/^EB_[a-f0-9]{20}$/)}), false);
+    expect(host.originalWrites()).toHaveLength(written);
     fireEvent.click(view.getByRole('button', {name:'双视图对比'}));
     await waitFor(()=>expect((view.getByRole('button', {name:'退出双视图'}) as HTMLButtonElement).disabled).toBe(false));
     fireEvent.click(view.getByRole('button', {name:'结果一'}));
     await waitFor(()=>expect((view.getByRole('button', {name:'结果一'}) as HTMLButtonElement).disabled).toBe(false));
     expect(host.createWorkbookCalls()).toHaveLength(1);
     expect(host.originalWrites()).toHaveLength(written);
-    fireEvent.click(view.getByRole('button',{name:'确认全部变更'}));
+    fireEvent.click(view.getByRole('button',{name:decision}));
     await waitFor(()=>expect(view.container.querySelector('.result-review-composer')).toBeNull());
-    expect(host.originalWrites()).toHaveLength(written);
+    if (decision === '确认全部变更') expect(host.originalWrites()).toHaveLength(written);
+    else expect(FORMULA_TARGETS.map(name => host.matrix(name, 'A1:B1')))
+      .toEqual(FORMULA_TARGETS.map((_, index) => [[`执行前${index+1}`, '']])); // Excel returns restored blank formulas as empty strings.
+    expect(host.createWorkbookCalls()).toHaveLength(1);
+    await waitFor(()=>expect(closeExcelReviewCopy).toHaveBeenCalledTimes(1));
+    await waitFor(()=>expect((view.getByRole('button', {name:/新对话/}) as HTMLButtonElement).disabled).toBe(false));
+    if (decision === '放弃全部变更') {
+      const summaries = [...view.container.querySelectorAll('.process-result-summary [data-result-line="next"]')];
+      expect(summaries.length).toBeGreaterThan(0);
+      expect(summaries.every(node => !node.textContent?.includes('等待审阅'))).toBe(true);
+      expect(summaries.some(node => node.textContent?.includes('还原'))).toBe(true);
+    }
 
   });
 });
@@ -1784,7 +1844,7 @@ describe("Excel 写侧：中断后先核对再续跑", () => {
   }
 
   function resumeState(overrides: Record<string, unknown> = {}) {
-    return {
+    return historicalPendingState({
       operationId: OPERATION_ID,
       status: "running",
       revision: 2,
@@ -1816,7 +1876,7 @@ describe("Excel 写侧：中断后先核对再续跑", () => {
       requiresReconciliation: true,
       ownerToken: "owner-token",
       ...overrides
-    };
+    });
   }
 
   it("已完成前缀但恢复快照丢失：拒绝续写，不能生成仅含后缀的撤销点", async () => {
@@ -1856,7 +1916,10 @@ describe("Excel 写侧：中断后先核对再续跑", () => {
     expect(loadPendingOfficeExecution()).toBeNull();
   });
 
-  it.each(["applied", "not_applied", "unknown"] as const)("A1 三动作中途断开：核对只补记回执（零写入），继续才只跑剩余动作（%s）", async (outcome) => {
+  it.each([
+    {outcome:'applied',edit:null},{outcome:'not_applied',edit:null},{outcome:'unknown',edit:null},
+    {outcome:'applied',edit:'before-check'},{outcome:'applied',edit:'after-check'},{outcome:'applied',edit:'after-claim'}
+  ] as const)("A1 三动作中途断开：正常面板核对/续写 $outcome $edit", async ({outcome,edit}) => {
     host.setCell(TARGET, "A1", '="影片"', { asFormula: true });
     host.setCell(TARGET, "B1", "=1200", { asFormula: true });
     if (outcome === "applied") {
@@ -1898,7 +1961,10 @@ describe("Excel 写侧：中断后先核对再续跑", () => {
       reconciledCheckpoint = request.checkpoint;
       return settledState() as never;
     });
-    vi.mocked(claimOfficeExecutionResume).mockImplementation(async () => settledState() as never);
+    vi.mocked(claimOfficeExecutionResume).mockImplementation(async () => {
+      if(edit==='after-claim')host.setCell(TARGET,'A3',999);
+      return settledState() as never;
+    });
     vi.mocked(finishOfficeExecution).mockResolvedValue(
       resumeState({ plan, nextActionIndex: 3, inFlightActionIndex: null, revision: 4 }) as never
     );
@@ -1919,6 +1985,7 @@ describe("Excel 写侧：中断后先核对再续跑", () => {
     expect(card).toContain("不会修改表格");
     // 状态未知时一个字都不许往"已写入"上靠：进在途那格不进 `已写入` 清单。
     expect(card).not.toContain("已写入：汇总表!A1:B1、汇总表!A2:B2");
+    if(edit==='before-check')host.setCell(TARGET,'A3',999);
     fireEvent.click(reconcileButton);
     if (outcome === "unknown") {
       await waitFor(() => expect(text(view)).toContain("目标范围既不匹配执行前状态"));
@@ -1938,8 +2005,22 @@ describe("Excel 写侧：中断后先核对再续跑", () => {
     expect(host.matrix(TARGET, "A1:B1")).toEqual(originalFirstRow);
     expect(startOfficeAction).not.toHaveBeenCalled();
     expect(finishOfficeExecution).not.toHaveBeenCalled();
+    if(edit==='before-check'){
+      await waitFor(()=>expect(text(view)).toContain(`${TARGET}!A3:B3 已被修改`));
+      expect(view.queryByRole('button',{name:RECOVERY_RESUME_BUTTON})).toBeNull();
+      expect(claimOfficeExecutionResume).not.toHaveBeenCalled();expect(host.cell(TARGET,'A3')).toBe(999);
+      expect(contentWrites(host.originalWrites()).slice(beforeWrites)).toEqual([]);return;
+    }
     // ②继续：只剩没跑过的动作，已完成的第 2 步不重放。
-    fireEvent.click(await view.findByRole("button", { name: RECOVERY_RESUME_BUTTON }));
+    const continueButton=await view.findByRole("button", { name: RECOVERY_RESUME_BUTTON });
+    if(edit==='after-check')host.setCell(TARGET,'A3',999);
+    fireEvent.click(continueButton);
+    if(edit){
+      await waitFor(()=>expect(text(view)).toContain(`${TARGET}!A3:B3 已被修改`));
+      expect(host.cell(TARGET,'A3')).toBe(999);expect(contentWrites(host.originalWrites()).slice(beforeWrites)).toEqual([]);
+      expect(startOfficeAction).not.toHaveBeenCalled();expect(finishOfficeExecution).not.toHaveBeenCalled();
+      expect(claimOfficeExecutionResume).toHaveBeenCalledTimes(edit==='after-claim'?1:0);return;
+    }
     await waitFor(() => expect(finishOfficeExecution).toHaveBeenCalledTimes(1));
     expect(contentWrites(host.originalWrites()).slice(beforeWrites).map((write) => write.address))
       .toEqual(outcome === "applied" ? ["A3:B3"] : ["A2:B2", "A3:B3"]);
@@ -3141,7 +3222,7 @@ describe("Excel 未完成执行的发现入口（真实 App / 宿主与网络替
 
   /** 一条两动作的计划：都写 `TARGET`（汇总表）。 */
   function executionState(overrides: Record<string, unknown> = {}) {
-    return {
+    return historicalPendingState({
       operationId: OPERATION,
       status: "running",
       revision: 3,
@@ -3170,7 +3251,7 @@ describe("Excel 未完成执行的发现入口（真实 App / 宿主与网络替
       requiresReconciliation: false,
       ownerToken: null,
       ...overrides
-    };
+    });
   }
 
   it("多条候选只给选择入口：不自动选、不查状态、不写任何单元格", async () => {
@@ -4485,8 +4566,8 @@ describe("Excel 未完成执行：重开后从账本材料撤销已写入的内�
       state = { ...state!, revision: state!.revision + 1, ownerToken: "resume-owner" } as never;
       return state;
     });
-    vi.mocked(finishOfficeExecution).mockImplementation(async () => {
-      state = { ...state!, status: "completed" } as never;
+    vi.mocked(finishOfficeExecution).mockImplementation(async (_id,request) => {
+      state = { ...state!, status: "completed",result:request.result,review:{state:'pending'} } as never;
       return state;
     });
     return { current: () => state! };
@@ -4518,6 +4599,46 @@ describe("Excel 未完成执行：重开后从账本材料撤销已写入的内�
     expect(contentWrites(host.originalWrites()).slice(before)).toEqual([]);
     return before;
   }
+
+  it.each([true,false])('M3 normal panel refresh restores submitted four-table consent without repicking; edited=%s',async edited=>{
+    const actual=await vi.importActual<typeof import('./officeAuthorizedTarget')>('./officeAuthorizedTarget');
+    const oldInspect=vi.mocked(inspectOfficeAuthorizedTarget).getMockImplementation()!;
+    const oldAdmission=vi.mocked(inspectOfficeScopeAdmission).getMockImplementation()!;
+    vi.mocked(inspectOfficeAuthorizedTarget).mockImplementation(actual.inspectOfficeAuthorizedTarget);
+    vi.mocked(inspectOfficeScopeAdmission).mockImplementation(async names=>({items:names.map(id=>({id,status:'ready' as const,reason:'none' as const})),target:await actual.inspectOfficeAuthorizedTarget(names)}));
+    try {
+      const {view,ledger}=await runToInterrupted();
+      const before=contentWrites(host.originalWrites()).length;
+      host.activateSheet(RESULTS[2]);if(edited)host.setCell(RESULTS[2],'B2',999);
+      view.unmount();
+      const reopened=render(<StrictMode><App/></StrictMode>);
+      await waitFor(()=>expect(text(reopened)).toContain('已固定 4 个工作表'));
+      expect(contentWrites(host.originalWrites()).length).toBe(before);
+      fireEvent.click(await reopened.findByRole('button',{name:RECOVERY_CHECK_BUTTON}));
+      await waitFor(()=>expect(reconcileOfficeActionReceipt).toHaveBeenCalledTimes(1));
+      if(edited){
+        await waitFor(()=>expect(text(reopened)).toContain('结果3!B2 已被修改，当前内容已保留，剩余 1 步已停止。'));
+        expect(text(reopened)).not.toContain('把来源改回');
+        expect(reopened.queryByRole('button',{name:RECOVERY_RESUME_BUTTON})).toBeNull();
+        expect(host.cell(RESULTS[2],'B2')).toBe(999);expect(contentWrites(host.originalWrites()).length).toBe(before);
+      }else{
+        fireEvent.click(await reopened.findByRole('button',{name:RECOVERY_RESUME_BUTTON}));
+        await waitFor(()=>expect(finishOfficeExecution).toHaveBeenCalledTimes(1));
+        await waitFor(()=>expect(text(reopened)).toContain('执行已完成，等待审阅'));
+        expect(contentWrites(host.originalWrites()).slice(before).map(w=>w.sheet+'!'+w.address)).toEqual(['结果3!B2']);
+        expect(text(reopened)).not.toContain('还有一次写入没有收尾');
+        reopened.unmount();
+        const finished=render(<App/>);
+        await waitFor(()=>expect(text(finished)).toContain('已固定 4 个工作表'));
+        await waitFor(()=>expect(text(finished)).toContain('执行已完成，等待审阅'));
+        expect(text(finished)).not.toContain('还有一次写入没有收尾');
+        expect(ledger.current().review?.state).toBe('pending');
+      }
+    }finally{
+      vi.mocked(inspectOfficeAuthorizedTarget).mockImplementation(oldInspect);
+      vi.mocked(inspectOfficeScopeAdmission).mockImplementation(oldAdmission);
+    }
+  });
 
   it("中断 → 核对 → 改来源（续跑被拒）→ 重开且本机索引不在 → 撤销只回退已写入的目标，来源保持用户的修改", async () => {
     const { view, ledger } = await runToInterrupted();
@@ -5126,7 +5247,7 @@ describe("Excel 未完成执行：重开后从账本材料撤销已写入的内�
    * 找回审阅，走 `adoptCompleted`（那条路上没有 `prepare`/`execute`，所以重开一次不会
    * 多写一次）。这条用例钉住三件事：入口回来了、内容没被重写、确认只清标记。
    */
-  it.each(['confirm', 'discard', 'changed', 'replacement'] as const)("执行完成但没处理审阅 → 重开窗格后审阅入口回来，且一个单元格都不再写（%s）", async outcome => {
+  it.each(['confirm', 'discard', 'changed', 'replacement', 'retained'] as const)("执行完成但没处理审阅 → 重开窗格后审阅入口回来，且一个单元格都不再写（%s）", async outcome => {
     const { view, ledger } = await runToInterrupted();
     const operationId = ledger.current().operationId;
     await reconcileInFlight(view);
@@ -5195,7 +5316,39 @@ describe("Excel 未完成执行：重开后从账本材料撤销已写入的内�
       ]
     } as never);
 
+    if(outcome === 'retained') host.setCell(RESULTS[1], 'B2', 999);
     const reopened = render(<App />);
+    if(outcome === 'retained') {
+      await waitFor(()=>expect(reopened.getByRole('button',{name:'保留当前内容并结束审阅'})).toBeTruthy());
+      expect(reopened.queryByText('找到了这次执行未处理的审阅，但重建审阅入口没有成功；原表内容保持原样，执行记录仍在。')).toBeNull();
+      expect(reopened.container.querySelectorAll('[aria-label="目标内容已变化"]')).toHaveLength(1);
+      // Independent onboarding is not this execution's conflict and must not be hidden.
+      const laterDirectory=reopened.queryByRole('button',{name:'以后再设置'});
+      if(laterDirectory) fireEvent.click(laterDirectory);
+      expect(reopened.container.querySelector(".composer-pending")?.getAttribute("data-pending-count"),reopened.container.querySelector(".composer-pending")?.textContent).toBe("1");
+      const allWrites=host.writes().length;
+      fireEvent.click(reopened.getByRole('button',{name:'稍后处理'}));
+      expect(reopened.queryByRole('button',{name:'保留当前内容并结束审阅'})).toBeNull();
+      fireEvent.click(reopened.getByRole('button',{name:'继续处理目标内容变化'}));
+      vi.mocked(retainExecutionReview).mockRejectedValueOnce(new Error('ledger offline')).mockImplementation(async()=>{
+        snapshot.review={state:'retained',decidedAt:1790000001000};
+        vi.mocked(listPendingOfficeExecutions).mockResolvedValue({schemaVersion:1,namespace:'office',workbookIdentity:snapshot.workbookIdentity,limit:20,truncated:false,candidates:[]});
+        return 'retained';
+      });
+      fireEvent.click(reopened.getByRole('button',{name:'保留当前内容并结束审阅'}));
+      await waitFor(()=>expect(reopened.getByRole('alert').textContent).toContain('ledger offline'));
+      const end=reopened.getByRole('button',{name:'保留当前内容并结束审阅'});
+      fireEvent.click(end);fireEvent.click(end);
+      await waitFor(()=>expect(reopened.queryByRole('button',{name:'保留当前内容并结束审阅'})).toBeNull());
+      expect(retainExecutionReview).toHaveBeenCalledTimes(2);
+      expect(retainExecutionReview).toHaveBeenLastCalledWith('office',operationId,snapshot.workbookIdentity);
+      expect(host.cell(RESULTS[1],'B2')).toBe(999);expect(host.writes()).toHaveLength(allWrites);
+      expect(sendExecutionReview).not.toHaveBeenCalled();expect(recordExecutionDisposition).not.toHaveBeenCalled();
+      reopened.unmount();const again=render(<App/>);
+      await waitFor(()=>expect(listPendingOfficeExecutions).toHaveBeenCalled());
+      expect(again.queryByRole('button',{name:'保留当前内容并结束审阅'})).toBeNull();
+      expect(host.cell(RESULTS[1],'B2')).toBe(999);return;
+    }
     // 入口回来了（不是"本次没有需要你处理的后续操作"）。
     await stageReview(reopened);
     expect(text(reopened)).not.toContain("没有需要你处理的后续操作");
@@ -5232,7 +5385,7 @@ describe("Excel 未完成执行：重开后从账本材料撤销已写入的内�
         expect(contentWrites(host.originalWrites()).length).toBeGreaterThan(beforeDiscard);
         expect(reopened.queryByRole('button', {name:'放弃全部变更'})).toBeNull();
       } else {
-        await waitFor(() => expect(text(reopened)).toContain('未能放弃本次变更'));
+        await waitFor(() => expect(reopened.getByRole('button',{name:'保留当前内容并结束审阅'})).toBeTruthy());
         expect(host.cell(RESULTS[0], 'B2')).toBe('用户后续修改');
         expect(host.cell(RESULTS[1], 'B2')).toBe(FORMULAS[1]);
         expect(contentWrites(host.originalWrites())).toHaveLength(beforeDiscard);
@@ -5267,4 +5420,26 @@ it("normal Excel panel presents identity capability stop without clarification, 
   expect(startOfficeAction).not.toHaveBeenCalled();
   expect(host.writes()).toEqual([]);
   expect(streamAssistantResponse).toHaveBeenCalledTimes(1);
+});
+
+
+it.each(['确认全部变更','放弃全部变更'] as const)('session-only normal panel %s never settles a non-existent execution', async button => {
+  vi.mocked(sendExecutionReview).mockRejectedValue(new Error('execution not found'));
+  const original=host.cell(SHEET,'C2');
+  const plan={...directPlan,id:'session-formula',actions:[{type:'writeFormulas' as const,sheet:SHEET,range:'C2',formulas:[['=B2+1']]}],
+    acceptanceCriteria:[{type:'formulasEqual' as const,sheet:SHEET,range:'C2',expected:[['=B2+1']]}]};
+  const view=await sendPlan(plan);
+  await waitFor(()=>expect(host.cell(SHEET,'C2')).toBe('=B2+1'));
+  const action=await view.findByRole('button',{name:button});
+  expect(registerOfficeExecution).not.toHaveBeenCalled();
+  const forwardWrites=contentWrites(host.originalWrites()).length;
+  fireEvent.click(action);
+  await waitFor(()=>expect(view.queryByRole('button',{name:'确认全部变更'})).toBeNull());
+  expect(sendExecutionReview).not.toHaveBeenCalled();
+  expect(view.queryByRole('button',{name:'重试记录结果'})).toBeNull();
+  expect(text(view)).not.toContain('execution not found');
+  if(button==='放弃全部变更') {
+    expect(host.cell(SHEET,'C2')).toBe(original);
+    expect(contentWrites(host.originalWrites()).length).toBeGreaterThan(forwardWrites);
+  } else expect(contentWrites(host.originalWrites())).toHaveLength(forwardWrites);
 });

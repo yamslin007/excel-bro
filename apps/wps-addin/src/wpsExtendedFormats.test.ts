@@ -78,7 +78,7 @@ function formatHost(rows: number, columns: number) {
     Formula: Array.from({ length: rows }, () => Array.from({ length: columns }, () => null))
   };
   const sheet: WpsWorksheet = {
-    Name: "明细",
+    Name: "明细", SId: "extended-original",
     ProtectContents: false,
     Range: () => range
   };

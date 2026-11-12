@@ -36,6 +36,8 @@
     "maxMetadataBytes": 8388608
   },
   "excelNativeComparison": {
+    "contextRows": 3,
+    "contextColumns": 2,
     "maxCells": 20000,
     "maxBytes": 8388608
   },

@@ -40,6 +40,43 @@ OFFICE_IDENTITY = "url:c:/work/review.xlsx"
 WPS_IDENTITY = "wps-path:c:/work/review.xlsx"
 
 
+def test_retained_review_is_bound_idempotent_terminal_and_metadata_only() -> None:
+    client = TestClient(app)
+    _finish_office(client, _register_office(client), _verified_result())
+    before = _ledger().office_execution(OFFICE_ID)
+    endpoint = f"/api/office/executions/{OFFICE_ID}/review"
+    assert client.post(endpoint, json={"decision":"retained"}).status_code == 422
+    assert client.post(endpoint, json={"decision":"retained", "workbookIdentity":"url:c:/wrong.xlsx"}).status_code == 409
+    applied = client.post(endpoint, json={"decision":"retained", "workbookIdentity":OFFICE_IDENTITY})
+    assert applied.status_code == 200, applied.text
+    again = client.post(endpoint, json={"decision":"retained", "workbookIdentity":OFFICE_IDENTITY})
+    assert again.json()["review"] == applied.json()["review"]
+    after = _ledger().office_execution(OFFICE_ID)
+    assert after.review_state == "retained"
+    for field in ("revision","status","next_action_index","in_flight_action_index","undone_at","abandoned_at","checkpoint","result"):
+        assert getattr(after,field) == getattr(before,field)
+    assert client.post(endpoint, json={"decision":"confirmed"}).status_code == 409
+    assert client.post(endpoint, json={"decision":"discarded"}).status_code == 409
+    assert client.post(f"/api/wps/executions/{OFFICE_ID}/review", json={"decision":"retained", "workbookIdentity":OFFICE_IDENTITY}).status_code == 404
+
+
+def test_retained_competing_decisions_and_other_pending_execution() -> None:
+    from concurrent.futures import ThreadPoolExecutor
+    client = TestClient(app)
+    _finish_office(client, _register_office(client), _verified_result())
+    other = "office-review-00000002"
+    _finish_office(client, _register_office(client, other), _verified_result(), other)
+    ledger = _ledger()
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        outcomes = list(pool.map(lambda decision: ledger.apply_office_review_decision(OFFICE_ID, decision)[0], ["retained", "discarded"]))
+    assert sorted(outcomes) == ["applied", "conflict"]
+    winner = ledger.office_execution(OFFICE_ID).review_state
+    assert winner in {"retained", "discarded"}
+    response = client.get("/api/office/executions/pending", params={"workbookIdentity":OFFICE_IDENTITY})
+    assert [c["operationId"] for c in response.json()["candidates"]] == [other]
+    assert ledger.office_execution(other).review_state == "pending"
+
+
 class _Clock:
     def __init__(self, start: float = 5000.0) -> None:
         self.now = start
@@ -384,7 +421,8 @@ def test_terminal_review_stops_being_discovered() -> None:
     assert response.json()["candidates"] == []
 
 
-def test_wps_review_endpoint_uses_its_own_namespace() -> None:
+@pytest.mark.parametrize("decision",["discarded","retained"])
+def test_wps_review_endpoint_uses_its_own_namespace(decision: str) -> None:
     """WPS 也有自己的一条审阅端点：同一份判据、只认 `wps-path:` 的记录。"""
     client = TestClient(app)
     state = _register_wps(client)
@@ -425,10 +463,10 @@ def test_wps_review_endpoint_uses_its_own_namespace() -> None:
     assert finished.status_code == 200, finished.text
     assert finished.json()["review"]["state"] == "pending"
 
-    applied = client.post(f"/api/wps/executions/{WPS_ID}/review", json={"decision": "discarded"})
+    applied = client.post(f"/api/wps/executions/{WPS_ID}/review", json={"decision": decision, "workbookIdentity":WPS_IDENTITY})
     assert applied.status_code == 200, applied.text
-    assert applied.json()["review"]["state"] == "discarded"
+    assert applied.json()["review"]["state"] == decision
 
     record = _ledger().office_execution(WPS_ID)
     assert record is not None
-    assert record.review_state == "discarded"
+    assert record.review_state == decision

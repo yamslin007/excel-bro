@@ -14,7 +14,7 @@ it("puts event entry first in a bounded, keyboard-focusable diagnostic scroller 
  const region=screen.getByRole("region",{name:"开发诊断滚动区",hidden:true});
  expect(region.style.maxHeight).toBe("min(32vh, 260px)");expect(region.style.overflowY).toBe("auto");
  expect(region.tabIndex).toBe(0);expect(region.firstElementChild?.querySelector('summary')?.textContent).toBe("只读授权事件实验（仅独立测试簿）");
- expect(getWpsApplication).not.toHaveBeenCalled();expect(view.container.querySelector('textarea')).toBeNull();
+ expect(getWpsApplication).not.toHaveBeenCalled();expect(view.container.querySelector('textarea:not([readonly])')).toBeNull();expect(view.container.querySelector('textarea[aria-label="选区探测报告"]')).not.toBeNull();
 });
 it("runs the real production reader but reports only scalar capability/shape facts, with zero writes",()=>{
  const f=sample();const before=[...f.cells.entries()];const report=probeWpsInputRead(f.application,[1,2],"Source","B2:B4");

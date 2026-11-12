@@ -10,6 +10,26 @@ function deferred<T>() {
 }
 
 describe("checkbox authorization", () => {
+  it("abandons a failed explicit task draft without applying or retaining a busy gate", async () => {
+    const apply = vi.fn().mockResolvedValue(false), close = vi.fn();
+    const { result } = renderHook(() => useImmediateScopeAuthorization({ ready: true, explicitOnly: true, apply }));
+    await act(async () => result.current.request(close));
+    expect(result.current.pending).toBe(true);
+    act(() => result.current.abandon());
+    expect(result.current.pending).toBe(false);
+    expect(apply).toHaveBeenCalledOnce(); expect(close).not.toHaveBeenCalled();
+  });
+
+  it("abandon invalidates a late confirmation and never publishes or retries it", async () => {
+    const first = deferred<boolean>(), close = vi.fn(); let isCurrent!: () => boolean;
+    const apply = vi.fn((current: () => boolean) => { isCurrent = current; return first.promise; });
+    const { result } = renderHook(() => useImmediateScopeAuthorization({ ready: true, explicitOnly: true, apply }));
+    act(() => result.current.request(close));
+    act(() => result.current.abandon());
+    expect(isCurrent()).toBe(false); expect(result.current.pending).toBe(false);
+    await act(async () => first.resolve(true));
+    expect(close).not.toHaveBeenCalled(); expect(apply).toHaveBeenCalledOnce();
+  });
   it("closes only after the latest explicit confirmation succeeds", async () => {
     const first = deferred<boolean>();
     const apply = vi.fn().mockReturnValueOnce(first.promise).mockResolvedValueOnce(false).mockResolvedValue(true);

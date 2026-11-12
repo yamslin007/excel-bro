@@ -29,7 +29,7 @@ describe("ProcessResultSummary", () => {
     }} />);
     expect(screen.getByText("改了：汇总!B2:D4（9 格）")).toBeTruthy();
     expect(screen.getByText("9/9 项符合预期")).toBeTruthy();
-    expect(screen.getByText("在主表核对结果后点「确认变更」或「放弃变更」。")).toBeTruthy();
+    expect(screen.getByText("执行已完成，等待审阅。在主表核对结果后点「确认变更」或「放弃变更」。")).toBeTruthy();
   });
 
   it("已撤销：只说恢复事实，不再复述旧的验证结论", () => {

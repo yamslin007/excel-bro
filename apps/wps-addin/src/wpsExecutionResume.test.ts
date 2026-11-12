@@ -293,7 +293,7 @@ describe("WPS exact remaining action recovery",()=>{
       .then(() => "resolved", (error) => error instanceof Error ? error.message : String(error));
     expect(f.writes).toEqual([]);
     expect(ledger.claimWpsExecutionResume).not.toHaveBeenCalled();
-    expect(resumeOutcome).toContain("已完成或未完成目标已变化");
+    expect(resumeOutcome).toContain("已被修改");
     /*
      * ② 重复撤销：水合记录的 appliedRows>0、afterFingerprint 是写后，现场是写前 ⇒
      *    `undoWpsExecution` 在**任何写入之前**判冲突停下（只改记录状态，不碰单元格）。
@@ -316,7 +316,7 @@ describe("WPS exact remaining action recovery",()=>{
     wire(f.state, () => { f.cells.set("Target!A1", "tampered"); });
     f.writes.length = 0;
     await expect(resumeWpsExecution(f.application, f.state, () => [1, 2]))
-      .rejects.toThrow("已完成或未完成目标已变化");
+      .rejects.toThrow("已被修改");
     expect(f.writes).toEqual([]);
     expect(ledger.startWpsAction).not.toHaveBeenCalled();
   });
@@ -795,6 +795,19 @@ describe("公式写入的精确续跑（U1a）", () => {
     expect(f.writes).toEqual(["Target!A3"]);
     expect(vi.mocked(ledger.startWpsAction).mock.calls.map(call => call[1].actionIndex)).toEqual([2]);
     expect(f.cells.get("Target!A3")).toEqual({ formula: "=Source!A1+3", value: null });
+    console.info('M3_WPS_SETTER_EVIDENCE '+JSON.stringify({case:'unchanged suffix',scope:'WPS substitute only',setters:f.writes.map(target=>({target,content:f.cells.get(target)})),ledgerStarts:vi.mocked(ledger.startWpsAction).mock.calls.length}));
+  });
+
+  it.each(['before-check','after-claim','before-setter'] as const)('M3 immutable target evidence refuses 999 %s with zero suffix setters',async stage=>{
+    const f=fixture();f.cells.set('Source!A1',10);
+    const prepared=prepareFormula(f);await interruptAfterFirstFormula(f,prepared);
+    if(stage==='before-check')f.cells.set('Target!A3',999);
+    wire(f.state,stage==='after-claim'?()=>f.cells.set('Target!A3',999):undefined,
+      stage==='before-setter'?()=>f.cells.set('Target!A3',999):undefined);
+    await expect(resumeWpsExecution(f.application,f.state,()=>[1,2])).rejects.toThrow(/已被修改|发生变化/);
+    expect(f.cells.get('Target!A3')).toBe(999);expect(f.writes).toEqual([]);
+    expect(ledger.completeWpsAction).not.toHaveBeenCalled();expect(ledger.finishWpsExecution).not.toHaveBeenCalled();
+    console.info('M3_WPS_SETTER_EVIDENCE '+JSON.stringify({case:stage,scope:'WPS substitute only',setters:f.writes,thirdContent:f.cells.get('Target!A3'),ledgerClaims:vi.mocked(ledger.claimWpsExecutionResume).mock.calls.length,ledgerStarts:vi.mocked(ledger.startWpsAction).mock.calls.length}));
   });
 
   it("**计算值一样、公式不一样**的现场不算已写入，也不给完成结论", async () => {

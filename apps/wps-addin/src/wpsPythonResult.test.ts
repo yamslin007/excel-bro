@@ -14,7 +14,7 @@ function fixture() {
   let before=[[0,0]],formulas:(string|number)[][]=[[0,0]];const write=vi.fn();
   const targetRange={Rows:{Count:1},Columns:{Count:2},MergeCells:false,get Value2(){return before;},set Value2(_v){write();},get Formula(){return formulas;},set Formula(_v){write();}};
   const sourceRange={Rows:{Count:1},Columns:{Count:2},Value2:[[1,2]],Formula:[[1,2]]};
-  const sheet={Name:"Sheet1",ProtectContents:false,Range:(address:string) => address===source.range?sourceRange:targetRange};
+  const sheet={Name:"Sheet1",SId:"python-original-1",ProtectContents:false,Range:(address:string) => address===source.range?sourceRange:targetRange};
   const workbook={Name:"file.xlsx",FullName:"C:\\Data\\file.xlsx",Path:"C:\\Data",ReadOnly:false,Worksheets:{Count:1,Item:() => sheet},ActiveSheet:sheet};
   const app={Version:"12.0",ActiveWorkbook:workbook,ActiveSheet:sheet,PluginStorage:{getItem:vi.fn(),setItem:write}} as unknown as WpsApplication;
   vi.mocked(getWpsApplication).mockReturnValue(app);
@@ -72,8 +72,8 @@ describe("WPS local result preview: two sources, one target",() => {
     const targetRange={Rows:{Count:1},Columns:{Count:2},MergeCells:false,get Value2(){return before;},set Value2(_v){write();},get Formula(){return before;},set Formula(_v){write();}};
     const s1Range={Rows:{Count:1},Columns:{Count:2},get Value2(){return s1Values;},get Formula(){return s1Values;}};
     const s2Range={Rows:{Count:1},Columns:{Count:2},get Value2(){return s2Values;},get Formula(){return s2Values;}};
-    const sheet1={Name:"Sheet1",ProtectContents:false,Range:(address:string) => address==="A1:B1"?s1Range:targetRange};
-    const sheet2={Name:"Sheet2",ProtectContents:false,Range:(_address:string) => s2Range};
+    const sheet1={Name:"Sheet1",SId:"python-original-1",ProtectContents:false,Range:(address:string) => address==="A1:B1"?s1Range:targetRange};
+    const sheet2={Name:"Sheet2",SId:"python-original-2",ProtectContents:false,Range:(_address:string) => s2Range};
     const worksheets=[sheet1,sheet2];
     const workbook={Name:"file.xlsx",FullName:"C:\\Data\\file.xlsx",Path:"C:\\Data",ReadOnly:false,
       Worksheets:{Count:2,Item:(index:number) => worksheets[index-1]},ActiveSheet:sheet1};

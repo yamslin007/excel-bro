@@ -804,3 +804,33 @@ it('副本登记清理失败不把恢复成功改为放弃失败',async()=>{
  expect(await review.retryCopyCleanup('registry')).toBe(true);
  expect(operations.restore).toHaveBeenCalledTimes(1);
 });
+
+
+describe('explicit session-only review settlement', () => {
+  it.each(['confirm', 'discard'] as const)('%s settles locally without inventing a ledger record', async action => {
+    const {review, operations, receipt}=setup();
+    Object.assign(receipt, {persistence:'session'});
+    const settle=vi.fn(async()=>{throw new Error('execution not found');});
+    operations.settle=settle;
+    await review.start('session-review',operations);
+    expect(await review[action]('session-review')).toBe(true);
+    expect(review.getSnapshot().decisionPending).toBeNull();
+    expect(settle).not.toHaveBeenCalled();
+    expect(operations.execute).toHaveBeenCalledTimes(1);
+    expect(operations.restore).toHaveBeenCalledTimes(action==='discard'?1:0);
+    expect(await review.retryDecision('session-review')).toBe(false);
+  });
+});
+
+
+it.each([undefined, 'ledger'] as const)('missing durable record remains retryable when persistence is %s', async persistence => {
+  const {review,operations,receipt}=setup();Object.assign(receipt,{persistence});
+  operations.settle=vi.fn(async()=>{throw new Error('execution not found');});
+  await review.start('durable-review',operations);
+  await review.discard('durable-review');
+  expect(review.getSnapshot().decisionPending).toBe('discarded');
+  expect(operations.settle).toHaveBeenCalledTimes(1);
+  await review.retryDecision('durable-review');
+  expect(operations.settle).toHaveBeenCalledTimes(2);
+  expect(operations.restore).toHaveBeenCalledTimes(1);
+});

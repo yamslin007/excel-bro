@@ -705,6 +705,41 @@ def _plan_submission() -> dict:
     }
 
 
+def test_sdk_repairs_model_formula_result_reference_in_the_same_turn(monkeypatch, tmp_path):
+    """V2 native failure: raw formula plans must not inherit a query result ref."""
+    class RepairSdk(_FakeSdk):
+        async def query(self, *, prompt, options):
+            self.calls.append((prompt, options))
+            tools = options.mcp_servers["excel_bro"]
+            valid = {"id": "three-formulas", "title": "公式", "summary": "三格公式",
+                     "actions": [{"type": "writeFormulas", "sheet": "Sheet1", "range": f"B{i}",
+                                  "formulas": [[f"=A{i}*{i}"]]} for i in (2, 3, 4)]}
+            bad = {**valid, "localResultRef": "res_" + "a" * 32}
+            rejected = await tools["submit_plan"].handler({"plan": bad})
+            assert rejected.get("is_error") is True
+            assert "submit_result_plan" in str(rejected)
+            self.tool_result = await tools["submit_plan"].handler({"plan": valid})
+            assert not self.tool_result.get("is_error")
+            yield _FakeResult()
+
+    fake = RepairSdk()
+    _install_fake(monkeypatch, tmp_path, fake)
+    monkeypatch.setattr("server.app.planner.selected_model_config", lambda _id: _connection())
+    response = asyncio.run(create_plan(_plan_request().model_copy(update={"planningGoal": "write_preview"})))
+    assert response.kind == "plan"
+    assert response.plan.localResultRef is None
+    assert [a.type for a in response.plan.actions] == ["writeFormulas"] * 3
+    assert len(fake.calls) == 1
+    assert "localResultRef" not in fake.schemas["submit_plan"]["properties"]["plan"]["properties"]
+
+
+def test_model_json_fallback_cannot_smuggle_result_reference():
+    from server.app.excel_agent import _parse_content
+    payload = {"kind": "plan", "plan": {**_plan_submission(), "localResultRef": "res_" + "b" * 32}}
+    with pytest.raises(ValueError, match="submit_result_plan"):
+        _parse_content(json.dumps(payload))
+
+
 def test_sdk_reports_before_model_checkpoint_with_only_whitelisted_facts(
     monkeypatch: pytest.MonkeyPatch, tmp_path: Path,
 ) -> None:

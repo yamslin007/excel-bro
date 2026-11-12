@@ -4,6 +4,9 @@ import type { AnalysisPlan } from './contracts';
 import type { SheetSnapshot } from './excelNativeComparison';
 import { buildManualReviewFile, buildBeforeReviewWorkbook } from './manualReviewFile';
 import { readSeedEntries } from './nativeReviewTestHelpers';
+import golden from './testdata/review-context-before.json';
+import {writeFileSync} from 'node:fs';
+import {join} from 'node:path';
 
 const source = (): SheetSnapshot => ({id:'original',name:'Ledger',address:'B5:D6',startRow:5,startColumn:2,
   values:[['LOCAL_PRIVATE_SENTINEL',7,8],['=LITERAL',9,99]],formulas:[['LOCAL_PRIVATE_SENTINEL',7,'=C5+1'],['=LITERAL',9,99]],
@@ -20,6 +23,37 @@ function read(plan: AnalysisPlan, snapshot=source()) {
   return {output,files,sheet,styles};
 }
 describe('compatibility OOXML projection', () => {
+  it('reconstructs an independently authored contextual XLSX with no live formulas or changed original content',()=>{
+    const snapshot=golden.snapshot as SheetSnapshot;
+    const result=buildBeforeReviewWorkbook([snapshot],p([]),20000,8388608,'EB_'+'c'.repeat(20),'上下文');
+    const files=readSeedEntries(result.base64);
+    const sheet=new DOMParser().parseFromString(files['xl/worksheets/sheet1.xml'],'application/xml');
+    expect(sheet.querySelector('sheetView')?.getAttribute('topLeftCell')).toBe('K37');
+    expect(sheet.querySelector('selection')?.getAttribute('activeCell')).toBe('M40');
+    expect(sheet.querySelector('c[r="A1"] t')?.textContent).toBe('Context ledger before execution');
+    expect(sheet.querySelector('c[r="K37"] t')?.textContent).toBe('Local context before change');
+    expect(sheet.querySelector('mergeCell')?.getAttribute('ref')).toBe('K37:N37');
+    expect(sheet.querySelector('c[r="M39"] v')?.textContent).toBe('10');
+    expect(sheet.querySelectorAll('f')).toHaveLength(0);
+    for(const address of ['J40','M40','K41']) {
+      expect(sheet.querySelector(`c[r="${address}"] is`)).toBeNull();
+      expect(sheet.querySelector(`c[r="${address}"] v`)).toBeNull();
+    }
+    expect(sheet.querySelector('c[r="L41"] v')?.textContent).toBe('0');
+    if(process.env.EB_REVIEW_COPY_EVIDENCE_DIR)
+      writeFileSync(join(process.env.EB_REVIEW_COPY_EVIDENCE_DIR,'context-generated-copy.xlsx'),Buffer.from(result.base64,'base64'));
+  });
+  it('keeps the B2 selection separate from the A1 viewport and preserves real blanks, empty strings and zero', () => {
+    const snapshot = {...source(), name:'结果3', address:'A1:C2', startRow:1,startColumn:1,focusAddress:'B2',
+      values:[['target-3','',0],[null,null,null]], formulas:[['target-3','',0],[null,null,null]],formulaCells:[]};
+    const {sheet}=read(p([]),snapshot);
+    expect(sheet.querySelector('sheetView')?.getAttribute('topLeftCell')).toBe('A1');
+    expect(sheet.querySelector('selection')?.getAttribute('activeCell')).toBe('B2');
+    expect(sheet.querySelector('c[r="B2"] is')).toBeNull();
+    expect(sheet.querySelector('c[r="B2"] v')).toBeNull();
+    expect(sheet.querySelector('c[r="B1"]')?.getAttribute('t')).toBe('inlineStr');
+    expect(sheet.querySelector('c[r="C1"] v')?.textContent).toBe('0');
+  });
   it('packs three named before-sheets into one workbook with shared styles and no live formulas', () => {
     const snapshots = ['结果1','结果2','结果3'].map((name, i) => ({...source(), name,
       values: [[`before-${i}`, 7, 8], ['=literal', 9, 99]]}));

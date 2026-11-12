@@ -27,6 +27,19 @@
 /** 公式矩阵：每格是公式文本（`=` 开头）或 `null`（该格不是公式）。 */
 export type FormulaMatrix = readonly (readonly (string | null)[])[];
 
+/** Result compilation binds value matrices, never formula actions. Do not silently
+ * drop a reference and turn an invalid result plan into ordinary host execution. */
+export function assertFormulaPlanReference(plan: {
+  localResultRef?: string | null;
+  calculatedResultEvidence?: unknown;
+  actions: readonly {type:string}[];
+}): void {
+  if (plan.actions.some(action=>action.type==='writeFormulas') &&
+      (plan.localResultRef || plan.calculatedResultEvidence)) {
+    throw new Error('公式计划不能携带本地结果引用或计算结果绑定；未执行写入，请按原任务重新规划公式。');
+  }
+}
+
 /** 只有 `=` 开头才算公式 —— 与 WPS `range.Formula` 对常量返回常量本身的口径一致。 */
 export function isFormulaText(cell: unknown): cell is string {
   return typeof cell === "string" && cell.startsWith("=");
@@ -465,7 +478,7 @@ export const FORMULA_SOURCE_UNVERIFIABLE_MESSAGE =
 export type FormulaResumeSourceVerdict =
   | { verdict: "not-applicable" }
   | { verdict: "ok"; sheets: string[] }
-  | { verdict: "refused"; reason: string };
+  | { verdict: "refused"; reason: string; blockReason?:'source_changed' };
 
 /**
  * 续跑前比对**登记的**来源值与现场 —— 公式精确恢复的唯一判据（两端共用）。
@@ -514,7 +527,7 @@ export async function verifyFormulaResumeSources(
   // 的旁路 —— 那会被读成"结果一致"，而公式结果恰恰取决于源值。
   return current === recorded
     ? { verdict: "ok", sheets: requirement.sheets }
-    : { verdict: "refused", reason: FORMULA_SOURCE_CHANGED_MESSAGE };
+    : { verdict: "refused", reason: FORMULA_SOURCE_CHANGED_MESSAGE, blockReason:'source_changed' };
 }
 
 /** 单格的现场归类。 */

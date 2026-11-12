@@ -415,6 +415,9 @@ def test_submit_plan_schema_is_compacted_but_preserves_action_fields() -> None:
     assert "title" in plan_properties
     # acceptanceCriteria 由验证器自动推断，不应再向模型公布这段最大子 schema。
     assert "acceptanceCriteria" not in plan_properties
+    assert "calculatedResultEvidence" not in plan_properties
+    assert "localResultRef" not in plan_properties
+    assert "targetWorksheetEvidence" not in plan_properties
     # 动作字段级结构必须完整保留，模型才知道每种动作的字段。
     assert "items" in plan_properties["actions"]
     # Pydantic 自动生成的 title 元数据应已剥离（顶层不再有裸 title 注解）。

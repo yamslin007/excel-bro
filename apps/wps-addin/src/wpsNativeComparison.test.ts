@@ -50,7 +50,7 @@ function fakeHost(options: { formulaDisplayOnOriginal?: string; formulaDisplayOn
     }
   });
   const copySheet = {
-    Name: "Sheet1", ProtectContents: false,
+    Name: "Sheet1", SId: "native-copy", ProtectContents: false,
     Range: vi.fn((...args: unknown[]) => {
       if (args.length !== 1) throw new Error("Too many parameters.");
       return copyRange();
@@ -69,7 +69,7 @@ function fakeHost(options: { formulaDisplayOnOriginal?: string; formulaDisplayOn
     })
   };
   const originalSheet = {
-    Name: "Sheet1", ProtectContents: false,
+    Name: "Sheet1", SId: "native-original", ProtectContents: false,
     Range: vi.fn((...args: unknown[]) => {
       if (args.length !== 1) throw new Error("Too many parameters.");
       return originalRange();
@@ -230,10 +230,12 @@ function multiSheetHost(transformWrittenValue: (value: unknown, format: string) 
     return { startRow: from.row, startColumn: from.column, endRow: to.row, endColumn: to.column };
   }
 
+  let sheetIdentitySequence = 0;
   function buildSheet(name: string, read: () => MultiMatrix, onCopy?: (before?: WpsWorksheet, after?: WpsWorksheet) => void): WpsWorksheet {
     const sheet: Record<string, unknown> = {
       Name: name,
       CodeName: `Code_${name}`,
+      SId: `native-sheet-${++sheetIdentitySequence}`,
       ProtectContents: false,
       Range: (address: unknown) => rectRange(read, parseA1(String(address)))
     };

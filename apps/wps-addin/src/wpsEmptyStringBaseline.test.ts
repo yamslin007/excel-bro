@@ -48,7 +48,7 @@ function host(initial: CellValue[][], collapseEmptyOnWrite = false) {
     }
   });
   const sheet: WpsWorksheet = {
-    Name: "明细",
+    Name: "明细", SId: "empty-original",
     ProtectContents: false,
     Range: () => range
   };

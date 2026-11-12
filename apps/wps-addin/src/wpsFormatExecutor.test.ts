@@ -89,6 +89,8 @@ function formatHost(rows: number, columns: number) {
   };
   const sheet: WpsWorksheet = {
     Name: "明细",
+    // This positive-path fixture models a host with stable worksheet identity.
+    SId: "format-original",
     ProtectContents: false,
     Range: () => range
   };

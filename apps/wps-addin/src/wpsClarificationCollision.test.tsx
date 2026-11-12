@@ -35,7 +35,7 @@ vi.mock("../../excel-addin/src/hooks/useAuthorizedTarget", () => ({
 vi.mock("../../excel-addin/src/api", async (importOriginal) => {
   const actual = await importOriginal<typeof import("../../excel-addin/src/api")>();
   const discovery = await import("./wpsPendingDiscovery.testHost");
-  return { ...actual, listWorksheetCheckpoints: vi.fn(async () => []), ...discovery.pendingDiscoveryApiStubs(), understandMessage: vi.fn(async () => ({ kind: "needs_workbook_context", summary: "需要字段结构", provider: "model" })), listModels: vi.fn(), getModelSettings: vi.fn(), validatePlan: vi.fn() };
+  return { ...actual, ...discovery.pendingDiscoveryApiStubs(), listWorksheetCheckpoints: vi.fn(async () => []), understandMessage: vi.fn(async () => ({ kind: "needs_workbook_context", summary: "需要字段结构", provider: "model" })), listModels: vi.fn(), getModelSettings: vi.fn(), validatePlan: vi.fn() };
 });
 vi.mock("./wpsReadonlyAgent", () => ({ runWpsReadonlyTurn: vi.fn() }));
 vi.mock("./wpsHost", async (importOriginal) => {
@@ -333,7 +333,7 @@ function clarificationCard() {
 async function pendingClarification() {
   const { container } = await mount(panel());
   await until(() => container.querySelector<HTMLButtonElement>(".model-picker-trigger")?.title.includes("当前模型：第一个连接") ?? false, "应加载模型");
-  const composer = container.querySelector<HTMLTextAreaElement>(".composer textarea");
+  const composer = container.querySelector<HTMLTextAreaElement>(".composer-input-region textarea:not([readonly])");
   await type(composer, "帮我处理表格");
   await submit(composer);
   await until(() => Boolean(container.querySelector(".clarification-card, .composer-box .clarification-composer")), "应显示澄清卡");
@@ -419,7 +419,7 @@ describe("授权身份的碰撞边界与重生路径", () => {
     expect(textOf(container)).not.toContain("数据范围已经变化");
     expect(textOf(container)).toContain("无法确认");
     // 用户的原需求与他选的回答都要留着，供他重新确认范围后继续。
-    expect(container.querySelector(".composer textarea")).toBeNull();
+    expect(container.querySelector(".composer-input-region textarea:not([readonly])")).toBeNull();
     const saved = JSON.parse(localStorage.getItem(WPS_CHAT_STORAGE_KEY)!);
     expect(JSON.stringify(saved.conversations.flatMap((conversation: {messages: unknown[]}) => conversation.messages))).toContain("查询数据");
     expect(container.querySelector(".composer-input-region .task-resume-composer")).not.toBeNull();
@@ -445,7 +445,7 @@ describe("授权身份的碰撞边界与重生路径", () => {
     expect(textOf(container)).not.toContain("数据范围已经变化");
     expect(container.querySelector(".clarification-card.invalidated")).toBeNull();
     // 用户的回答被保留，重新确认范围后可以直接继续。
-    expect(container.querySelector(".composer textarea")).toBeNull();
+    expect(container.querySelector(".composer-input-region textarea:not([readonly])")).toBeNull();
     const saved = JSON.parse(localStorage.getItem(WPS_CHAT_STORAGE_KEY)!);
     expect(JSON.stringify(saved.conversations.flatMap((conversation: {messages: unknown[]}) => conversation.messages))).toContain("查询数据");
     expect(container.querySelector(".composer-input-region .task-resume-composer")).not.toBeNull();
@@ -487,7 +487,7 @@ describe("授权身份的碰撞边界与重生路径", () => {
     // 失效后不只是"红一下"：要给出可执行的下一步，并把原需求原样放回输入框。
     expect(textOf(container)).toContain("数据范围已经变化");
     expect(textOf(container)).toContain("请在输入区核实范围后继续");
-    expect(container.querySelector(".composer textarea")).toBeNull();
+    expect(container.querySelector(".composer-input-region textarea:not([readonly])")).toBeNull();
     expect(localStorage.getItem(WPS_CHAT_STORAGE_KEY)).toContain("帮我处理表格");
     expect(container.querySelector(".composer-input-region .task-resume-composer")).not.toBeNull();
     // 澄清卡被收起，不会让用户对着已经失效的选项继续点。

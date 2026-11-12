@@ -795,6 +795,12 @@ describe('Excel 原查询等待选表的停止分支',()=>{
           if(mode==='sheet')fixtures.target.sheets[0]={id:'replacement',name:'综合票房'};
           fireEvent.click(view.getByRole('button',{name:'确认并继续查询'}));
           await waitFor(()=>expect(view.container.textContent).toMatch(/尚未选择来源|身份已变化|工作簿已变化|暂时无法/));
+          if(mode==='missing'){
+            fireEvent.click(view.getByRole('button',{name:'关闭数据范围选择'}));
+            fireEvent.click(view.getByRole('button',{name:'稍后处理'}));
+            await waitFor(()=>expect((view.getByRole('button',{name:'新对话'}) as HTMLButtonElement).disabled).toBe(false));
+            expect(view.container.querySelector<HTMLTextAreaElement>('.composer-input-region textarea:not([readonly])')?.disabled).toBe(false);
+          }
         }
       }
       expect(executeQueryTableTool).not.toHaveBeenCalled();expect(streamAssistantResponse).not.toHaveBeenCalled();expect(checkIntent).toHaveBeenCalledTimes(1);

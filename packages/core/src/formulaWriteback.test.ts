@@ -319,7 +319,7 @@ describe("续跑前的来源证据（值指纹）", () => {
 
   it("公式文本没变、来源值变了：拒绝，并给出「来源已变化」", async () => {
     const verdict = await verifyFormulaResumeSources(crossSheet("fnv:aa"), async () => "fnv:bb");
-    expect(verdict).toEqual({ verdict: "refused", reason: FORMULA_SOURCE_CHANGED_MESSAGE });
+    expect(verdict).toEqual({ verdict: "refused", reason: FORMULA_SOURCE_CHANGED_MESSAGE, blockReason:'source_changed' });
   });
 
   it("没登记指纹：拒绝（不拿现读补一个基线）", async () => {

@@ -28,4 +28,25 @@ describe('original query waiting for selection', () => {
     rerender({chat:'two'});expect(result.current.task).toBeNull();
     expect(await picker.beforeCommit({...target,selected:['a']})).toContain('切换对话');expect(resume).not.toHaveBeenCalled();
   });
+  it('fresh consent adapter is explicit, survives display reload without restoring a read, and binds the original task once',async()=>{
+    const target={fileKey:'book',fileRef:{},name:'book',sheets:[{id:'a',name:'Source'},{id:'b',name:'Current'}],selected:['b']};
+    let captured=false;
+    const resume=vi.fn(),freshSelection={supports:()=>true,open:vi.fn(()=>{captured=false;}),capture:vi.fn(async()=>{captured=true;return null;}),verify:()=>captured,dispose:vi.fn(()=>{captured=false;})};
+    const opts={host:'fresh',conversationId:'chat',inspect:async()=>({...target,fileRef:{}}),resume,freshSelection};
+    const first=renderHook(()=>useSourceAuthorizationTask(opts));
+    await act(async()=>{await first.result.current.wait(query,'original question',target,true);});
+    await waitFor(()=>expect(localStorage.getItem('excel-bro-source-authorization-v1:fresh')).toContain('freshSelectionBook'));
+    first.unmount();
+    const next=renderHook(()=>useSourceAuthorizationTask(opts));
+    expect(resume).not.toHaveBeenCalled();expect(freshSelection.capture).not.toHaveBeenCalled();
+    expect(next.result.current.canSelect).toBe(true);const picker=next.result.current.picker()!;
+    expect(picker.mode).toBe('native-readonly-range');
+    await act(async()=>{expect(await picker.beforeCommit({...target,selected:['a','b']})).toBeNull();picker.committed(target);picker.committed(target);});
+    await waitFor(()=>expect(resume).toHaveBeenCalledTimes(1));
+    expect(resume.mock.calls[0][0]).toMatchObject({id:'original-task',conversationId:'chat',originalPrompt:'original question'});
+  });
+  it('missing trusted purpose cannot enter either authorization path',async()=>{
+    const inspect=vi.fn(),resume=vi.fn();const {result}=renderHook(()=>useSourceAuthorizationTask({host:'missing',conversationId:'chat',inspect,resume}));
+    expect(await result.current.wait({...query,planningGoal:undefined},'question')).toBe(false);expect(inspect).not.toHaveBeenCalled();
+  });
 });

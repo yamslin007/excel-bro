@@ -348,7 +348,7 @@ async def suspend_excel_review_copy(payload: ExcelReviewLayoutPrepareRequest, re
         raise HTTPException(409, detail={"code": "LAYOUT_SUSPEND_UNAVAILABLE", "message": "未能收起比对窗口，副本仍保留。"}) from None
 
 
-@app.post("/api/office/review-layout/select-sheet", response_model=ExcelReviewCopySelectResult)
+@app.post("/api/office/review-layout/select-sheet", response_model=ExcelReviewCopySelectResult, response_model_exclude_none=True)
 async def select_excel_review_copy_sheet(payload: ExcelReviewLayoutPrepareRequest, request: Request):
     _review_layout_origin(request)
     try:
@@ -3959,6 +3959,8 @@ async def _apply_execution_review_decision(
             "未找到这次执行记录；审阅状态不会创建任何账本。",
             retryable=False,
         )
+    if request.workbookIdentity is not None and request.workbookIdentity != record.workbook_identity:
+        raise service_error(409, "EXECUTION_REVIEW_IDENTITY_MISMATCH", "当前工作簿与审阅记录不一致，未结束审阅。", retryable=False)
     outcome, updated = await run_in_threadpool(
         _folder_operation_ledger.apply_office_review_decision,
         operation_id,

@@ -60,6 +60,13 @@ function formulaPlan(): AnalysisPlan {
 
 let host: TestOfficeHost;
 
+it('rejects formula result references at the executor boundary even without recovery options', async () => {
+  const invalid={...formulaPlan(),localResultRef:`res_${'a'.repeat(32)}`};
+  await expect(executePlan(invalid,{authorizedSheetNames:[SOURCE,TARGET]})).rejects.toThrow('公式计划不能携带本地结果引用');
+  expect(host.originalWrites()).toEqual([]);
+  expect(host.cell(TARGET,'A1')).toBe('占位');
+});
+
 beforeEach(() => {
   host = createOfficeTestHost({
     url: "https://contoso.sharepoint.com/formula.xlsx",

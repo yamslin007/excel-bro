@@ -139,6 +139,8 @@ export function wpsBridgeErrorCode(reason: unknown): string {
 }
 
 export interface WpsSdkBridgeExecutionOptions {
+  confirmedReadonlyTask?: (taskId: string) => boolean;
+  confirmedReadonlyInput?: (taskId: string, operationId: string, sheet: string, range: string | undefined, budget: import('../../excel-addin/src/readonlyQuery').QueryReadBudget) => import('../../excel-addin/src/readonlyQuery').ReadonlyQueryInput;
   queryFence?: (taskId: string) => import('../../excel-addin/src/contracts').QueryTableArguments | undefined | Promise<import("../../excel-addin/src/contracts").QueryTableArguments | undefined>;
   /**
    * 每次执行前调用一次，**重新读**当前授权与工作簿身份（不是启动时快照）。
@@ -207,6 +209,7 @@ export function createWpsSdkBridgeHostPorts(
         return { kind: "error", errorCode: BRIDGE_UNVERIFIABLE_ERROR_CODE };
       }
       try {
+        const useConfirmedInput = options.confirmedReadonlyTask?.(current.taskId) === true;
         const fence = await options.queryFence?.(current.taskId);
         if (fence) {
           if (current.planningGoal !== 'read_only' || call.tool !== 'query_table' ||
@@ -219,7 +222,9 @@ export function createWpsSdkBridgeHostPorts(
           const verdict=await verifyBridgeAuthorizationOrRefuse(current,call,()=>live);
           if(!verdict.ok)return {kind:"error",errorCode:verdict.errorCode};
           const result=await executeReadonlyQuery(call,live.authorizedSheetNames,live.activeWorksheet,
-            (name,range,budget)=>readWpsReadonlyQueryInput(application(),live.selectedSheetIndexes,name,range,budget));
+            (name,range,budget)=>fence && useConfirmedInput && options.confirmedReadonlyInput
+              ? options.confirmedReadonlyInput(current.taskId,call.operationId,name,range,budget)
+              : readWpsReadonlyQueryInput(application(),live.selectedSheetIndexes,name,range,budget));
           const after=await verifyBridgeAuthorizationOrRefuse(current,call,()=>options.liveContext());
           if(!after.ok)return {kind:"error",errorCode:after.errorCode};
           invalidateCalculatedReads(current.taskId);

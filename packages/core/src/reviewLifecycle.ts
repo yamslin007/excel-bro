@@ -30,12 +30,13 @@ export type ReviewPersistenceState =
   /** 用户按恢复点放弃，或外部撤销生效。 */
   | "discarded"
   /** 确认之后又被撤销（保留"确认过"与"已撤销"两件事各自的时刻）。 */
-  | "undone";
+  | "undone"
+  | "retained";
 
 /** 用户能做的一次决定。 */
-export type ReviewDecision = "confirmed" | "discarded" | "undone";
+export type ReviewDecision = "confirmed" | "discarded" | "undone" | "retained";
 
-const TERMINAL: ReadonlySet<ReviewPersistenceState> = new Set(["discarded", "undone"]);
+const TERMINAL: ReadonlySet<ReviewPersistenceState> = new Set(["discarded", "undone", "retained"]);
 
 /** 还要用户处理的两种状态：`blocked` 同样要人看，只是不能直接接受。 */
 const NEEDS_ATTENTION: ReadonlySet<ReviewPersistenceState> = new Set(["pending", "blocked"]);

@@ -5,6 +5,7 @@ import { nativeColumnName, nativeReviewPackage, nativeReviewWorkbookPackage, nat
 import { parseExplicitA1Rect } from "./planCore";
 import { excelFormatActionFields } from "./excelFormatCapability";
 import { directFormatFieldValue } from "./excel";
+import { reviewViewport } from './reviewViewport';
 
 const NS = "http://schemas.openxmlformats.org/spreadsheetml/2006/main";
 const color = (value?: string) => value && /^#[0-9a-f]{6}$/i.test(value) ? `FF${value.slice(1).toUpperCase()}` : undefined;
@@ -218,6 +219,7 @@ function manualReviewSheet(source: SheetSnapshot, plan: AnalysisPlan, maxCells: 
       const head = `<c r="${address}" s="${style}"`;
       if (formula) cells += `${head}><f>${xml(formula.slice(1))}</f></c>`;
       else if (value === null) cells += `${head}/>`;
+      else if (source.valueTypes?.[r]?.[c] === 'Error' && !updates.has(address)) cells += `${head} t="e"><v>${xml(String(value))}</v></c>`;
       else if (typeof value === 'number') {
         if (!Number.isFinite(value)) throw new Error('副本包含非有限数值。');
         cells += `${head}><v>${value}</v></c>`;
@@ -225,14 +227,16 @@ function manualReviewSheet(source: SheetSnapshot, plan: AnalysisPlan, maxCells: 
       else cells += `${head} t="inlineStr"><is><t xml:space="preserve">${xml(value)}</t></is></c>`;
     }
     const height = projectedRowHeights[row-source.startRow];
-    rows += `<row r="${row}"${height > 0 && Number.isFinite(height) ? ` ht="${height}" customHeight="1"` : ''}>${cells}</row>`;
+    rows += `<row r="${row}"${height >= 0 && Number.isFinite(height) ? ` ht="${height}" customHeight="1"${height===0?' hidden="1"':''}` : ''}>${cells}</row>`;
   }
   // Office widths are points; OOXML widths are font character units (approximate).
-  const columns = projectedColumnWidths.map((width,c) => width > 0 && Number.isFinite(width) ? `<col min="${source.startColumn+c}" max="${source.startColumn+c}" width="${Math.max(0,(width*96/72-5)/7).toFixed(4)}" customWidth="1"/>` : '').join('');
+  const columns = projectedColumnWidths.map((width,c) => width >= 0 && Number.isFinite(width) ? `<col min="${source.startColumn+c}" max="${source.startColumn+c}" width="${Math.max(0,(width*96/72-5)/7).toFixed(4)}" customWidth="1"${width===0?' hidden="1"':''}/>` : '').join('');
   const topLeft = `${nativeColumnName(firstColumn)}${firstRow}`;
   const focus = source.focusAddress && parseExplicitA1Rect(source.focusAddress) ? source.focusAddress : topLeft;
+  const viewport = reviewViewport(focus);
+  const viewOrigin = `${nativeColumnName(viewport.leftColumn)}${viewport.topRow}`;
   const merged = (source.mergedAreas ?? []).filter(area => parseExplicitA1Rect(area));
   const merges = merged.length ? `<mergeCells count="${merged.length}">${merged.map(area => `<mergeCell ref="${xml(area)}"/>`).join('')}</mergeCells>` : '';
-  const sheetXml = `<worksheet xmlns="${NS}"><dimension ref="${topLeft}:${nativeColumnName(lastColumn)}${lastRow}"/><sheetViews><sheetView workbookViewId="0" topLeftCell="${focus}"><selection activeCell="${focus}" sqref="${focus}"/></sheetView></sheetViews><sheetFormatPr defaultRowHeight="15"/><cols>${columns}</cols><sheetData>${rows}</sheetData>${merges}</worksheet>`;
+  const sheetXml = `<worksheet xmlns="${NS}"><dimension ref="${topLeft}:${nativeColumnName(lastColumn)}${lastRow}"/><sheetViews><sheetView workbookViewId="0" topLeftCell="${viewOrigin}"><selection activeCell="${focus}" sqref="${focus}"/></sheetView></sheetViews><sheetFormatPr defaultRowHeight="15"/><cols>${columns}</cols><sheetData>${rows}</sheetData>${merges}</worksheet>`;
   return { xml: sheetXml, markedCells: marked.size };
 }

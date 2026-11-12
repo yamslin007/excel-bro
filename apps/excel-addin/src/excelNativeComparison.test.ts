@@ -54,6 +54,10 @@ function host() {
         fill: { get color() { return "#FFFFFF"; }, set color(value: string) { colors.push(`${id}:${address}:${value}`); } } };
       return { load, isNullObject: false, rowIndex: rect.startRow - 1, columnIndex: rect.startColumn - 1, rowCount: rect.rows, columnCount: rect.columns,
         get values() { return matrix("value"); }, set values(value) { write(value, false); },
+        get valueTypes() { return Array.from({length:rect.rows},(_,r)=>Array.from({length:rect.columns},(_,c)=>{
+          const value=cells.get(`${rect.startRow+r},${rect.startColumn+c}`)?.value;
+          return value==null?'Empty':typeof value==='number'?'Double':typeof value==='boolean'?'Boolean':'String';
+        })); },
         get formulas() { return matrix("formula"); }, set formulas(value) { write(value, true); },
         get numberFormat() { return matrix("format"); }, set numberFormat(value) { value.forEach((row: string[], r: number) => row.forEach((v, c) => { const old = cell(rect.startRow + r, rect.startColumn + c); cells.set(`${rect.startRow + r},${rect.startColumn + c}`, { ...old, format: v }); })); },
         /*
@@ -129,6 +133,17 @@ function host() {
 }
 afterEach(() => vi.unstubAllGlobals());
 describe("native authorized copy", () => {
+  it('captures missing cells as real blanks while keeping existing cached values and type evidence', async()=>{
+    const h=host();
+    const before=await captureExcelBeforeResult(plan([{type:'writeValues',sheet:'Ledger',range:'F5',values:[[12]]}]),['Ledger']);
+    if ('sheets' in before || 'comparisonUnavailable' in before) throw new Error('missing before canvas');
+    expect(before.values[4][5]).toBeNull();
+    expect(before.values[1][2]).toBe(99);
+    expect(before.values[2][2]).toBe('');
+    expect(before.valueTypes?.[2][2]).toBe('String');
+    expect(before.valueTypes?.[4][5]).toBe('Empty');
+    expect(h.writes).toEqual([]);
+  });
   it('uses the bounded bridge to explicitly enable scrolling even on the Desktop 1.1 path', async () => {
     const h = host(), ticket = {token:'T'.repeat(43),layoutVersion:3};
     layout.prepare.mockResolvedValue(ticket);
@@ -469,7 +484,8 @@ describe('executed-result comparison navigation', () => {
     layout.select.mockReset().mockResolvedValue({status:'selected'});
     layout.viewing.mockReset().mockResolvedValue({status:'arranged'});
     await switchExcelBeforeComparison(session, 'Ledger');
-    expect(layout.select).toHaveBeenCalledWith(currentOfficeWorkbookIdentity(), 'Ledger', session.copySheetName);
+    expect(layout.select).toHaveBeenCalledWith(currentOfficeWorkbookIdentity(), 'Ledger', session.copySheetName,
+      {focusRow:2,focusColumn:3,topRow:1,leftColumn:1});
     expect(layout.viewing).not.toHaveBeenCalled();
     expect(layout.arrange).toHaveBeenCalledTimes(1);
     expect(h.createWorkbook).toHaveBeenCalledTimes(1);

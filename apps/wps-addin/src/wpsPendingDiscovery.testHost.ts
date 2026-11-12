@@ -245,11 +245,14 @@ export function resetPendingDiscoveryBackend(
  * 不要另写一份假响应。
  */
 export function pendingDiscoveryApiStubs(): {
+  /** No structural recovery records in the default synthetic ledger. */
+  listWorksheetCheckpoints: () => Promise<[]>;
   listPendingWpsExecutions: (workbookIdentity: string) => Promise<PendingExecutionDiscoveryResponse>;
   listPendingOfficeExecutions: (workbookIdentity: string) => Promise<PendingExecutionDiscoveryResponse>;
   dismissWpsExecutionDiscovery: (operationId: string) => Promise<void>;
 } {
   return {
+    listWorksheetCheckpoints: async () => [],
     listPendingWpsExecutions: (workbookIdentity) => pendingDiscoveryBackend().list(workbookIdentity),
     listPendingOfficeExecutions: (workbookIdentity) => pendingDiscoveryBackend().list(workbookIdentity),
     dismissWpsExecutionDiscovery: async (operationId) => { pendingDiscoveryBackend().dismiss(operationId); }

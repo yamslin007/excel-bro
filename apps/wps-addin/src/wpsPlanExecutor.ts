@@ -1,9 +1,12 @@
+import { ReviewTargetConflictError } from '@excel-bro/core/resultReview';
 import {assertWpsTargetWorksheets, captureWpsTargetWorksheets} from "./wpsTargetWorksheetIdentity";
 import type {TargetWorksheetEvidence} from "@excel-bro/core/targetWorksheetIdentity";
 import { calculatedEvidenceIssue } from "@excel-bro/core/calculatedResultEvidence";
 import { assertWpsCalculatedSources, assertWpsCopyTargets } from "./wpsCalculatedResultEvidence";
 import { sameJsonEvidence } from "@excel-bro/core/jsonEvidence";
+import {assertPendingFingerprint} from '@excel-bro/core/pendingTargetState';
 import {
+  assertFormulaPlanReference,
   FORMULA_SOURCE_CHANGED_MESSAGE,
   FORMULA_SOURCE_EVIDENCE_MISSING_MESSAGE,
   FORMULA_SOURCE_UNVERIFIABLE_MESSAGE,
@@ -996,6 +999,7 @@ export function prepareWpsPlan(
   sourceSnapshots: readonly WpsSourceSnapshot[] = [],
   options: { requireSourceAnchor?: boolean } = {}
 ): WpsPreparedPlan {
+  assertFormulaPlanReference(plan);
   if (!capabilities.wpsWrite.enabled) throw new Error("WPS 写入功能当前已由能力开关关闭。");
   const hostVersion = String(application.Version ?? "").trim();
   if (wpsWriteVersionStatus(hostVersion) === "blocked") {
@@ -1646,8 +1650,8 @@ export function prepareWpsResume(application: WpsApplication, state: WpsExecutio
     ? stampLiteralPlanOrigin(resumedPlan,"literal_range_edit") : resumedPlan);
   for (const [index, action] of prepared.actions.entries()) {
     const descriptor = state.descriptor.actions[index];
-    if (action.previewFingerprint !== (index < state.nextActionIndex ? descriptor.expectedFingerprint : descriptor.previewFingerprint))
-      throw new Error("已完成或未完成目标已变化，拒绝续跑。");
+    assertPendingFingerprint(action.sheetName,action.range,
+      index < state.nextActionIndex ? descriptor.expectedFingerprint : descriptor.previewFingerprint,action.previewFingerprint);
   }
   // Rebuild trusted geometry/index from today's authorization, keep original rollback contents.
   const restored: WpsUndoRecord = {...record, actions: prepared.actions.map((action, index) => ({...action,
@@ -2691,9 +2695,7 @@ export async function executeWpsPlan(
       }
 
       const current = readMatrices(rangeFor(sheet, action.range), action.rowCount, action.columnCount);
-      if (current.fingerprint !== action.beforeFingerprint) {
-        throw new Error(`区域「${action.sheetName}!${action.range}」在确认后发生变化，未执行写入。`);
-      }
+      assertPendingFingerprint(action.sheetName,action.range,action.beforeFingerprint,current.fingerprint);
       // 动作写前检查点：把写前指纹登记到服务端账本，之后才允许动这块区域。
       if (onActionCheckpoint) {
         await onActionCheckpoint("before", {
@@ -2729,6 +2731,9 @@ export async function executeWpsPlan(
           cellCount: action.cellCount
         });
         recovery?.resume?.check();
+        // yieldControl lets another editor change later chunks. Verify again at every setter.
+        assertPendingFingerprint(action.sheetName,action.range,offset===0?action.beforeFingerprint:action.afterFingerprint,
+          readMatrices(rangeFor(sheet,action.range),action.rowCount,action.columnCount).fingerprint);
         const chunk = rangeFor(sheet, rangeAddress(action.rect, offset, rows));
         const chunkValues = action.values.slice(offset, offset + rows);
         attemptedActions.add(action.actionIndex);
@@ -2952,7 +2957,7 @@ export function adoptWpsUndoRecord(application: WpsApplication, record: WpsUndoR
 export type WpsUndoInspection =
   | { kind: "completed" }
   | { kind: "not_started" }
-  | { kind: "conflict"; detail: string }
+  | { kind: "conflict"; detail: string; targets?: Array<{sheet:string;range:string}> }
   | { kind: "unknown"; detail: string };
 
 /**
@@ -3067,9 +3072,10 @@ function inspectWpsRecord(application: WpsApplication, executionId: string, conf
       if (gate === "skip") { atAfter += 1; continue; }
       if (site.kind === "partial")
         return {
-          kind: "conflict",
+          kind: "conflict", targets:[{sheet:action.sheetName,range:action.range}],
           detail: `区域「${action.sheetName}!${action.range}」只写了一部分公式，与写前、写后都不一致。`
         };
+      if (confirming && site.kind !== "indeterminate") return {kind:"conflict", targets:[{sheet:action.sheetName,range:action.range}],detail:`区域「${action.sheetName}!${action.range}」公式已变化。`};
       return {
         kind: "unknown",
         detail: site.kind === "indeterminate"
@@ -3102,7 +3108,7 @@ function inspectWpsRecord(application: WpsApplication, executionId: string, conf
       continue;
     }
     return {
-      kind: "conflict",
+      kind: "conflict", targets:[{sheet:action.sheetName,range:action.range}],
       detail: `区域「${action.sheetName}!${action.range}」与写前、写后都不一致。`
     };
   }
@@ -3190,7 +3196,7 @@ export async function undoWpsExecution(  application: WpsApplication,
       record.state = "undo_conflict";
       record.error = `区域「${action.sheetName}!${action.range}」在执行后又被修改，不能自动覆盖。`;
       upsertRecord(application, record);
-      throw new Error(record.error);
+      throw new ReviewTargetConflictError([{sheet:action.sheetName,range:action.range}],record.error);
     }
   }
   record.state = "undoing";

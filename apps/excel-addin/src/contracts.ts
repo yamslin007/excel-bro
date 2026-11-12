@@ -45,18 +45,24 @@ export type { PythonDataSource, PythonDataScope, PythonDataScopeRequest,
   PythonDataSnapshotRequest, PythonDataRevokeRequest, PythonDatasetReceipt } from "@excel-bro/core/contracts";
 
 // Local Windows layout bridge. No workbook paths, cell data, plans or HWNDs.
+export interface ExcelReviewViewport {focusRow:number;focusColumn:number;topRow:number;leftColumn:number}
+export interface ExcelReviewViewportReceipt {
+  original:{topRow:number;leftColumn:number;bottomRow:number;rightColumn:number};
+  copy:{topRow:number;leftColumn:number;bottomRow:number;rightColumn:number};
+}
 export interface ExcelReviewLayoutPrepareRequest {
   workbookPathHash: string;
   worksheetNameHash: string;
   copySheetName: string;
   /** Wire name retained for compatibility: this is the internal nonce, not the visible tab label. */
   copyIdentityVersion?: 1 | 2;
+  viewport?: ExcelReviewViewport;
 }
 export interface ExcelReviewCopySuspendResult {
   status: 'suspended';
   copyRetained: true;
 }
-export interface ExcelReviewCopySelectResult { status: 'selected' }
+export interface ExcelReviewCopySelectResult { status: 'selected'; viewport?: ExcelReviewViewportReceipt }
 export interface ExcelReviewLayoutTicket { token: string; layoutVersion: 3 }
 export interface ExcelReviewPaneMeasurement {
   /** 原表窗口内容区宽度（Win32 client rect；诊断/兼容用，不用于计算 AI 比例）。 */
@@ -669,6 +675,8 @@ export type VerificationCriterion =
     };
 
 export interface AnalysisPlan {
+  /** Trusted host-only pending target projections; hidden from model schemas. */
+  pendingTargetEvidence?: import('@excel-bro/core/pendingTargetState').PendingTargetEvidence;
   targetWorksheetEvidence?: TargetWorksheetEvidence;
   calculatedResultEvidence?: CalculatedResultEvidence;
   id: string;
@@ -2014,6 +2022,7 @@ export interface UndoCreatedWorksheetState {
 }
 
 export interface ExecutionUndoSnapshot {
+  pendingTargetEvidence?: import('@excel-bro/core/pendingTargetState').PendingTargetEvidence;
   targetWorksheetEvidence?: TargetWorksheetEvidence;
   planId: string;
   /** 同一计划重复执行时仍保持唯一的本次执行标识。 */
@@ -2088,8 +2097,14 @@ export interface OfficeExecutionDispositionState {
  * `decidedAt` 是首次成立的时刻；重复上报（重试、双窗格各报一次）不改写它。
  */
 export interface OfficeExecutionReviewState {
-  state: "pending" | "blocked" | "confirmed" | "discarded" | "undone" | null;
+  state: "pending" | "blocked" | "confirmed" | "discarded" | "undone" | "retained" | null;
   decidedAt?: number | null;
+}
+
+/** Metadata-only review decisions. retained requires the exact recorded workbook identity. */
+export interface OfficeExecutionReviewRequest {
+  decision: "confirmed" | "discarded" | "undone" | "retained";
+  workbookIdentity?: string | null;
 }
 
 export interface ExecutionTaskOrigin {conversationId:string;messageId:string}

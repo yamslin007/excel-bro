@@ -1,5 +1,5 @@
 import { prepareExcelReviewLayout, arrangeExcelReviewLayout, measureExcelReviewPane, closeExcelReviewCopy, setExcelReviewCopyViewing, selectExcelReviewCopySheet } from './api';
-import type { ExcelReviewLayoutTicket, ExcelReviewCopyCloseResult } from './contracts';
+import type { ExcelReviewLayoutTicket, ExcelReviewCopyCloseResult, ExcelReviewViewport } from './contracts';
 
 const sha256 = async (text: string) => [...new Uint8Array(await crypto.subtle.digest('SHA-256', new TextEncoder().encode(text)))].map(x => x.toString(16).padStart(2, '0')).join('');
 
@@ -35,9 +35,9 @@ export async function setLocalExcelCopyViewing(identity: string, sourceSheetName
   return setExcelReviewCopyViewing({workbookPathHash: await sha256(localWindowsPath(identity)),
     worksheetNameHash: await sha256(sourceSheetName), copySheetName}, viewing);
 }
-export async function selectLocalExcelCopySheet(identity: string, sourceSheetName: string, copySheetName: string) {
+export async function selectLocalExcelCopySheet(identity: string, sourceSheetName: string, copySheetName: string, viewport?: ExcelReviewViewport) {
   return selectExcelReviewCopySheet({workbookPathHash: await sha256(localWindowsPath(identity)),
-    worksheetNameHash: await sha256(sourceSheetName), copySheetName});
+    worksheetNameHash: await sha256(sourceSheetName), copySheetName, ...(viewport?{viewport}: {})});
 }
 export async function measureLocalExcelWindow(identity: string, sourceSheetName: string, copySheetName: string) {
   return measureExcelReviewPane({workbookPathHash: await sha256(localWindowsPath(identity)),

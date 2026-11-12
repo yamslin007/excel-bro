@@ -1,6 +1,7 @@
 """Host tests never execute generated analysis; real execution is Docker-only."""
 import io
 import json
+import os
 import subprocess
 import sys
 from pathlib import Path
@@ -12,7 +13,8 @@ WORKER = str(Path(worker.__file__))
 
 def _run(payload):
     return subprocess.run([sys.executable, WORKER], input=json.dumps(payload),
-                          capture_output=True, text=True, timeout=15)
+                          capture_output=True, text=True, encoding="utf-8",
+                          env={**os.environ, "PYTHONIOENCODING": "utf-8"}, timeout=15)
 
 
 def test_host_worker_fails_closed_without_executing_code():

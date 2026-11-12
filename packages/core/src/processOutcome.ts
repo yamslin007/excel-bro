@@ -51,6 +51,16 @@ export type ProcessOutcomePhase =
   | "blocked"
   | "idle";
 
+/** An activity belongs to an execution only when that id is independently present
+ * on a task/result message. A planning turn id is not an execution id. */
+export function processMessageExecutionId(message:{executedExecutionId?:string;officeExecutionId?:string;changeReviewExecutionId?:string;
+  officeResume?:{operationId:string};activityLog?:{operationId?:string|null}},known:readonly (string|null|undefined)[]):string|undefined {
+  const own=message.executedExecutionId??message.officeExecutionId??message.changeReviewExecutionId??message.officeResume?.operationId;
+  if(own)return own;
+  const id=message.activityLog?.operationId;
+  return id && known.includes(id)?id:undefined;
+}
+
 export interface ProcessOutcomeInput {
   /** 还在跑：不出结论。 */
   live: boolean;
@@ -149,7 +159,7 @@ export function describeVerification(
 export function describeNextStep(phase: ProcessOutcomePhase): string {
   switch (phase) {
     case "reviewing":
-      return "在主表核对结果后点「确认变更」或「放弃变更」。";
+      return "执行已完成，等待审阅。在主表核对结果后点「确认变更」或「放弃变更」。";
     case "confirmed":
       return "已确认变更；确认不等于保存文件，需要落盘请在宿主里保存。";
     case "discarded":
@@ -202,9 +212,12 @@ export function processOutcomePhaseFrom(input: {
   reviewPhase?: string | null;
   /** 恢复结论（`executionRecoveryView` 的 verdict.kind）。 */
   recoveryKind?: string | null;
+  /** Latest durable execution's presentation, bound to this message's execution id. */
+  currentExecutionPhase?:ProcessOutcomePhase;
 }): ProcessOutcomePhase {
   if (input.undone) return "undone";
   if (input.abandoned) return "discarded";
+  if(input.currentExecutionPhase)return input.currentExecutionPhase;
   if (input.reviewPhase === "reviewing") return "reviewing";
   if (input.reviewPhase === "confirmed") return "confirmed";
   if (input.reviewPhase === "discarded") return "discarded";

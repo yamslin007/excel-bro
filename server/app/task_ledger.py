@@ -1782,7 +1782,7 @@ class FolderOperationLedger:
             parent = self._office_record(row)
             if parent.revision != expected_revision or parent.status not in ("failed", "needs_reconciliation"):
                 raise RuntimeError("原任务状态已变化或仍在执行，未交接")
-            if parent.undone_at or parent.abandoned_at or parent.review_state in ("confirmed", "discarded", "undone"):
+            if parent.undone_at or parent.abandoned_at or parent.review_state in ("confirmed", "discarded", "undone", "retained"):
                 raise RuntimeError("原任务已有处置，不再创建后继")
             if (parent.error or {}).get("code")=="COPY_RESTORE_CLAIMED": raise RuntimeError("旧执行正在恢复，不能交接")
             original_intent = self._copy_intent(parent.plan)
@@ -2101,7 +2101,7 @@ class FolderOperationLedger:
     DISPOSITION_COLUMNS = {"abandoned": "abandoned_at", "undone": "undone_at"}
 
     #: 审阅决定的终态。`discarded` / `undone` 之后任何新决定都不算数。
-    REVIEW_TERMINAL = frozenset({"discarded", "undone"})
+    REVIEW_TERMINAL = frozenset({"discarded", "undone", "retained"})
 
     def apply_office_review_decision(
         self, operation_id: str, decision: str
@@ -2122,7 +2122,7 @@ class FolderOperationLedger:
         不会出现"旧状态覆盖新状态"。
         """
 
-        if decision not in {"confirmed", "discarded", "undone"}:
+        if decision not in {"confirmed", "discarded", "undone", "retained"}:
             raise ValueError("未知的审阅决定")
         now = time.time()
         with self._connect() as connection:
@@ -2150,12 +2150,12 @@ class FolderOperationLedger:
                 WHERE operation_id = ?
                     AND status = 'completed'
                     AND (
-                        review_state IS NULL
+                        (review_state IS NULL AND ? != 'retained')
                         OR review_state IN ('pending', 'blocked')
                         OR (review_state = 'confirmed' AND ? = 'undone')
                     )
                 """,
-                (decision, now, operation_id, decision),
+                (decision, now, operation_id, decision, decision),
             ).rowcount
             if changed != 1:
                 connection.rollback()

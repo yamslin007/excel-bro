@@ -153,6 +153,33 @@ class PythonMatrixResult(BaseModel):
     values: list[list[Any]]
 
 
+class ExcelReviewViewport(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    focusRow: int = Field(strict=True, ge=1, le=1048576)
+    focusColumn: int = Field(strict=True, ge=1, le=16384)
+    topRow: int = Field(strict=True, ge=1, le=1048576)
+    leftColumn: int = Field(strict=True, ge=1, le=16384)
+
+    @model_validator(mode="after")
+    def context_contains_focus(self):
+        if self.topRow > self.focusRow or self.leftColumn > self.focusColumn:
+            raise ValueError("Viewport must contain its focus")
+        return self
+
+
+class ExcelReviewVisibleRange(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    topRow: int = Field(strict=True, ge=1, le=1048576)
+    leftColumn: int = Field(strict=True, ge=1, le=16384)
+    bottomRow: int = Field(strict=True, ge=1, le=1048576)
+    rightColumn: int = Field(strict=True, ge=1, le=16384)
+
+
+class ExcelReviewViewportReceipt(BaseModel):
+    original: ExcelReviewVisibleRange
+    copy_: ExcelReviewVisibleRange = Field(alias="copy")
+
+
 class ExcelReviewLayoutPrepareRequest(BaseModel):
     """Window metadata only. Never accept paths, plans, values or window handles."""
     model_config = ConfigDict(extra="forbid")
@@ -161,6 +188,7 @@ class ExcelReviewLayoutPrepareRequest(BaseModel):
     copySheetName: str = Field(pattern=r"^EB_[0-9a-f]{20}$")
     # v2 supports the hidden workbook name; v1 identifies legacy nonce-named sheets.
     copyIdentityVersion: Literal[1, 2] = 1
+    viewport: ExcelReviewViewport | None = None
 
 
 class ExcelReviewPaneMeasurement(BaseModel):
@@ -185,6 +213,7 @@ class ExcelReviewCopySuspendResult(BaseModel):
 
 class ExcelReviewCopySelectResult(BaseModel):
     status: Literal["selected"] = "selected"
+    viewport: ExcelReviewViewportReceipt | None = None
 
 
 class ExcelReviewLayoutArrangeRequest(BaseModel):
@@ -1426,7 +1455,34 @@ class TargetWorksheetEvidence(BaseModel):
         return self
 
 
+class PendingTargetProjectionEvidence(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    actionIndex: int = Field(ge=0, le=499)
+    type: str = Field(min_length=1,max_length=100)
+    sheet: str = Field(min_length=1,max_length=31)
+    sheetId: str = Field(min_length=1,max_length=256)
+    range: str = Field(min_length=1,max_length=100)
+    actionFingerprint: str = Field(pattern=r"^calc:v1:[0-9a-f]{8}$")
+    prefixes: list[str | None] = Field(min_length=1,max_length=500)
+
+    @model_validator(mode="after")
+    def validate_prefixes(self):
+        if len(self.prefixes) != self.actionIndex+1 or any(p is not None and not re.fullmatch(r"calc:v1:[0-9a-f]{8}",p) for p in self.prefixes):
+            raise ValueError("待写目标前缀证据无效")
+        return self
+
+
+class PendingTargetEvidence(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    version: Literal[1]
+    executionId: str = Field(min_length=1,max_length=100)
+    planId: str = Field(min_length=1,max_length=100)
+    workbookIdentity: str = Field(min_length=1,max_length=4000)
+    targets: list[PendingTargetProjectionEvidence] = Field(min_length=1,max_length=500)
+
+
 class AnalysisPlan(BaseModel):
+    pendingTargetEvidence: PendingTargetEvidence | None = None
     targetWorksheetEvidence: TargetWorksheetEvidence | None = None
     calculatedResultEvidence: CalculatedResultEvidence | None = None
     id: str = Field(min_length=1, max_length=100)
@@ -3211,6 +3267,16 @@ class OfficeExecutionRegisterRequest(BaseModel):
                          {t.name for t in evidence.targets} != {a.sheet for a in self.plan.actions} or
                          any(t.name not in self.authorizedSheetNames for t in evidence.targets)):
             raise ValueError("写前目标身份与登记工作簿、授权或动作不一致")
+        pending = self.plan.pendingTargetEvidence
+        if pending:
+            if (pending.executionId != self.operationId or pending.planId != self.plan.id or pending.workbookIdentity != self.workbookIdentity or
+                not evidence or len(pending.targets) != len(self.plan.actions)):
+                raise ValueError("待写目标证据与执行身份不一致")
+            ids = {t.name:t.id for t in evidence.targets}
+            for i,(t,a) in enumerate(zip(pending.targets,self.plan.actions)):
+                if (t.actionIndex != i or t.type != a.type or t.sheet != a.sheet or t.sheetId != ids.get(a.sheet) or
+                    t.range != getattr(a,"range",None) or t.sheet not in self.authorizedSheetNames):
+                    raise ValueError("待写目标证据与授权或动作不一致")
         return self
 
 
@@ -3693,7 +3759,7 @@ class OfficeExecutionReviewState(BaseModel):
 
     model_config = ConfigDict(extra="forbid")
 
-    state: Literal["pending", "blocked", "confirmed", "discarded", "undone"] | None = None
+    state: Literal["pending", "blocked", "confirmed", "discarded", "undone", "retained"] | None = None
     decidedAt: float | None = None
 
 
@@ -3706,7 +3772,14 @@ class OfficeExecutionReviewRequest(BaseModel):
 
     model_config = ConfigDict(extra="forbid")
 
-    decision: Literal["confirmed", "discarded", "undone"]
+    decision: Literal["confirmed", "discarded", "undone", "retained"]
+    workbookIdentity: str | None = Field(default=None, min_length=1, max_length=4096)
+
+    @model_validator(mode="after")
+    def require_retained_identity(self):
+        if self.decision == "retained" and not self.workbookIdentity:
+            raise ValueError("结束审阅需要原工作簿身份")
+        return self
 
 
 class PendingExecutionsResponse(BaseModel):

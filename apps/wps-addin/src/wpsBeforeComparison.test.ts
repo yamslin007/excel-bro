@@ -139,7 +139,7 @@ function makeHost(options: {
   };
 
   const makeSheet = (name: string, data: Cell[][]): WpsWorksheet => ({
-    Name: name,
+    Name: name, SId: "before-original",
     ProtectContents: false,
     Range: (address: string) => makeRange(address),
     get UsedRange() { return makeRange(`A1:${String.fromCharCode(64 + columns)}${rows}`); },
@@ -159,7 +159,7 @@ function makeHost(options: {
   let active: WpsWorkbook;
 
   const copySheet = {
-    Name: options.sheetName ?? "数据",
+    Name: options.sheetName ?? "数据", SId: "before-copy",
     ProtectContents: false,
     Range: (address: string) => {
       const box = rect(address);

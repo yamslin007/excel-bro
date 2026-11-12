@@ -12,6 +12,7 @@ import { nativeColumnName, nativeReviewSeed } from "./nativeReviewFile";
 import { buildManualReviewFile, buildBeforeReviewWorkbook } from "./manualReviewFile";
 import { prepareLocalExcelWindows, arrangeLocalExcelWindows, closeLocalExcelWindows, setLocalExcelCopyViewing, selectLocalExcelCopySheet } from "./excelWindowLayout";
 import { ExcelReviewLayoutVersionError } from "./api";
+import { reviewViewport } from './reviewViewport';
 import type { ReviewCopyCloseOutcome, ReviewCopyContentVerdict } from "@excel-bro/core/reviewCopyLifecycle";
 import { describeCopyDiscardSafety } from "@excel-bro/core/reviewCopyLifecycle";
 
@@ -44,6 +45,8 @@ export type SheetSnapshot = {
   /** Focus is the changed area, independent of the complete captured canvas. */
   focusAddress?: string;
   mergedAreas?: string[];
+  valueTypes?: string[][];
+  capturedFormulas?: CellValue[][];
   startRow: number; startColumn: number;
   values: CellValue[][]; formulas: CellValue[][]; numberFormat: string[][];
   properties: Excel.CellProperties[][];
@@ -284,7 +287,7 @@ export async function captureExcelBeforeResult(plan: AnalysisPlan, authorization
     sheet.load('id,name'); sheet.protection.load('protected');
     const reads = rects.map(rect => {
       const range = sheet.getRange(`${nativeColumnName(rect.startColumn)}${rect.startRow}:${nativeColumnName(rect.endColumn)}${rect.endRow}`);
-      range.load('values,numberFormat');
+      range.load('values,valueTypes,formulas,numberFormat');
       const properties = range.getCellProperties({ format: DIRECT_FORMAT_LOAD_OPTIONS });
       const rows = Array.from({ length: rect.rows }, (_, i) => range.getRow(i).format);
       const columns = Array.from({ length: rect.columns }, (_, i) => range.getColumn(i).format);
@@ -302,6 +305,8 @@ export async function captureExcelBeforeResult(plan: AnalysisPlan, authorization
     }
     if (sheet.protection.protected) throw error('原表已保护，不能执行。');
     const values: CellValue[][] = Array.from({ length: height }, () => Array(width).fill(''));
+    const valueTypes: string[][] = Array.from({ length: height }, () => Array(width).fill('Empty'));
+    const capturedFormulas: CellValue[][] = Array.from({ length: height }, () => Array(width).fill(null));
     const numberFormat: string[][] = Array.from({ length: height }, () => Array(width).fill('General'));
     const properties: Excel.CellProperties[][] = Array.from({ length: height }, () => Array.from({ length: width }, () => ({})));
     const rowHeights = Array(height).fill(15), columnWidths = Array(width).fill(8.43);
@@ -309,11 +314,17 @@ export async function captureExcelBeforeResult(plan: AnalysisPlan, authorization
       if (read.range.values.length !== read.rect.rows || read.properties.value.length !== read.rect.rows) throw error('执行前快照读取不完整。');
       for (let r = 0; r < read.rect.rows; r++) {
         if (read.range.values[r]?.length !== read.rect.columns || read.properties.value[r]?.length !== read.rect.columns) throw error('执行前快照读取不完整。');
+        if (read.range.valueTypes?.[r]?.length !== read.rect.columns || read.range.formulas?.[r]?.length !== read.rect.columns)
+          return {comparisonUnavailable:'执行前单元格类型证据不完整，不能准确重建空白；请在主表审阅结果。'};
         const row = read.rect.startRow - startRow + r;
         rowHeights[row] = read.rows[r].rowHeight;
         for (let c = 0; c < read.rect.columns; c++) {
           const column = read.rect.startColumn - startColumn + c;
-          values[row][column] = read.range.values[r][c];
+          valueTypes[row][column] = read.range.valueTypes[r][c];
+          if (!['Empty','String','Integer','Double','Boolean','Error'].includes(valueTypes[row][column]))
+            return {comparisonUnavailable:'此表含当前无法准确复制的单元格数据类型；请在主表审阅结果。'};
+          capturedFormulas[row][column] = read.range.formulas[r][c];
+          values[row][column] = read.range.valueTypes[r][c] === 'Empty' ? null : read.range.values[r][c];
           numberFormat[row][column] = read.range.numberFormat[r][c];
           properties[row][column] = read.properties.value[r][c];
           columnWidths[column] = read.columns[c].columnWidth;
@@ -323,7 +334,7 @@ export async function captureExcelBeforeResult(plan: AnalysisPlan, authorization
     // No formulas are exported: cached values cannot acquire new dependencies or recalculate.
     return JSON.parse(JSON.stringify({ id: sheet.id, name: sheet.name,
       address: `${nativeColumnName(startColumn)}${startRow}:${nativeColumnName(endColumn)}${endRow}`, focusAddress,
-      startRow, startColumn, values, formulas: values, formulaCells: [], numberFormat, properties, rowHeights, columnWidths, mergedAreas
+      startRow, startColumn, values, valueTypes, capturedFormulas, formulas: values, formulaCells: [], numberFormat, properties, rowHeights, columnWidths, mergedAreas
     })) as SheetSnapshot;
   });
 }
@@ -415,10 +426,13 @@ export async function showExcelBeforeResult(original: ExcelBeforeResult, identit
   const session: ExcelNativeComparison = { mode: 'manual', plan, authorization: [...authorization], workbookIdentity: identity,
     original, beforeSheets, originalWindowName: '', copyWindowName: '', copySheetName, copySheetId: '',
     copyEvidence: '', actionEvidence: '', changedCells: 0, windowLayout: 'manual', suspended: false, comparisonScope: '执行前单元格值、基础格式与合并区域的静态快照；公式采用执行前的值，不重新计算，不包含图表及条件格式等对象。', comparisonLayoutHelp };
+  if (beforeSheets.some(sheet=>!sheet.valueTypes)) session.comparisonNotice =
+    '旧执行前快照缺少单元格类型证据，空白语义无法完整核实；未从执行后现场补造历史。';
   if (ticket) {
     try {
       const layout = await arrangeLocalExcelWindows(ticket);
       session.windowLayout = 'arranged'; session.synchronousScrolling = layout.synchronousScrolling;
+      await selectLocalExcelCopySheet(identity, original.name, copySheetName, reviewViewport(original.focusAddress ?? original.address.split(':')[0]));
     } catch (reason) { session.comparisonLayoutHelp = layoutFailure(reason); }
   }
   return session;
@@ -820,6 +834,8 @@ export async function activateExcelBeforeComparison(session: ExcelNativeComparis
   });
   const result = await setLocalExcelCopyViewing(session.workbookIdentity, session.original.name, session.copySheetName, true);
   if (result.status !== 'arranged') throw error('未能重新排列副本。');
+  await selectLocalExcelCopySheet(session.workbookIdentity, session.original.name, session.copySheetName,
+    reviewViewport(session.original.focusAddress ?? session.original.address.split(':')[0]));
   session.suspended = false;
 }
 /** Navigate the retained workbook, without creating, suspending or arranging windows. */
@@ -834,7 +850,8 @@ export async function switchExcelBeforeComparison(session: ExcelNativeComparison
     if (target.id && sheet.id !== target.id) throw error('原工作表身份已变化，未切换比对。');
     sheet.activate(); await context.sync();
   });
-  await selectLocalExcelCopySheet(session.workbookIdentity, name, session.copySheetName);
+  await selectLocalExcelCopySheet(session.workbookIdentity, name, session.copySheetName,
+    session.suspended ? undefined : reviewViewport(target.focusAddress ?? target.address.split(':')[0]));
   session.original = target;
   await activateExcelBeforeComparison(session);
   return true;

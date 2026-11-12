@@ -298,7 +298,7 @@ function makeApplication(initialRow3Value: string) {
   }
 
   const sheet = {
-    Name: "Sheet1",
+    Name: "Sheet1", SId: "outbound-original",
     ProtectContents: false,
     // 已用区域：A1:B3（表头 + 两行数据）。
     UsedRange: makeRange(1, 1, 3, 2),
@@ -563,7 +563,7 @@ function allBodies(): string {
 function planCalls() {
   return captured.filter((item) =>
     item.url.includes("/api/intent") ||
-    item.url.includes("/api/turn") ||
+    /\/api\/turn(?:\/stream)?$/.test(item.url) ||
     item.url.includes("/api/plans/validate"));
 }
 
@@ -596,7 +596,7 @@ describe("图片附件的真实 fetch 链路", () => {
     const textarea = await attach(container);
     expect(prepareImageFile).toHaveBeenCalledOnce();
     expect(container.querySelector<HTMLImageElement>(".composer-attachments img")?.src).toContain("ZXhwbGljaXQ");
-    expect(captured.filter((r) => r.url.includes("/api/turn"))).toHaveLength(0);
+    expect(captured.filter((r) => /\/api\/turn(?:\/stream)?$/.test(r.url))).toHaveLength(0);
     await submit(textarea);
     if (container.querySelector('[role="dialog"]')) await confirmBeforeAnalysis(container);
     await until(() => textOf(container).includes("如何使用图片？"), "应出现图片任务澄清");
@@ -605,7 +605,7 @@ describe("图片附件的真实 fetch 链路", () => {
       button.textContent?.includes("只分析图片")) ?? null);
     await click(container.querySelector<HTMLButtonElement>('button[aria-label="发送回答"]'));
     await until(() => textOf(container).includes("已结合附件图片分析"), "图片续答应完成");
-    const bodies = captured.filter((r) => r.url.includes("/api/turn")).map((r) => JSON.parse(r.body));
+    const bodies = captured.filter((r) => /\/api\/turn(?:\/stream)?$/.test(r.url)).map((r) => JSON.parse(r.body));
     const intents = bodies.filter((b) => b.imageCount !== undefined);
     const planning = bodies.filter((b) => b.workbook);
     expect(intents.length).toBeGreaterThan(0);
@@ -630,7 +630,7 @@ describe("图片附件的真实 fetch 链路", () => {
     const textarea = await attach(container);
     await submit(textarea);
     expect(textOf(container)).toContain("当前模型不支持图片");
-    expect(captured.filter((r) => r.url.includes("/api/turn"))).toHaveLength(0);
+    expect(captured.filter((r) => /\/api\/turn(?:\/stream)?$/.test(r.url))).toHaveLength(0);
     expect(container.querySelector(".composer-attachments img")).not.toBeNull();
     await click(container.querySelector('button[aria-label="移除图片 user-screenshot.png"]'));
     expect(container.querySelector(".composer-attachments")).toBeNull();
@@ -649,7 +649,7 @@ describe("图片附件的真实 fetch 链路", () => {
     await submit(textarea);
     if (container.querySelector('[role="dialog"]')) await confirmBeforeAnalysis(container);
     // Stream transport failure may use the existing one-shot fallback as well.
-    await until(() => captured.filter((r) => r.url.includes("/api/turn")).length >= 2 &&
+    await until(() => captured.filter((r) => /\/api\/turn(?:\/stream)?$/.test(r.url)).length >= 2 &&
       textarea?.value === "按截图生成预览，不执行写入", "失败后应恢复原需求");
     expect(container.querySelector(".composer-attachments img")).not.toBeNull();
     expect(localStorage.getItem("excel-bro.wps.chat.v1")).not.toContain("ZXhwbGljaXQ");
@@ -683,6 +683,25 @@ describe("local_plan_rule 的真实出站请求体", () => {
         localRuleTurnResponse(PRIVATE_SENTINEL, false);
     });
 
+    it("缺稳定身份的新包装对象在确认前零读取、零规划，原需求保留", async () => {
+      const host = makeApplication(PRIVATE_SENTINEL);
+      const app = host.application as WpsApplication;
+      const book = app.ActiveWorkbook!;
+      delete book.Worksheets.Item(1).SId;
+      Object.defineProperty(app, "ActiveWorkbook", {get: () => ({...book,
+        Worksheets: {...book.Worksheets, Item: (index: number) => ({...book.Worksheets.Item(index)})}})});
+      getWpsApplicationMock.mockReturnValue(host.application);
+      const {container} = await mount(panel());
+      await until(() => container.querySelector<HTMLButtonElement>(".model-picker-trigger")?.title.includes("当前模型") ?? false, "模型就绪");
+      await ask(container);
+      await until(() => Boolean(container.querySelector('[role="dialog"]')), "缺身份证据需确认");
+      expect(captured.filter(item => /\/api\/turn(?:\/stream)?$/.test(item.url))).toHaveLength(0);
+      expect(host.headerValueCount()).toBe(0);
+      expect(host.dataValueCount()).toBe(0);
+      expect(host.writeCount()).toBe(0);
+      expect(localStorage.getItem("excel-bro.wps.chat.v1")).toContain("把类别列翻译成归属");
+    });
+
     it("每次返回新包装对象：分析前确认目标，随后业务补全直接预览，不再混入授权", async () => {
       const host = makeApplication(PRIVATE_SENTINEL);
       const app = host.application as WpsApplication;
@@ -697,7 +716,7 @@ describe("local_plan_rule 的真实出站请求体", () => {
       await until(() => container.querySelector<HTMLButtonElement>(".model-picker-trigger")?.title.includes("当前模型：第一个连接") ?? false, "应加载模型");
       await ask(container);
       await until(() => Boolean(container.querySelector('[role="dialog"]')), "分析前先确认目标");
-      expect(captured.filter((item) => item.url.includes("/api/turn"))).toHaveLength(0);
+      expect(captured.filter((item) => /\/api\/turn(?:\/stream)?$/.test(item.url))).toHaveLength(0);
       expect(host.headerValueCount()).toBe(0);
       expect(host.dataValueCount()).toBe(0);
       expect(host.writeCount()).toBe(0);
@@ -823,7 +842,7 @@ describe("local_plan_rule 的真实出站请求体", () => {
 
       // 正向锚点 1：确实发生过出站（意图 + 规划），否则下面的负向断言是空过。
       expect(captured.length).toBeGreaterThan(0);
-      const turnRequests = captured.filter((item) => item.url.includes("/api/turn"));
+      const turnRequests = captured.filter((item) => /\/api\/turn(?:\/stream)?$/.test(item.url));
       expect(turnRequests.length).toBeGreaterThanOrEqual(2);
 
       // 正向锚点 2：**没有任何写入预览**（没有"生成右侧副本并排审阅"按钮，也没有目标区域）。
@@ -962,7 +981,7 @@ describe("local_plan_rule 的真实出站请求体", () => {
       }
 
       // 正向锚点 1：确实发生过出站。
-      const turnRequests = captured.filter((item) => item.url.includes("/api/turn"));
+      const turnRequests = captured.filter((item) => /\/api\/turn(?:\/stream)?$/.test(item.url));
       expect(turnRequests.length).toBeGreaterThanOrEqual(2);
 
       // 正向锚点 2：A3 **在源范围内**（A2:A3），预览完整生成了两行目标 ——
@@ -1121,7 +1140,7 @@ describe("local_plan_rule 的真实出站请求体", () => {
       );
 
       // 正向锚点 1：确实发生过出站（意图 + 规划）。
-      const turnRequests = captured.filter((item) => item.url.includes("/api/turn"));
+      const turnRequests = captured.filter((item) => /\/api\/turn(?:\/stream)?$/.test(item.url));
       expect(turnRequests.length).toBeGreaterThanOrEqual(2);
       // 正向锚点 2：选项是"补充类别映射"（归因确定 → 只有这一条路），
       // 且缺哪个类别写进了选项文案 —— 与 Excel 端走同一个

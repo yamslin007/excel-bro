@@ -40,6 +40,18 @@ it("reviewing says it is waiting for review and offers no resume", () => {
   expect(screen.queryByRole("button", { name: "继续任务" })).toBeNull();
 });
 
+it('同一审阅的结构化冲突接管等待说明，独立暂停或运行状态仍保留', () => {
+  const conflict = {code: 'target_content_changed' as const, targets: [{sheet: 'Renamed', range: 'C7'}]};
+  expect(taskExecutionNoticeText(action(), true, conflict)).toBeNull();
+  const {container, rerender} = render(<TaskExecutionNotice action={action()} reviewing reviewConflict={conflict}/>);
+  expect(container.firstChild).toBeNull();
+  rerender(<TaskExecutionNotice action={action({paused:true})} reviewing reviewConflict={conflict}/>);
+  expect(screen.getByRole('status').textContent).toBe('已暂停，可从右下角继续');
+  expect(screen.getByRole('status').getAttribute('data-notice')).toBe('continue');
+  expect(taskExecutionNoticeText(action({pausing:true,taskRunning:true}), true, conflict)).toContain('正在停止');
+  expect(taskExecutionNoticeText(action({taskRunning:true,uninterruptible:true}), true, conflict)).toContain('写入与回读期间不能中断');
+});
+
 /*
  * 写入/回读期间不能中断：原因必须是**看得见的文字**，不能只挂在 tooltip 上
  * （触屏与键盘用户看不到 tooltip）。按钮本身在右下角（见 `ComposerPrimaryButton`）。

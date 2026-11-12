@@ -200,7 +200,7 @@ function gridHost(initial: CellValue[][], options: GridHostOptions = {}) {
   };
 
   const sheet: WpsWorksheet = {
-    Name: "明细",
+    Name: "明细", SId: "sort-original",
     Index: 1,
     ProtectContents: false,
     Range: (address: string) => makeRange(parseAddress(address))

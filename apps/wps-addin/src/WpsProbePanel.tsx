@@ -371,7 +371,10 @@ export default function WpsProbePanel() {
   };
 
   /** 关闭选择器不撤销勾选，也不打断已经触发的核验。 */
-  const discardScopeEdit = () => { setScopeOpen(false); };
+  const discardScopeEdit = () => {
+    if (sourceScopePicker) { sourceScopePicker.dispose?.(); immediateScope.abandon(); }
+    setScopeOpen(false); setSourceScopePicker(null);
+  };
 
   const chooseAutoScope = () => {
     immediateScope.request();
@@ -420,8 +423,9 @@ export default function WpsProbePanel() {
         setScopeSource("folder");
         return true;
       }
-      const checked = admissionIds.length ? await admission.verify() : null;
-      if (!isCurrent() || (admissionIds.length > 0 && !checked)) return false;
+      const nativeReadonly = sourceScopePicker?.mode === 'native-readonly-range';
+      const checked = !nativeReadonly && admissionIds.length ? await admission.verify() : null;
+      if (!isCurrent() || (!nativeReadonly && admissionIds.length > 0 && !checked)) return false;
       if (draftSource === "folder") {
         const catalog = folderCatalog;
         if (!catalog) return false;
@@ -438,9 +442,9 @@ export default function WpsProbePanel() {
         setScopeSource("folder");
         return true;
       }
-      const target = checked?.target ?? (draftIndexes.length === 0 ? await inspectWpsAuthorizedTarget([]) : null);
+      const target = checked?.target ?? (nativeReadonly || draftIndexes.length === 0 ? await inspectWpsAuthorizedTarget(draftIndexes) : null);
       if (!isCurrent() || !target) return false;
-      if (sourceScopePicker) {
+      if (sourceScopePicker && !nativeReadonly) {
         const issue = await sourceScopePicker.beforeCommit(target);
         if (issue || !isCurrent()) { setScopeError(issue ?? '选择已变化。'); return false; }
       }
@@ -453,11 +457,17 @@ export default function WpsProbePanel() {
         setScopeError("工作表已变化，请刷新后重新选择。");
         return false;
       }
-      const accepted = await scopeConfirmation.current?.(target, { isCurrent, allowEmpty: true });
+      // Native read consent is a separate, current one-shot grant. It is not
+      // a positive answer to the historical worksheet-object identity guard.
+      const accepted = nativeReadonly ? true : await scopeConfirmation.current?.(target, { isCurrent, allowEmpty: true });
       if (!isCurrent()) return false;
       if (!accepted) {
         setScopeError("暂时无法核实文件与工作表，请刷新后重试。");
         return false;
+      }
+      if (nativeReadonly && sourceScopePicker) {
+        const issue = await sourceScopePicker.beforeCommit(target);
+        if (issue || !isCurrent()) { setScopeError(issue ?? '选择已变化。'); return false; }
       }
       setProbe(nextProbe);
       setMetadata(nextMetadata);
@@ -482,7 +492,7 @@ export default function WpsProbePanel() {
     }
   };
   const immediateScope = useImmediateScopeAuthorization({
-    ready: !folderBusy && (admissionIds.length === 0 || admission.canCommit),
+    ready: !folderBusy && (sourceScopePicker?.mode === 'native-readonly-range' || admissionIds.length === 0 || admission.canCommit),
     apply: commitScope,
     explicitOnly: Boolean(sourceScopePicker)
   });
@@ -1021,7 +1031,11 @@ export default function WpsProbePanel() {
               }
             : null
         }
-        onSelectSourceScope={request => { setSourceScopePicker(request); if (!request) { setScopeOpen(false); return; } openScope(); setDraftSource('workbook'); setDraftMode('manual'); setSheetSearch(request.required[0] ?? ''); }}
+        onSelectSourceScope={request => {
+          if (!request && sourceScopePicker) { sourceScopePicker.dispose?.(); immediateScope.abandon(); }
+          setSourceScopePicker(request); if (!request) { setScopeOpen(false); return; }
+          openScope(); setDraftSource('workbook'); setDraftMode('manual'); setSheetSearch(request.required[0] ?? '');
+        }}
         onOpenScope={openScope}
         scopeRestored={scopeRestored}
         scopePickerOpen={scopeOpen}

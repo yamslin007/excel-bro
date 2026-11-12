@@ -11,6 +11,22 @@ const token = 'T'.repeat(43), copySheetName = 'EB_' + 'a'.repeat(20);
 const ticket: ExcelReviewLayoutTicket = {token, layoutVersion:3};
 const arranged = {status:'arranged', layoutVersion:3, copySide:'left', originalSide:'right', synchronousScrolling:'enabled'};
 
+it.each(['valid','missing','shifted','not-visible','edge-only','noninteger'])('requires observed paired viewport: %s',async variant=>{
+  const view={focusRow:40,focusColumn:13,topRow:37,leftColumn:11};
+  const bounds={topRow:37,leftColumn:11,bottomRow:57,rightColumn:18};
+  const response:any={status:'selected',viewport:{original:{...bounds},copy:{...bounds}}};
+  if(variant==='missing')delete response.viewport;
+  if(variant==='shifted')response.viewport.copy.topRow=40;
+  if(variant==='not-visible')response.viewport.copy.rightColumn=12;
+  if(variant==='edge-only')response.viewport.copy.rightColumn=13;
+  if(variant==='noninteger')response.viewport.original.bottomRow='57';
+  const fetch=vi.fn(async(_url:string,_init:RequestInit)=>({ok:true,json:async()=>response}));vi.stubGlobal('fetch',fetch);
+  const request={workbookPathHash:hash('e:/original.xlsx'),worksheetNameHash:hash('Ledger'),copySheetName,viewport:view};
+  if(variant==='valid')expect(await selectExcelReviewCopySheet(request)).toEqual(response);
+  else await expect(selectExcelReviewCopySheet(request)).rejects.toThrow();
+  expect(JSON.parse(String(fetch.mock.calls[0][1]?.body)).viewport).toEqual(view);
+});
+
 describe('local-only window bridge', () => {
   it('switching a copy tab sends only scoped hashes and ownership nonce', async () => {
     const request = {workbookPathHash:hash('e:/original.xlsx'), worksheetNameHash:hash('结果3'), copySheetName,

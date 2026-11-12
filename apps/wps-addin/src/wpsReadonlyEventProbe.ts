@@ -1,3 +1,4 @@
+import {revokeWpsReadonlySelection} from './wpsReadonlySelection';
 /** DEV observation only. Registration success and absence of events never authorize a read. */
 export const WPS_EVENT_PROBE_VERSION = "readonly-events-20261109-v1";
 export const WPS_EVENT_NAMES = ["SheetBeforeDelete", "WorkbookBeforeClose", "WorkbookNewSheet", "WorkbookOpen"] as const;
@@ -63,6 +64,7 @@ export class WpsReadonlyEventProbe {
   snapshot(): WpsReadonlyEventReport { return JSON.parse(JSON.stringify(this.report)); }
   start(application: {ApiEvent?: WpsProbeApiEvents; Version?: string}) {
     if (this.report.active || this.installed.length || this.cleanupUncertain) return;
+    revokeWpsReadonlySelection();
     this.report.selectionInvalidated = true;
     this.record("registration-start");
     try {
@@ -90,6 +92,7 @@ export class WpsReadonlyEventProbe {
   markConfirmation() { this.record("confirmation-marker"); }
   invalidate() { this.report.selectionInvalidated = true; this.record("invalidation"); }
   stop() {
+    if (this.installed.length) revokeWpsReadonlySelection();
     this.report.active = false;
     this.report.selectionInvalidated = true;
     for (const event of this.installed.splice(0)) {

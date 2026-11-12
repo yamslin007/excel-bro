@@ -97,8 +97,12 @@ class ExcelWindowLayout:
             return token
 
     @staticmethod
+    def _original_workbook(info: WindowInfo | None, request: ExcelReviewLayoutPrepareRequest) -> bool:
+        return bool(info and not info.unsaved and info.workbook_hash == request.workbookPathHash)
+
+    @staticmethod
     def _original(info: WindowInfo | None, request: ExcelReviewLayoutPrepareRequest) -> bool:
-        return bool(info and not info.unsaved and info.workbook_hash == request.workbookPathHash
+        return bool(ExcelWindowLayout._original_workbook(info, request)
                     and info.sheet_hash == request.worksheetNameHash)
 
     @staticmethod
@@ -133,8 +137,15 @@ class ExcelWindowLayout:
         with self._lock:
             native = self._native()
             observations = [native.describe(key) for key in native.keys()]
-            originals = [info for info in observations if self._original(info, request)]
-            copies = [info for info in observations if self._copy(info, request)]
+            # Parking a v2-owned workbook is a window operation, not selecting a
+            # snapshot tab. Either side may have navigated since opening review.
+            # Require the unique saved original and unique hidden nonce copy;
+            # legacy copies and resume retain their existing tab-level checks.
+            workbook_scoped = action == "suspend" and request.copyIdentityVersion == 2
+            originals = [info for info in observations if
+                         (self._original_workbook(info, request) if workbook_scoped else self._original(info, request))]
+            copies = [info for info in observations if
+                      (self._copy_for_close(info, request) if workbook_scoped else self._copy(info, request))]
             if len(originals) != 1 or len(copies) != 1 or not copies[0].unsaved:
                 raise WindowLayoutError("LAYOUT_COPY_AMBIGUOUS")
             original, copy = originals[0], copies[0]
@@ -170,8 +181,15 @@ class ExcelWindowLayout:
                 raise WindowLayoutError("LAYOUT_WINDOW_CHANGED")
             native.select_pair_sheet(original, copy)
             selected = native.describe(copy.key)
-            if native.describe(original.key) != original or not self._copy(selected, request):
+            if native.describe(original.key) != original or not selected or not selected.unsaved or not self._copy(selected, request):
                 raise WindowLayoutError("LAYOUT_COPY_CHANGED")
+            if request.viewport is not None:
+                if not hasattr(native, 'align_pair_viewport'):
+                    raise WindowLayoutError("LAYOUT_VIEWPORT_UNAVAILABLE")
+                receipt = native.align_pair_viewport(original, selected, request.viewport)
+                if native.describe(original.key) != original or native.describe(copy.key) != selected:
+                    raise WindowLayoutError("LAYOUT_WINDOW_CHANGED")
+                return {"status": "selected", "viewport": receipt}
             return {"status": "selected"}
 
     @staticmethod
@@ -312,6 +330,21 @@ class WindowsExcelWindows:
         return True
 
     def suspend_pair(self, original: WindowInfo, copy: WindowInfo):
+        import ctypes as ct
+        # position_pair captures WINDOWPLACEMENT in PMv2 coordinates. Restoring it
+        # from a default-DPI worker virtualizes those same coordinates a second time.
+        user = ct.WinDLL("user32", use_last_error=True)
+        user.SetThreadDpiAwarenessContext.argtypes = [ct.c_void_p]
+        user.SetThreadDpiAwarenessContext.restype = ct.c_void_p
+        previous = user.SetThreadDpiAwarenessContext(ct.c_void_p(-4))
+        if not previous:
+            raise WindowLayoutError("LAYOUT_DPI_UNAVAILABLE")
+        try:
+            self._suspend_pair_physical(original, copy)
+        finally:
+            user.SetThreadDpiAwarenessContext(previous)
+
+    def _suspend_pair_physical(self, original: WindowInfo, copy: WindowInfo):
         if self.describe(original.key) != original or self.describe(copy.key) != copy:
             raise WindowLayoutError("LAYOUT_WINDOW_CHANGED")
         # Break only this application's verified pair, never an unrelated comparison.
@@ -340,8 +373,17 @@ class WindowsExcelWindows:
         placement = getattr(self, '_review_placements', {}).get((original.key, copy.key))
         if placement:
             self.gui.SetWindowPlacement(original.key.hwnd, placement)
+            # Keep WINDOWPLACEMENT workspace coordinates intact; do not feed them
+            # to SetWindowPos (which expects screen coordinates). Verify the saved
+            # show state and normal rectangle under the same DPI context as capture.
+            actual = self.gui.GetWindowPlacement(original.key.hwnd)
+            tolerance = capability_int("excelWindowLayout", "positionTolerancePixels")
+            if actual[1] != placement[1] or any(abs(a-b) > tolerance for a, b in zip(actual[4], placement[4])):
+                raise WindowLayoutError("LAYOUT_POSITION_UNVERIFIED")
         else:
             self.gui.ShowWindow(original.key.hwnd, self.con.SW_MAXIMIZE)
+            if not self.gui.IsZoomed(original.key.hwnd):
+                raise WindowLayoutError("LAYOUT_POSITION_UNVERIFIED")
         if not self.gui.IsIconic(copy.key.hwnd):
             raise WindowLayoutError("LAYOUT_POSITION_UNVERIFIED")
 
@@ -440,6 +482,82 @@ class WindowsExcelWindows:
                 self._review_pairs[copy.key] = (original.workbook_hash, selected)
         finally:
             self.com.CoUninitialize()
+
+    def align_pair_viewport(self, original: WindowInfo, copy: WindowInfo, viewport):
+        """Final view operation after layout/tab activation. Metadata only; no cell data access."""
+        if self.describe(original.key) != original or self.describe(copy.key) != copy:
+            raise WindowLayoutError("LAYOUT_WINDOW_CHANGED")
+        children = {}
+        for key in (original.key, copy.key):
+            children[key] = []
+            self.gui.EnumChildWindows(key.hwnd, lambda h, _, k=key: children[k].append(h)
+                if self.gui.GetClassName(h) == "EXCEL7" else None, None)
+        if not all(children.values()):
+            raise WindowLayoutError("LAYOUT_VIEWPORT_UNAVAILABLE")
+        self.com.CoInitialize()
+        try:
+            result = self._document_window(children[original.key][0], lambda left:
+                self._document_window(children[copy.key][0], lambda right:
+                    self._align_verified_viewports(left, right, original, copy, viewport)))
+            if result is None:
+                raise WindowLayoutError("LAYOUT_VIEWPORT_UNVERIFIED")
+            return result
+        finally:
+            self.com.CoUninitialize()
+
+    def _align_verified_viewports(self, original, copy, expected_original, expected_copy, viewport):
+        from .models import ExcelReviewViewportReceipt
+        def verify():
+            if expected_original.unsaved or not expected_copy.unsaved:
+                raise WindowLayoutError("LAYOUT_WINDOW_CHANGED")
+            for window, expected in ((original, expected_original), (copy, expected_copy)):
+                if (self._is_excel(expected.key.hwnd) != expected.key or int(window.Hwnd) != expected.key.hwnd
+                        or self._window_metadata(window, expected.key) != expected):
+                    raise WindowLayoutError("LAYOUT_WINDOW_CHANGED")
+            if expected_original.sheet_hash != expected_copy.sheet_hash:
+                raise WindowLayoutError("LAYOUT_COPY_CHANGED")
+        verify()
+        # Frozen/split panes require a multi-pane viewport contract; do not claim
+        # a single rectangle is aligned in that unsupported topology.
+        if any(int(window.SplitRow) or int(window.SplitColumn) for window in (original, copy)):
+            raise WindowLayoutError("LAYOUT_VIEWPORT_SPLIT_UNSUPPORTED")
+        collection = original.Application.Windows if expected_original.key.pid == expected_copy.key.pid else None
+        if collection is not None and not self._only_review_windows(collection, expected_original, expected_copy):
+            raise WindowLayoutError("LAYOUT_COMPARISON_AMBIGUOUS")
+        synchronized = bool(collection.SyncScrollingSideBySide) if collection is not None else False
+        try:
+            if synchronized:
+                collection.SyncScrollingSideBySide = False
+            # Select may scroll. Activate each retained window first, select, and
+            # only THEN set the contextual origin. Re-focus original BEFORE final
+            # scrolling so no subsequent activation can overwrite the viewport.
+            for window in (copy, original):
+                verify()
+                window.Activate()
+                window.ActiveSheet.Cells.Item(viewport.focusRow, viewport.focusColumn).Select()
+            copy.Zoom = original.Zoom
+            for window in (copy, original):
+                verify()
+                window.ScrollRow, window.ScrollColumn = viewport.topRow, viewport.leftColumn
+        finally:
+            if synchronized:
+                collection.SyncScrollingSideBySide = True
+        verify()
+        def observe(window):
+            visible = window.VisibleRange
+            row, column = int(visible.Row), int(visible.Column)
+            bottom, right = row+int(visible.Rows.Count)-1, column+int(visible.Columns.Count)-1
+            if (int(window.ScrollRow) != viewport.topRow or int(window.ScrollColumn) != viewport.leftColumn
+                    or row != viewport.topRow or column != viewport.leftColumn
+                    # VisibleRange includes a partially visible last row/column.
+                    # Keep one trailing row/column as a conservative full-focus
+                    # check instead of treating a sliver as a readable target.
+                    or not row <= viewport.focusRow < bottom or not column <= viewport.focusColumn < right):
+                raise WindowLayoutError("LAYOUT_VIEWPORT_UNVERIFIED")
+            return dict(topRow=row, leftColumn=column, bottomRow=bottom, rightColumn=right)
+        receipt = ExcelReviewViewportReceipt(original=observe(original), copy=observe(copy))
+        verify()
+        return receipt.model_dump(by_alias=True)
 
     def promote_copy_label(self, original: WindowInfo, copy: WindowInfo, nonce: str):
         """Upgrade a retained legacy copy's label, without rebuilding or changing cells."""

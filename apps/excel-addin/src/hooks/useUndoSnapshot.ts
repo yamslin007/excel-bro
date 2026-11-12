@@ -1,3 +1,4 @@
+import { ReviewTargetConflictError } from '@excel-bro/core/resultReview';
 import { useCallback, useRef, useState } from "react";
 import capabilities from "../../../../config/capabilities.json";
 import type { ExecutionUndoSnapshot } from "../contracts";
@@ -175,6 +176,7 @@ export function useUndoSnapshot({
         );
         await onAfterUndo?.();
       } catch (reason) {
+        if (onlyThisExecution && reason instanceof ReviewTargetConflictError) throw reason;
         onMessage(
           reason instanceof Error ? reason.message : "撤销执行失败"
         );

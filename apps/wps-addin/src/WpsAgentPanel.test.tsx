@@ -1,3 +1,4 @@
+import {retainExecutionReview} from '../../excel-addin/src/api';
 import {continueWpsCellCopy,claimCellCopyRestore} from "../../excel-addin/src/api";
 import {listWorksheetCheckpoints,worksheetCheckpointStatus} from "../../excel-addin/src/api";
 import {queryFixture} from "./wpsQueryRecovery.testHost";
@@ -141,6 +142,7 @@ vi.mock("../../excel-addin/src/api", async (importOriginal) => {
      * 审阅决定落账（`POST /api/{ns}/executions/{id}/review`）：同样是真实网络出口。
      * 不替身时，"确认/放弃"会把一条真的决定发到用户的服务端账本里。
      */
+    retainExecutionReview: vi.fn(),
     sendExecutionReview: vi.fn(
       async (_namespace: string, _operationId: string, _decision: string) => undefined
     ),
@@ -826,6 +828,7 @@ beforeEach(() => {
 });
 
 afterEach(() => {
+  vi.unstubAllEnvs();
   mounted.forEach((entry) => entry.unmount());
   mounted = [];
   document.body.innerHTML = "";
@@ -1896,7 +1899,10 @@ describe("WPS Excel Bro chat UI", () => {
     await submit(textarea);
     await until(() => runTurnMock.mock.calls.length === 1, "应发起查询");
 
-    expect(resolveSelectedSheetIndexes).toHaveBeenCalledTimes(1);
+    // Metadata/identity preflight may inspect the live selection more than once.
+    // The observable contract is one task against the send-time scope, not one getter call.
+    expect(resolveSelectedSheetIndexes).toHaveBeenCalled();
+    expect(runTurnMock).toHaveBeenCalledOnce();
     expect(runTurnMock.mock.calls[0][0].selectedSheetIndexes).toEqual([2]);
   });
 
@@ -3297,6 +3303,9 @@ describe("WPS Excel Bro chat UI", () => {
     expect(host.cellValue()).toBe("旧值");
     expect(textOf(container)).toContain("已放弃并恢复");
     expect(findButton(container, "确认全部变更")).toBeNull();
+    const summaries = [...container.querySelectorAll('.process-result-summary [data-result-line="next"]')];
+    expect(summaries.length).toBeGreaterThan(0);
+    expect(summaries.every(node => !node.textContent?.includes('等待审阅'))).toBe(true);
     // 没点过「双视图对比」就没有副本可处理：不能凭空调用副本清理，
     // 那会把「关闭某个窗口」做成一次没有对象、却可能打错目标的操作。
     expect(discardWpsNativeComparison).not.toHaveBeenCalled();
@@ -6455,7 +6464,7 @@ describe("WPS 写入耐久恢复（CAP-03）", () => {
    * 判据在账本（`review_state`）与发现（`kind: "review"`）：重开只**核验已有结果**，
    * 走 `adoptCompleted` —— 那条路上没有 `prepare`/`execute`，物理上不会重跑计划。
    */
-  it.each(['confirm','discard','changed'] as const)("执行完成但没处理审阅 → 重开窗格后审阅入口回来，且一格都不再写（%s）", async outcome => {
+  it.each(['confirm','discard','changed','retained'] as const)("执行完成但没处理审阅 → 重开窗格后审阅入口回来，且一格都不再写（%s）", async outcome => {
     const f = resumeHost();
     // 三步真的写完并回读（"待审阅"就是这么来的，不是凭 status 猜的）。
     await executeWpsPlan(f.application, f.prepared, undefined, undefined, undefined,
@@ -6490,7 +6499,35 @@ describe("WPS 写入耐久恢复（CAP-03）", () => {
       result: {verified: true, actionCount: 3, undoable: true}
     } as never);
 
-    const {container} = await mountPanel();
+    if(outcome === 'retained') f.cells.set('Target!A2',999);
+    const view = await mountPanel();
+    const {container} = view;
+    if(outcome === 'retained') {
+      await until(()=>findButton(container,'保留当前内容并结束审阅')!==null,'typed target conflict must have its own decision');
+      expect(container.querySelectorAll('[aria-label="目标内容已变化"]')).toHaveLength(1);
+      expect(container.querySelector(".composer-pending")?.getAttribute("data-pending-count")).toBe("1");
+      expect(textOf(container)).not.toContain('重建审阅入口没有成功');
+      const writes=f.writes.length;
+      await click(findButton(container,'稍后处理'));
+      expect(findButton(container,'保留当前内容并结束审阅')).toBeNull();
+      await click(findButton(container,'继续处理目标内容变化'));
+      vi.mocked(retainExecutionReview).mockRejectedValueOnce(new Error('ledger offline')).mockImplementation(async()=>{
+        jobs.dismiss(resumeOperationId);
+        getWpsExecutionStatusMock.mockResolvedValue({...f.state,status:'completed',review:{state:'retained',decidedAt:1790000001000}} as never);
+        return 'retained';
+      });
+      await click(findButton(container,'保留当前内容并结束审阅'));
+      await until(()=>textOf(container).includes('ledger offline'),'failed metadata decision remains retryable');
+      await click(findButton(container,'保留当前内容并结束审阅'));
+      await until(()=>findButton(container,'保留当前内容并结束审阅')===null,'successful ledger decision clears pending');
+      expect(retainExecutionReview).toHaveBeenCalledTimes(2);
+      expect(retainExecutionReview).toHaveBeenLastCalledWith('wps',resumeOperationId,f.state.workbookIdentity);
+      expect(f.cells.get('Target!A2')).toBe(999);expect(f.writes).toHaveLength(writes);
+      expect(sendExecutionReview).not.toHaveBeenCalled();expect(deleteExecutionRecoveryPackage).not.toHaveBeenCalled();
+      view.unmount();const again=await mountPanel();await settle();
+      expect(findButton(again.container,'保留当前内容并结束审阅')).toBeNull();
+      expect(f.cells.get('Target!A2')).toBe(999);expect(f.writes).toHaveLength(writes);return;
+    }
     await until(() => findButton(container, "确认全部变更") !== null,
       "写完但没审阅的执行，重开后必须把审阅入口找回来：" + textOf(container));
     // 待审阅**不是**待续写：不给续跑、不给补记，也一格都不写。
@@ -6505,11 +6542,13 @@ describe("WPS 写入耐久恢复（CAP-03）", () => {
     if (outcome === 'changed') {
       f.cells.set('Target!A1', '用户后续修改');
       await click(findButton(container, '放弃全部变更'));
-      await until(() => textOf(container).includes('未能放弃本次变更'), '后续修改必须阻止恢复');
+      await until(() => findButton(container,'保留当前内容并结束审阅')!==null, '后续修改必须阻止恢复并给结束审阅入口');
+      expect(textOf(container)).toContain('待处理 1 项');
+      expect(container.querySelectorAll('[data-notice="reviewing"]')).toHaveLength(0);
       expect([1,2,3].map(i => f.cells.get(`Target!A${i}`))).toEqual(['用户后续修改',20,30]);
       expect(f.writes).toEqual([]);
       expect(sendExecutionReview).not.toHaveBeenCalled();
-      expect(findButton(container, '放弃全部变更')).not.toBeNull();
+      expect(findButton(container, '保留当前内容并结束审阅')).not.toBeNull();
       return;
     }
     if (outcome === 'discard') {
@@ -9183,6 +9222,18 @@ describe("WPS native worksheet checkpoint routing", () => {
 });
 
 describe("A1-E1 结果引用过期验收入口（WPS 面板接线）", () => {
+  beforeEach(() => vi.stubEnv("VITE_ENABLE_LEGACY_PROBES", "true"));
+  afterEach(() => vi.unstubAllEnvs());
+
+  it("正常开发面板只挂当前选区测试，不显示旧诊断和故障注入按钮", () => {
+    vi.stubEnv("VITE_ENABLE_LEGACY_PROBES", "false");
+    const markup = renderToStaticMarkup(panel());
+    expect(markup).toContain("原生选区返回探测");
+    for (const label of ["加载已授权工作表", "生成双表身份报告", "生成会话身份诊断", "开始事件监听", "启用下一次第二步中断", "结果引用过期（开发专用）"]) {
+      expect(markup).not.toContain(label);
+    }
+  });
+
   /*
    * 这一端只负责"把 WPS 的宿主名与工作簿身份交给共享控件"。失效本身在服务端
    * （结果正文只在服务端登记器里），所以这里断言的是**接线存在且是失败关闭的**：
@@ -10123,11 +10174,13 @@ describe("literal range edit without a source read", () => {
       return snapshot() as never;
     });
     finishWpsExecutionMock.mockImplementation(async () => {
-      ledger = {...ledger, status: "completed", ownerToken: null, ownerActive: false};
+      ledger = {...ledger, status: "completed", review:{state:'pending'}, ownerToken: null, ownerActive: false};
       return snapshot() as never;
     });
     await click(findButton(container,RECOVERY_RESUME));
     await until(()=>findButton(container,"确认全部变更") !== null, "续跑后必须进入审阅");
+    await until(()=>textOf(container).includes('执行已完成，等待审阅'),'原消息摘要应按完成后的持久状态更新');
+    expect(textOf(container)).not.toContain('还有一次写入没有收尾');
     // 只写第三步：前两步没有重放，也没有重新登记或重新规划。
     expect(host.writes()).toBe(3);
     expect([2,3,4].map(row=>host.cell("Sheet1",row,2))).toEqual([111,222,333]);
@@ -10200,6 +10253,7 @@ describe("literal range edit without a source read", () => {
     expect(host.writes()).toBe(2);
   });
   it("a failed prewrite attempt releases its probe binding without arming another task", async () => {
+    vi.stubEnv("VITE_ENABLE_LEGACY_PROBES", "true");
     planningTransport.openBridge = false;
     const host = bridgeRoundTripHost({matrices:{Sheet1:[[null,null],[null,-101],[null,-202],[null,-303]]}});
     armRecoveryProbe(true, wpsWorkbookIdentity(getWpsApplication().ActiveWorkbook?.FullName)!);
@@ -10415,7 +10469,7 @@ it.each(["task", "scope", "file"] as const)("WPS 已收起提醒后，新的 %s 
 });
 
 describe('WPS 明确来源缺授权的正常根面板',()=>{
-  it('真实意图分支等待选表，草稿零读取，确认仅原区域一次且不新增用户消息',async()=>{
+  it.each(['stable','native','native-cancel'] as const)('%s 真实意图分支等待选表，草稿零读取，确认仅原区域一次且不新增用户消息',async(mode)=>{
     const reads:Array<[string,string]>=[];
     const host=bridgeRoundTripHost({onRead:(name,address)=>reads.push([name,address]),matrices:{
       '综合票房':[['影片','票房'],['影片1',17.125],['影片2',-28.75],['影片3',309.5]],
@@ -10430,7 +10484,20 @@ describe('WPS 明确来源缺授权的正常根面板',()=>{
     const intent={kind:'tool_request' as const,provider:'model' as const,turnId:'turn-source-wps',planningGoal:'read_only' as const,
       summary:'读取来源',confirmedPrompt:'只读取「综合票房」B2:B4，B2也是数据，不修改内容。',
       request:{id:'query',tool:'query_table' as const,arguments:{mode:'rows' as const,sheets:['综合票房'],range:'B2:B4',hasHeaders:false,readSemantics:'cells' as const,limit:3}}};
-    const intentCall=vi.fn(async(_request: unknown)=>intent);
+    const intentCall=vi.fn(async(_request: unknown)=>{
+      if(mode!=='stable'){
+        const original=book.Worksheets.Item.bind(book.Worksheets);
+        book.Worksheets.Item=(key:number|string)=>Object.create(original(key));
+      }
+      return intent;
+    });
+    const nativeEvents=new Map<string,()=>void>();
+    const originalLocks=Object.getOwnPropertyDescriptor(navigator,'locks');
+    if(mode!=='stable'){
+      Object.defineProperty(navigator,'locks',{configurable:true,value:{request:async(_name:string,_opts:unknown,callback:(lock:object)=>unknown)=>callback({})}});
+      Object.assign(app,{ApiEvent:{AddApiEventListener:(name:string,fn:()=>void)=>nativeEvents.set(name,fn),RemoveApiEventListener:(name:string)=>nativeEvents.delete(name)}});
+      app.InputBox=vi.fn(function(this:unknown){expect(this).toBe(app);if(mode==='native-cancel')return false;return Object.assign(book.Worksheets.Item(1).Range!('B2:B4'),{Parent:{Name:'综合票房',Parent:book},Address:'$B$2:$B$4',Areas:{Count:1}});});
+    }
     const stream=vi.fn(async(_request:unknown,_turnId:string,hooks:unknown)=>{
       (hooks as {onProgress:(event:unknown)=>void}).onProgress({status:'started',stepId:'bridge.query_table',bridgeTool:{operationId:ROUND_TRIP_OP,tool:'query_table'}});
       await until(()=>bridge.captured.some(item=>item.url.includes('/receipt')),'原查询回执');
@@ -10449,13 +10516,25 @@ describe('WPS 明确来源缺授权的正常根面板',()=>{
     expect(intentCall.mock.calls[0][0]).toMatchObject({scope:{worksheetNames:['综合票房','汇总表'],sheets:[{name:'汇总表'}]}});
     expect(reads.filter(([name])=>name==='综合票房')).toEqual([]);expect(stream).not.toHaveBeenCalled();
     expect(view.container.querySelector('[aria-label="原查询等待选表"]')!.closest('.composer-input-region')).not.toBeNull();
-    expect(findButton(view.container,'提交回答')).toBeNull();expect(view.container.querySelector('.composer textarea')).toBeNull();
+    expect(findButton(view.container,'提交回答')).toBeNull();expect(view.container.querySelector('.composer-input-region textarea:not([readonly])')).toBeNull();
     await click(findButton(view.container,'选择工作表'));
     await until(()=>findButton(view.container,'确认并继续查询')!==null,'正式选择器');
     const source=Array.from(view.container.querySelectorAll<HTMLButtonElement>('.wps-sheet-picker-options button')).find(button=>button.textContent?.includes('综合票房'))!;
     await click(source);
     expect(reads.filter(([name])=>name==='综合票房')).toEqual([]);expect(stream).not.toHaveBeenCalled();
-    const confirm=findButton(view.container,'确认并继续查询');await click(confirm);await click(confirm);
+    const confirm=findButton(view.container,'确认并继续查询');await click(confirm);
+    if(mode==='native-cancel'){
+      await until(()=>textOf(view.container).includes('已取消原生选区确认'),'取消原因');
+      await click(view.container.querySelector('[aria-label="关闭数据范围"]'));
+      await click(findButton(view.container,'稍后处理'));
+      if(originalLocks)Object.defineProperty(navigator,'locks',originalLocks);else Reflect.deleteProperty(navigator,'locks');
+      expect(stream).not.toHaveBeenCalled();expect(app.InputBox).toHaveBeenCalledTimes(1);
+      expect(reads.filter(([name])=>name==='综合票房')).toEqual([]);expect(host.writes()).toBe(0);
+      expect(findButton(view.container,'新对话')?.disabled).toBe(false);
+      expect(view.container.querySelector<HTMLTextAreaElement>('.composer-input-region textarea:not([readonly])')?.disabled).toBe(false);
+      return;
+    }
+    await click(confirm);
     await until(()=>view.container.querySelector('.local-result-card-table')!==null,'真实矩阵结果卡');
     expect(stream).toHaveBeenCalledTimes(1);expect(intentCall).toHaveBeenCalledTimes(1);
     expect(bridge.captured.find(item=>item.url.includes('/receipt'))!.body.receipt).toMatchObject({result:{rows:[[17.125],[-28.75],[309.5]]}});
@@ -10463,6 +10542,11 @@ describe('WPS 明确来源缺授权的正常根面板',()=>{
     expect(bridge.captured.find(item=>item.url.includes('/receipt'))!.body.receipt).toMatchObject({result:{rows:[[17.125],[-28.75],[309.5]]}});
     expect(view.container.querySelectorAll('.conversation-message.user')).toHaveLength(1);
     expect(host.writes()).toBe(0);
+    if(mode!=='stable'){
+      expect(app.InputBox).toHaveBeenCalledTimes(1);
+      expect(runTurnMock.mock.calls[1][0].intentOverride?.turnId).toBe(intent.turnId);
+      if(originalLocks)Object.defineProperty(navigator,'locks',originalLocks);else Reflect.deleteProperty(navigator,'locks');
+    }
   });
 });
 
@@ -10501,7 +10585,7 @@ describe('WPS 原查询等待选表的停止分支',()=>{
 });
 
 
-it('WPS 来源选表前宿主重建包装对象时明确报未知，不当作用户换表且零来源读取',async()=>{
+it('WPS 来源包装未知时提供新的原生选区授权入口，不以同名或旧包装放行读取',async()=>{
   const reads:Array<[string,string]>=[];
   const host=bridgeRoundTripHost({onRead:(name,address)=>reads.push([name,address]),matrices:{
     '综合票房':[['影片','票房'],['一',17.125],['二',-28.75],['三',309.5]],
@@ -10518,8 +10602,17 @@ it('WPS 来源选表前宿主重建包装对象时明确报未知，不当作用
   const view=await mount(<WpsProbePanel/>);
   await until(()=>view.container.querySelector<HTMLButtonElement>('.model-picker-trigger')?.title.includes('当前模型')??false,'面板就绪');
   const textarea=view.container.querySelector('textarea');await type(textarea,intent.confirmedPrompt);await submit(textarea);
-  await until(()=>textOf(view.container).includes('身份核验结果未知'),'未知对象身份的具体原因');
+  await until(()=>view.container.querySelector('[aria-label="原查询等待选表"]')!==null,'新的一次性选区授权入口');
+  expect(textOf(view.container)).toContain('原生选区框');
   expect(textOf(view.container)).not.toContain('已检测到原查询的工作簿或来源工作表身份不一致');
   expect(reads.filter(([name])=>name==='综合票房')).toEqual([]);expect(host.writes()).toBe(0);
+  expect(runTurnMock).toHaveBeenCalledTimes(1);expect(registerWpsExecutionMock).not.toHaveBeenCalled();
+  // A real page reload hydrates the pending source task before model discovery.
+  // Its synchronous capability check must not access a later const binding.
+  view.unmount(); mounted=mounted.filter(entry=>entry!==view);
+  const restored=await mount(<WpsProbePanel/>);
+  await until(()=>restored.container.querySelector('[aria-label="原查询等待选表"]')!==null,'重开找回原问题');
+  expect(textOf(restored.container)).toContain('窗格已重开');
+  expect(reads.filter(([name])=>name==='综合票房')).toEqual([]);
   expect(runTurnMock).toHaveBeenCalledTimes(1);expect(registerWpsExecutionMock).not.toHaveBeenCalled();
 });

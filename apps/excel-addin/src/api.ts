@@ -190,10 +190,21 @@ export async function setExcelReviewCopyViewing(request: ExcelReviewLayoutPrepar
 }
 export async function selectExcelReviewCopySheet(request: ExcelReviewLayoutPrepareRequest): Promise<import('./contracts').ExcelReviewCopySelectResult> {
   const value = await reviewLayoutRequest('select-sheet', {workbookPathHash: request.workbookPathHash,
-    worksheetNameHash: request.worksheetNameHash, copySheetName: request.copySheetName});
-  if (!value || typeof value !== 'object' || Object.keys(value).length !== 1 || !('status' in value) || value.status !== 'selected')
+    worksheetNameHash: request.worksheetNameHash, copySheetName: request.copySheetName,
+    ...(request.viewport?{viewport:{focusRow:request.viewport.focusRow,focusColumn:request.viewport.focusColumn,
+      topRow:request.viewport.topRow,leftColumn:request.viewport.leftColumn}}:{})});
+  if (!value || typeof value !== 'object' || Object.keys(value).length !== (request.viewport?2:1) || !('status' in value) || value.status !== 'selected')
     throw new Error('未能核实副本已切换到对应子表。');
-  return {status: 'selected'};
+  if (request.viewport) {
+    const receipt=(value as import('./contracts').ExcelReviewCopySelectResult).viewport;
+    if (!receipt || Object.keys(receipt).sort().join(',')!=='copy,original' || ![receipt.original,receipt.copy].every(view=>view &&
+      Object.keys(view).sort().join(',')==='bottomRow,leftColumn,rightColumn,topRow' &&
+      view.topRow===request.viewport!.topRow && view.leftColumn===request.viewport!.leftColumn &&
+      Number.isInteger(view.bottomRow) && Number.isInteger(view.rightColumn) &&
+      view.bottomRow>request.viewport!.focusRow && view.rightColumn>request.viewport!.focusColumn))
+      throw new Error('两侧可见区域未核实，副本已保留；请手动核对视野。');
+  }
+  return value as import('./contracts').ExcelReviewCopySelectResult;
 }
 const CLOSE_STATUSES: readonly ExcelReviewCopyCloseStatus[] =
   ['closed', 'already_closed', 'close_unconfirmed', 'user_saved', 'identity_lost', 'ambiguous', 'unsupported', 'failed'];
@@ -2138,4 +2149,19 @@ export async function claimCellCopyRestore(host:"office"|"wps",operationId:strin
  const response=await fetch(`${API_BASE_URL}/api/${host}/executions/${encodeURIComponent(operationId)}/restore-copy`,{
   method:"POST",headers:{"Content-Type":"application/json"},body:JSON.stringify({expectedRevision,confirmed:true})});
  await responseJson<unknown>(response);
+}
+
+/** Explicit book-bound metadata decision. A racing terminal winner is authoritative. */
+export async function retainExecutionReview(namespace:'office'|'wps',operationId:string,workbookIdentity:string):Promise<'retained'|'confirmed'|'discarded'|'undone'> {
+  const base=`${API_BASE_URL}/api/${namespace}/executions/${encodeURIComponent(operationId)}`;
+  const request:import('./contracts').OfficeExecutionReviewRequest={decision:'retained',workbookIdentity};
+  let response=await fetch(`${base}/review`,{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(request)});
+  if(response.status===409) response=await fetch(base);
+  if(!response.ok)throw await requestError(response,'无法记录结束审阅');
+  const state:unknown=await response.json();
+  const s=state as {operationId?:string;workbookIdentity?:string;review?:{state?:string}};
+  if(s.operationId!==operationId||s.workbookIdentity!==workbookIdentity)throw new Error('审阅记录与原工作簿不一致。');
+  const decision=s.review?.state;
+  if(decision!=='retained'&&decision!=='confirmed'&&decision!=='discarded'&&decision!=='undone')throw new Error('审阅尚未结束，请重试。');
+  return decision;
 }

@@ -16,13 +16,13 @@ import {useEffect, useMemo, useRef, useState} from "react";
 import {getWpsApplication} from "./wpsHost";
 import {
   WPS_SELECTION_PROBE_VERSION,
-  probeWpsSelection,
   loadSelectionLog,
-  saveSelectionLog,
   type WpsSelectionReport,
   type WpsSelectionExpectation
 } from "./wpsSelectionProbe";
+import {WpsSelectionAttempt, selectionAttemptEvents, assessSelectionAttempt, recordSelectionPageOpen, selectionDiagnosticId} from "./wpsSelectionAttempt";
 import {copyTextToClipboard} from "../../excel-addin/src/utils";
+import {loadWpsReadonlySelectionAudit} from './wpsReadonlySelectionAudit';
 
 const EXPECTED_VALUES = [[17.125], [-28.75], [309.5]];
 const EXPECTED_SHEET = "综合票房";
@@ -64,6 +64,7 @@ function buildExpectation(): WpsSelectionExpectation | null {
 }
 
 const OUTCOME_TEXT: Record<WpsSelectionReport["outcome"], string> = {
+  "awaiting-read": "等待读取停点",
   "returned-range": "返回选区",
   rejected: "已拒绝",
   canceled: "已取消",
@@ -81,11 +82,15 @@ const REJECT_TEXT: Record<string, string> = {
 
 export function WpsSelectionProbePanel({disabled}: {disabled: boolean}) {
   const page = useMemo(diagnosticPageTag, []);
+  const run = useMemo(selectionDiagnosticId, []);
+  const liveAttempt = useRef<WpsSelectionAttempt | null>(null);
+  const [tick, setTick] = useState(0);
   const [independent, setIndependent] = useState(false);
   const [reports, setReports] = useState<WpsSelectionReport[]>([]);
   const [running, setRunning] = useState(false);
   const [error, setError] = useState("");
-  const [copied, setCopied] = useState(false);
+  const [copyStatus, setCopyStatus] = useState<"idle"|"copying"|"copied"|"failed">("idle");
+  const copyInProgress = useRef(false);
   const [storageAvailable, setStorageAvailable] = useState(true);
   const storageRef = useRef<Storage | undefined>(undefined);
 
@@ -98,23 +103,29 @@ export function WpsSelectionProbePanel({disabled}: {disabled: boolean}) {
     }
     storageRef.current = storage;
     setReports(loadSelectionLog(storage, page));
-  }, [page]);
+    recordSelectionPageOpen(storage, page, run);
+    setTick(value => value+1);
+    const invalidate = () => liveAttempt.current?.dispose("pagehide");
+    window.addEventListener("pagehide", invalidate);
+    return () => {window.removeEventListener("pagehide", invalidate); liveAttempt.current?.dispose("panel-unmounted");};
+  }, [page, run]);
 
   const trigger = () => {
-    if (!independent || running) return;
+    if (!independent || running || liveAttempt.current?.awaitingRead) return;
     setRunning(true);
     setError("");
-    setCopied(false);
+    setCopyStatus("idle");
     try {
       const expectation = buildExpectation();
       if (!expectation) {
         setError("无法核实当前工作簿，未触发选区。");
         return;
       }
-      const report = probeWpsSelection(getWpsApplication(), page, expectation);
-      const next = [...reports, report];
-      setReports(next);
-      if (!saveSelectionLog(storageRef.current, page, next)) setStorageAvailable(false);
+      const attempt = new WpsSelectionAttempt({storage:storageRef.current, page, run, changed:() => setTick(value => value+1)});
+      liveAttempt.current = attempt;
+      attempt.begin(getWpsApplication(), expectation);
+      if (!attempt.evidenceAvailable)
+        setStorageAvailable(false);
     } catch (err) {
       setError(err instanceof Error ? err.message : "宿主无法核实，未触发选区。");
     } finally {
@@ -122,13 +133,39 @@ export function WpsSelectionProbePanel({disabled}: {disabled: boolean}) {
     }
   };
 
-  const reportText = useMemo(() => JSON.stringify({probeVersion: WPS_SELECTION_PROBE_VERSION, reports}, null, 2), [reports]);
+  const events = useMemo(() => {
+    try { return selectionAttemptEvents(storageRef.current); } catch { return []; }
+  }, [tick, page]);
+  const attempts = [...new Set(events.filter(event => event.kind === "started").map(event => event.attempt))]
+    .map(attempt => ({attempt,...assessSelectionAttempt(events,attempt)}));
+  const journalReports = new Map<string,WpsSelectionReport>();
+  for (const event of events) if (event.report) journalReports.set(event.attempt,event.report);
+  const visibleReports = [...reports,...journalReports.values()];
+  const reportText = JSON.stringify({probeVersion: WPS_SELECTION_PROBE_VERSION, run, page,
+    continuity:"unverified", callCountScope:"probe-only", reports:visibleReports, attempts, events,
+    normalPanelReadAudit: loadWpsReadonlySelectionAudit(storageRef.current)}, null, 2);
 
-  const latestFailure = reports[reports.length - 1]?.failure;
+  const latestFailure = visibleReports[visibleReports.length - 1]?.failure;
 
   const copyReport = async () => {
-    if (!reports.length) return;
-    setCopied(await copyTextToClipboard(reportText));
+    if (copyInProgress.current || (!visibleReports.length && !events.length)) return;
+    copyInProgress.current = true;
+    setCopyStatus("copying");
+    try {
+      // Export current persisted keys, including terminal events received since the last copy.
+      let fresh: ReturnType<typeof selectionAttemptEvents>;
+      try { fresh = selectionAttemptEvents(storageRef.current); }
+      catch { setStorageAvailable(false); setError("无法读取完整逐次证据；结论未知。未重新触发读取。"); setCopyStatus("failed"); return; }
+      const latest = new Map<string,WpsSelectionReport>();
+      for (const event of fresh) if (event.report) latest.set(event.attempt,event.report);
+      const summary = [...new Set(fresh.filter(event => event.kind === "started").map(event => event.attempt))]
+        .map(attempt => ({attempt,...assessSelectionAttempt(fresh,attempt)}));
+      const ok = await copyTextToClipboard(JSON.stringify({probeVersion:WPS_SELECTION_PROBE_VERSION,run,page,
+        continuity:"unverified",callCountScope:"probe-only",reports:[...reports,...latest.values()],attempts:summary,events:fresh,
+        normalPanelReadAudit: loadWpsReadonlySelectionAudit(storageRef.current)},null,2));
+      setCopyStatus(ok ? "copied" : "failed");
+    } catch { setCopyStatus("failed"); }
+    finally { copyInProgress.current = false; setTick(value => value+1); }
   };
 
   return (
@@ -137,33 +174,42 @@ export function WpsSelectionProbePanel({disabled}: {disabled: boolean}) {
       <p>
         {WPS_SELECTION_PROBE_VERSION} · 触发选区框后，用返回的同一个 Range 核实
         「{EXPECTED_SHEET}」{EXPECTED_ADDRESS}，归属不符/超范围/多选区一律拒绝且零读取；
-        通过后直接读同一 Range 并逐格比对，报告只记匹配结果，不含原始数据行。
+        通过后停在读取前，显式点击后才读同一 Range 并逐格比对，报告只记匹配结果，不含原始数据行。
       </p>
       <label>
         <input type="checkbox" checked={independent} onChange={(e) => setIndependent(e.target.checked)} />
         我正在使用可丢弃的独立测试工作簿
       </label>
-      <button type="button" disabled={disabled || !independent || running} onClick={trigger}>
+      <button type="button" disabled={disabled || !independent || running || Boolean(liveAttempt.current?.awaitingRead)} onClick={trigger}>
         {running ? "等待选区确认…" : "触发选区框（InputBox Type=8）"}
       </button>
-      {reports.length > 0 && (
-        <button type="button" disabled={copied} onClick={copyReport}>
-          {copied ? "已复制" : "复制逐次报告"}
-        </button>
+      {liveAttempt.current?.awaitingRead && <div role="status" aria-label="读取前停点">
+        选区已返回，尚未读取值。可在独立测试中刷新窗格或替换来源，旧读取应失效。
+        <button type="button" disabled={disabled} onClick={() => {liveAttempt.current?.release();setTick(value => value+1);}}>完成本次探针读取（一次）</button>
+        <button type="button" onClick={() => {liveAttempt.current?.invalidate("user-stopped-at-checkpoint");setTick(value => value+1);}}>结束本次探针（不读取）</button>
+      </div>}
+      {(visibleReports.length > 0 || events.length > 0) && (
+        <div>
+          <button type="button" disabled={copyStatus === "copying"} onClick={copyReport}>复制逐次报告</button>
+          {copyStatus !== "idle" && <span role="status">{copyStatus === "copying" ? "正在复制…" : copyStatus === "copied" ? "已复制最新报告，可再次复制" : "复制未成功；点击下方报告文本后按 Ctrl+C。"}</span>}
+          <p>报告文本（点击后自动全选，不含原始数据行）</p>
+            <textarea aria-label="选区探测报告" readOnly value={reportText} rows={6} onFocus={(e) => e.currentTarget.select()}
+              style={{display: "block", width: "100%", boxSizing: "border-box", maxHeight: 180, overflow: "auto", resize: "none"}} />
+        </div>
       )}
       {!storageAvailable && <p role="alert">诊断日志不可持久保存；本次结果仅当前页可见。</p>}
       {error && <p role="alert">{error}</p>}
       {latestFailure && (
         <p role="status">失败分类：{latestFailure.kind} · 阶段：{latestFailure.stage}；详细安全错误字段见「复制逐次报告」。</p>
       )}
-      {reports.length > 0 && (
+      {visibleReports.length > 0 && (
         <div role="region" aria-label="选区探测逐次结果" style={{maxHeight: "min(32vh,260px)", overflowY: "auto"}}>
           <table>
             <thead>
               <tr><th>#</th><th>结果</th><th>拒绝原因</th><th>取消</th><th>地址</th><th>表 / 簿</th><th>值形状</th><th>尝试/成功</th><th>匹配</th></tr>
             </thead>
             <tbody>
-              {reports.map((r, i) => (
+              {visibleReports.map((r, i) => (
                 <tr key={i}>
                   <td>{i + 1}</td>
                   <td>{OUTCOME_TEXT[r.outcome]}</td>
@@ -178,11 +224,7 @@ export function WpsSelectionProbePanel({disabled}: {disabled: boolean}) {
               ))}
             </tbody>
           </table>
-          <details>
-            <summary>逐次 JSON（可复制，不含原始数据行）</summary>
-            <textarea aria-label="选区探测报告" readOnly value={reportText} rows={6} onFocus={(e) => e.currentTarget.select()}
-              style={{display: "block", width: "100%", boxSizing: "border-box", maxHeight: 180, overflow: "auto", resize: "none"}} />
-          </details>
+
         </div>
       )}
       <p>

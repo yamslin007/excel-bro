@@ -24,12 +24,13 @@
  */
 import type {WpsApplication, WpsRange} from "./wpsHost";
 
-export const WPS_SELECTION_PROBE_VERSION = "selection-inputbox-20261109-v3";
+export const WPS_SELECTION_PROBE_VERSION = "selection-inputbox-20261110-v4";
 
 /** 选区框 Type 常量：xlA1 / xlCellReference = 8（Range 引用）。 */
 export const WPS_INPUTBOX_TYPE_RANGE = 8;
 
 export type WpsSelectionOutcome =
+  | "awaiting-read"
   | "returned-range"
   | "rejected"
   | "canceled"
@@ -37,6 +38,7 @@ export type WpsSelectionOutcome =
   | "unexpected-return";
 
 export type WpsSelectionRejectReason =
+  | "lifecycle-invalidated"
   | "wrong-workbook"
   | "wrong-sheet"
   | "address-mismatch"
@@ -213,10 +215,18 @@ function selectionFailure(kind: WpsSelectionFailure["kind"], stage: WpsSelection
  * 顺序（不可颠倒）：InputBox → 核实归属（簿/表/单一区域/准确地址）→ 读 Value2 → 形状 → 逐格比对。
  * 归属核实失败直接 rejected，**不触碰 Value2 getter**（测试用 getter spy 断言零尝试）。
  */
+export interface SelectionProbeControls {
+  /** DEV checkpoint only. The closure must remain in this page and never be serialized. */
+  checkpoint?(read: () => WpsSelectionReport, report: WpsSelectionReport): void;
+  canRead?(): boolean;
+  phase?(kind: "getter-attempt" | "getter-success"): void;
+}
+
 export function probeWpsSelection(
   application: ReadOnlyApp,
   page: string,
-  expectation: WpsSelectionExpectation
+  expectation: WpsSelectionExpectation,
+  controls?: SelectionProbeControls
 ): WpsSelectionReport {
   const report: WpsSelectionReport = {
     version: 1,
@@ -385,6 +395,17 @@ export function probeWpsSelection(
     return report;
   }
 
+  report.outcome = "awaiting-read";
+  report.range = {address: rawAddress, sheetName, workbookName, rows, columns,
+    identityVerified: true, valueAttempts: 0, valueSuccesses: 0, valueShape: null, matchResult: "not-verified"};
+  let consumed = false;
+  const read = (): WpsSelectionReport => {
+    if (consumed) return report;
+    consumed = true;
+    if (controls?.canRead && !controls.canRead()) {
+      report.outcome = "rejected"; report.rejectReason = "lifecycle-invalidated";
+      return report;
+    }
   // ---- 归属核实通过，才读值（直接读同一个 Range）。----
   let valueAttempts = 0;
   let valueSuccesses = 0;
@@ -392,8 +413,10 @@ export function probeWpsSelection(
   let matchResult: WpsSelectionMatch = "unreadable";
   try {
     valueAttempts = 1;
+    controls?.phase?.("getter-attempt");
     const value = range.Value2;
     valueSuccesses = 1;
+    controls?.phase?.("getter-success");
     valueShape = matrixShape(value);
     if (valueShape && valueShape.rows === expectation.rows && valueShape.columns === expectation.columns) {
       // 逐格比对期望值，只记结论。
@@ -439,7 +462,14 @@ export function probeWpsSelection(
     valueShape,
     matchResult
   };
+  if (controls?.canRead && !controls.canRead()) {
+    report.outcome = "rejected";
+    report.rejectReason = "lifecycle-invalidated";
+  }
   return report;
+  };
+  if (controls?.checkpoint) { controls.checkpoint(read, report); return report; }
+  return read();
 }
 
 /** 每个窗格实例（page）独立的存储键，避免双页面交错互相覆盖。 */

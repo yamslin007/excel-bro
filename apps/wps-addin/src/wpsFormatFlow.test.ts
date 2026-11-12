@@ -234,9 +234,10 @@ function formatFlowHost(options: { withItem?: boolean } = {}) {
   let copyState: SheetState | null = null;
 
   const sheetCache = new Map<string, WpsWorksheet>();
+  let sheetIdentitySequence = 0;
   function buildSheet(name: string, state: SheetState): WpsWorksheet {
     const sheet: WpsWorksheet = {
-      Name: name,
+      Name: name, SId: `format-sheet-${++sheetIdentitySequence}`,
       ProtectContents: false,
       Range: (address: unknown) => makeRange(state, parseA1(String(address)), withItem)
     };

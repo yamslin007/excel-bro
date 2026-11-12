@@ -491,6 +491,14 @@ it("adopts an explicitly confirmed workbook scope atomically for guard consumers
   expect(result.current.committedSheetNames).toEqual(["Sheet1", "Sheet2"]);
 });
 
+it('an explicitly empty blocked authorization cannot be reseeded from the active sheet by a later scan',()=>{
+  const {result}=renderHook(()=>useScopeSelection());
+  act(()=>result.current.commitAuthorizedScope([],'manual'));
+  act(()=>result.current.applyWorkbookSnapshotSelection(workbook));
+  expect(result.current.committedSheetNames).toEqual([]);
+  expect(result.current.committedScopeMode).toBe('manual');
+});
+
 it("selecting the already open file does not re-prompt with scope_changed", async () => {
   const target = { fileKey: "same-workbook", name: "example.xlsx",
     sheets: [{ id: "1", name: "Sheet1" }, { id: "2", name: "Sheet2" }], selected: ["1", "2"] };

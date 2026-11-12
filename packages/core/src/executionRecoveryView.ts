@@ -41,6 +41,7 @@ export function recoveryBlockSummary(verdict: ExecutionRecoveryVerdict): string 
 }
 export function recoveryCanRecheck(verdict: ExecutionRecoveryVerdict): boolean {
   if (verdict.kind !== "blocked" && verdict.kind !== "insufficient") return true;
+  if(verdict.kind==='blocked' && verdict.recheck===true)return true;
   return verdict.reason === undefined || verdict.reason === "read_unavailable" || verdict.reason === "authorization_missing";
 }
 
@@ -77,7 +78,7 @@ export type ExecutionRecoverySourceVerdict =
   | { state: "matched" }
   | { state: "not-required" }
   | { state: "unverified" }
-  | { state: "refused"; reason: string; blockReason?: RecoveryBlockReason };
+  | { state: "refused"; reason: string; blockReason?: RecoveryBlockReason; target?:{sheet:string;range:string}; recheck?:true };
 
 /**
  * 恢复结论。
@@ -111,7 +112,7 @@ export type ExecutionRecoveryVerdict<
    * 状态，既不能继续，也不能再"撤销回退"（因为已经回退过了）。宿主据此把撤销行
    * 也一并收走，避免"卡面说阻断、撤销按钮却还亮着"。
    */
-  | { kind: "blocked"; detail: string; sceneChanged?: true; abandoned?: true; reason?: RecoveryBlockReason }
+  | { kind: "blocked"; detail: string; sceneChanged?: true; abandoned?: true; reason?: RecoveryBlockReason; recheck?:true }
   | { kind: "insufficient"; detail: string; reason?: RecoveryBlockReason }
   /**
    * 终态：这次执行已经被撤销（本机确认恢复成功，或账本已留处置痕）。
@@ -288,13 +289,17 @@ export function executionRecoveryResumeVerdict(
   }
   if (source.blockReason === "source_changed") return {
     kind: "blocked", reason: "source_changed",
-    detail: `${source.reason}（剩余 ${remaining} 步已停止。）`
+    ...(source.recheck?{recheck:true as const}:{}),
+    detail: `${source.reason}（剩余 ${remaining} 步已停止。）`+(source.recheck?'把来源改回登记时的值后，点「重新核对（只读）」再核实；核对不会写单元格。':'')
+  };
+  if(source.blockReason==='target_modified' && source.target)return {
+    kind:'blocked',reason:'target_modified',
+    detail:`${source.target.sheet}!${source.target.range} 已被修改，当前内容已保留，剩余 ${remaining} 步已停止。`
   };
   return {
-    kind: "blocked",
+    kind: "blocked", reason:source.blockReason,
     detail:
-      `${source.reason}（还有 ${remaining} 个动作没跑。）` +
-      "把来源改回登记时的值之后，点「重新核对（只读）」会按当时的现场重新判断，不会自动重新规划，也不会放宽。"
+      `${source.reason}（剩余 ${remaining} 步已停止。）`
   };
 }
 

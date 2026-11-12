@@ -116,6 +116,8 @@ describe("续跑结论必须被来源复核支撑（2026-10-31 真机）", () =>
   it("来源变了仍然是阻断，并把“改回去再复核”这条路说出来", () => {
     const verdict = executionRecoveryResumeVerdict(1, {
       state: "refused",
+      blockReason:'source_changed',
+      recheck:true,
       reason: "来源已变化，不能沿用旧结果续跑。"
     });
     expect(verdict.kind).toBe("blocked");

@@ -7,9 +7,13 @@ export type SourceQueryIntent = Extract<IntentCheckResponse, { kind: 'tool_reque
 export interface SourceAuthorizationTask {
   id: string; conversationId: string; originalPrompt: string; intent: SourceQueryIntent;
   required: string[]; status: 'waiting' | 'deferred' | 'running' | 'completed' | 'blocked'; error?: string;
+  /** Locator for offering NEW consent, never a worksheet identity or a persisted read grant. */
+  freshSelectionBook?: string;
 }
 export interface SourceScopePickerRequest {
   required: readonly string[];
+  mode?: 'native-readonly-range';
+  dispose?: () => void;
   beforeCommit: (target: AuthorizedTarget) => Promise<string | null>;
   committed: (target: AuthorizedTarget) => void;
 }
@@ -23,6 +27,13 @@ export function useSourceAuthorizationTask(options: {
   inspect: () => Promise<AuthorizedTarget>;
   verify?: (id: string) => Promise<boolean>;
   capture?: (id: string, target: AuthorizedTarget, required: readonly string[]) => void;
+  freshSelection?: {
+    supports: (intent: SourceQueryIntent) => boolean;
+    open: (task: SourceAuthorizationTask) => void;
+    capture: (task: SourceAuthorizationTask, target: AuthorizedTarget) => Promise<string | null>;
+    verify: (task: SourceAuthorizationTask) => boolean;
+    dispose: () => void;
+  };
   onStateChange?: (id: string, status: SourceAuthorizationTask['status']) => void;
   resume: (task: SourceAuthorizationTask, target: AuthorizedTarget) => Promise<void>;
 }) {
@@ -65,9 +76,13 @@ export function useSourceAuthorizationTask(options: {
       let handedOff = false;
       try {
         const baseline = expected.current.get(task.id);
-        const fresh = await live.current.inspect();
-        const error = baseline ? verifySourceSelection(baseline, fresh, task.required) : '缺少原任务的会话身份证据。';
-        if (error || live.current.verify && !(await live.current.verify(task.id))) throw new Error(error ?? '来源工作表身份已失效，未继续查询。');
+        if (task.freshSelectionBook) {
+          if (!live.current.freshSelection?.verify(task)) throw new Error('本次原生选区读取已失效，请保留原查询。');
+        } else {
+          const fresh = await live.current.inspect();
+          const error = baseline ? verifySourceSelection(baseline, fresh, task.required) : '缺少原任务的会话身份证据。';
+          if (error || live.current.verify && !(await live.current.verify(task.id))) throw new Error(error ?? '来源工作表身份已失效，未继续查询。');
+        }
         if (task.conversationId !== live.current.conversationId) throw new Error('已切换对话，原查询保持暂停。');
         // Authorization is resolved. Further progress/errors belong to the original
         // planning task, not a second competing source-selection card.
@@ -81,29 +96,48 @@ export function useSourceAuthorizationTask(options: {
   }, [queued, options.conversationId]);
   return {
     task: current,
-    canSelect: Boolean(current && expected.current.has(current.id) && !claimed.current.has(current.id)),
-    async wait(intent: SourceQueryIntent, originalPrompt: string, requestCatalog?: AuthorizedTarget): Promise<boolean> {
-      if ((intent.planningGoal ?? 'read_only') !== 'read_only') return false;
+    canSelect: Boolean(current && (expected.current.has(current.id) || current.freshSelectionBook && live.current.freshSelection?.supports(current.intent)) && !claimed.current.has(current.id)),
+    async wait(intent: SourceQueryIntent, originalPrompt: string, requestCatalog?: AuthorizedTarget, requestFreshSelection = false): Promise<boolean> {
+      if (intent.planningGoal !== 'read_only') return false;
       const target = await live.current.inspect();
       const required = querySourceNames(intent.request.arguments, target.sheets.map(sheet => sheet.name));
       const selected = target.sheets.filter(sheet => target.selected.includes(sheet.id)).map(sheet => sheet.name);
       if (!required.length || !missingQuerySources(required, selected).length) return false;
-      const changed = requestCatalog && verifySourceCatalog(requestCatalog, target, required);
+      const freshSelectionBook = requestFreshSelection && live.current.freshSelection?.supports(intent) ? requestCatalog?.fileKey ?? target.fileKey : undefined;
+      if (freshSelectionBook && target.fileKey !== freshSelectionBook) throw new Error('原查询的文件已变化，未读取来源。');
+      const changed = !freshSelectionBook && requestCatalog && verifySourceCatalog(requestCatalog, target, required);
       if (changed) throw new Error(changed);
       const id = intent.turnId ?? crypto.randomUUID();
       expected.current.set(id, { ...target, sheets: target.sheets.map(sheet => ({ ...sheet })), selected: [...target.selected] });
-      live.current.capture?.(id, target, required);
+      if (!freshSelectionBook) live.current.capture?.(id, target, required);
       setTasks(items => [...items.filter(task => task.id !== id), {
         id, conversationId: live.current.conversationId, originalPrompt,
-        intent: { ...intent, planningGoal: 'read_only' }, required, status: 'waiting'
+        intent: { ...intent, planningGoal: 'read_only' }, required, status: 'waiting', ...(freshSelectionBook ? { freshSelectionBook } : {})
       }]);
       return true;
     },
-    defer() { if (current && current.status !== 'running') patch(current.id, { status: 'deferred' }); },
+    defer() { if (current && current.status !== 'running') { live.current.freshSelection?.dispose(); patch(current.id, { status: 'deferred' }); } },
     show() { if (current && current.status === 'deferred') patch(current.id, { status: 'waiting' }); },
     picker(): SourceScopePickerRequest | null {
       if (!current || current.status === 'running' || claimed.current.has(current.id)) return null;
       const task = current;
+      if (task.freshSelectionBook && live.current.freshSelection?.supports(task.intent)) {
+        try { live.current.freshSelection.open(task); }
+        catch (error) { patch(task.id, { status: 'blocked', error: error instanceof Error ? error.message : '无法建立本次只读选区确认。' }); return null; }
+        return {
+          required: task.required, mode: 'native-readonly-range', dispose: () => live.current.freshSelection?.dispose(),
+          async beforeCommit(target) {
+            if (task.conversationId !== live.current.conversationId) return '已切换对话，原查询保持暂停。';
+            const issue = await live.current.freshSelection!.capture(task, target);
+            if (issue) patch(task.id, { error: issue });
+            return issue;
+          },
+          committed(target) {
+            if (claimed.current.has(task.id) || task.conversationId !== live.current.conversationId || !live.current.freshSelection?.verify(task)) return;
+            claimed.current.add(task.id); patch(task.id, { status: 'running', error: undefined }); setQueued({ task, target });
+          }
+        };
+      }
       return {
         required: task.required,
         async beforeCommit(target) {

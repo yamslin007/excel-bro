@@ -26,7 +26,7 @@ import { getWpsApplication } from "./wpsHost";
 vi.mock("../../excel-addin/src/api", async (importOriginal) => {
   const actual = await importOriginal<typeof import("../../excel-addin/src/api")>();
   const discovery = await import("./wpsPendingDiscovery.testHost");
-  return { ...actual, listWorksheetCheckpoints: vi.fn(async () => []), ...discovery.pendingDiscoveryApiStubs(), understandMessage: vi.fn(async () => ({ kind: "needs_workbook_context", summary: "需要字段结构", provider: "model" })), listModels: vi.fn(), getModelSettings: vi.fn(), validatePlan: vi.fn() };
+  return { ...actual, ...discovery.pendingDiscoveryApiStubs(), listWorksheetCheckpoints: vi.fn(async () => []), understandMessage: vi.fn(async () => ({ kind: "needs_workbook_context", summary: "需要字段结构", provider: "model" })), listModels: vi.fn(), getModelSettings: vi.fn(), validatePlan: vi.fn() };
 });
 vi.mock("./wpsReadonlyAgent", () => ({ runWpsReadonlyTurn: vi.fn() }));
 vi.mock("./wpsHost", async (importOriginal) => {
@@ -234,7 +234,7 @@ function clarificationCard() {
 async function pendingClarification() {
   const { container } = await mount(panel());
   await until(() => container.querySelector<HTMLButtonElement>(".model-picker-trigger")?.title.includes("当前模型：第一个连接") ?? false, "应加载模型");
-  const composer = container.querySelector<HTMLTextAreaElement>(".composer textarea");
+  const composer = container.querySelector<HTMLTextAreaElement>(".composer-input-region textarea:not([readonly])");
   await type(composer, "帮我处理表格");
   await submit(composer);
   await until(() => Boolean(container.querySelector(".clarification-card, .composer-box .clarification-composer")), "应显示澄清卡");
@@ -373,7 +373,7 @@ describe("待答澄清：面板重载后任务仍然可继续", () => {
     expect(reopened.querySelector(".message-stream .task-resume-composer")).toBeNull();
     expect(reopened.querySelector(".message-stream .clarification-card button")).toBeNull();
     expect(reopened.querySelector(".composer-input-region .task-resume-composer")).not.toBeNull();
-    expect(reopened.querySelector(".composer textarea")).toBeNull();
+    expect(reopened.querySelector(".composer-input-region textarea:not([readonly])")).toBeNull();
     expect(reopened.querySelector('button[aria-label="发送"]')).toBeNull();
     expect(runTurnMock).toHaveBeenCalledTimes(1); // refresh only restores display
     // 三件事分开说：中断原因 / 已保留的信息 / 原表写入状态。
@@ -621,7 +621,7 @@ describe("待答澄清：面板重载后任务仍然可继续", () => {
     await click(recoveryButton(container, "重新分析"));
     await until(() => Boolean(container.querySelector(".composer-box .clarification-composer")), "回到原问题");
     expect(runTurnMock).not.toHaveBeenCalled();
-    await type(container.querySelector<HTMLTextAreaElement>(".composer textarea"), "只查询");
+    await type(container.querySelector<HTMLTextAreaElement>(".composer-input-region textarea:not([readonly])"), "只查询");
     await click(container.querySelector<HTMLButtonElement>('button[aria-label="发送回答"]'));
     await until(() => runTurnMock.mock.calls.length === 1, "回答后继续原任务");
     await until(
@@ -729,7 +729,7 @@ describe("重新授权不是澄清答案", () => {
     Object.defineProperty(app, "ActiveWorkbook", { get: () => ({
       ...book, Worksheets: { ...book.Worksheets, Item: (index: number) => ({ ...(book.Worksheets.Item(index) as object) }) }
     }) });
-    await type(container.querySelector<HTMLTextAreaElement>('.composer textarea'), "逐行映射，空白不写入");
+    await type(container.querySelector<HTMLTextAreaElement>('.composer-input-region textarea:not([readonly])'), "逐行映射，空白不写入");
     await click(container.querySelector<HTMLButtonElement>('button[aria-label="发送回答"]'));
     await until(() => Boolean(container.querySelector('.task-resume-composer')), "等待重新授权");
     expect(runTurnMock).toHaveBeenCalledTimes(1);
@@ -757,7 +757,7 @@ describe("重新授权不是澄清答案", () => {
     await until(() => runTurnMock.mock.calls.length === 2 && clarificationOptions(container).length > 0, "第二张澄清卡");
     expect(storedTaskResumes().at(-1)?.originalPrompt).toBe("帮我处理表格");
     expect(storedTaskResumes().at(-1)?.confirmations).toHaveLength(1);
-    await type(container.querySelector<HTMLTextAreaElement>('.composer textarea'), "空白保留原值");
+    await type(container.querySelector<HTMLTextAreaElement>('.composer-input-region textarea:not([readonly])'), "空白保留原值");
     await click(container.querySelector<HTMLButtonElement>('button[aria-label="发送回答"]'));
     await until(() => runTurnMock.mock.calls.length === 3, "第三轮");
     expect(storedTaskResumes().at(-1)?.confirmations).toHaveLength(2);
@@ -765,7 +765,7 @@ describe("重新授权不是澄清答案", () => {
     await click(recoveryButton(reopened, "确认此范围并继续"));
     await until(() => Boolean(reopened.querySelector(".composer-box .clarification-composer")), "原问题待答");
     expect(runTurnMock).toHaveBeenCalledTimes(3);
-    await type(reopened.querySelector<HTMLTextAreaElement>(".composer textarea"), "本题仅查询");
+    await type(reopened.querySelector<HTMLTextAreaElement>(".composer-input-region textarea:not([readonly])"), "本题仅查询");
     await click(reopened.querySelector<HTMLButtonElement>('button[aria-label="发送回答"]'));
     await until(() => runTurnMock.mock.calls.length === 4, "回答后继续");
     const prompt = runTurnMock.mock.calls[3][0].prompt;

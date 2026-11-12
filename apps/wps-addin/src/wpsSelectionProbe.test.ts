@@ -198,7 +198,7 @@ describe("selection log 按窗格实例分片", () => {
 });
 
 describe("WPS_SELECTION_PROBE_VERSION", () => {
-  it("版本已升级到 v3（接收对象与异常分类）", () => {
-    expect(WPS_SELECTION_PROBE_VERSION).toBe("selection-inputbox-20261109-v3");
+  it("版本已升级到 v4（持久逐次记录与读取前停点）", () => {
+    expect(WPS_SELECTION_PROBE_VERSION).toBe("selection-inputbox-20261110-v4");
   });
 });

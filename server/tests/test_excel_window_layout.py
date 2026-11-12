@@ -210,7 +210,7 @@ def test_measure_api_projects_only_widths_and_rejects_sensitive_payload(monkeypa
     response=client().post('/api/office/review-layout/measure',json=REQUEST.model_dump())
     assert response.status_code==200 and response.json()=={'clientWidthCssPx':1200.0, 'workAreaWidthCssPx':1600.0}
     for extra in ('plan','values','fullPath','hwnd'):
-        rejected=client().post('/api/office/review-layout/measure',json={**REQUEST.model_dump(),extra:'LOCAL_PRIVATE_SENTINEL'})
+        rejected=client().post('/api/office/review-layout/measure',json={**REQUEST.model_dump(exclude_none=True),extra:'LOCAL_PRIVATE_SENTINEL'})
         assert rejected.status_code==422
 
 
@@ -480,7 +480,7 @@ def test_real_http_body_token_only_response_and_no_persistence(monkeypatch):
 def test_api_rejects_extra_payload_before_any_native_call(monkeypatch, extra):
     service, backend, _ = setup()
     monkeypatch.setattr(main, 'excel_window_layout', service)
-    response = client().post('/api/office/review-layout/prepare', json={**REQUEST.model_dump(), extra:'LOCAL_PRIVATE_SENTINEL'})
+    response = client().post('/api/office/review-layout/prepare', json={**REQUEST.model_dump(exclude_none=True), extra:'LOCAL_PRIVATE_SENTINEL'})
     assert response.status_code == 422 and not service._tickets and not backend.moves
 
 
@@ -792,12 +792,12 @@ def test_close_reverifies_identity_immediately_before_posting():
 
 
 def test_close_request_shape_forbids_extra_fields_and_requires_this_session_nonce():
-    assert ExcelReviewCopyCloseRequest(**{**REQUEST.model_dump(), "closeVersion": 4}).copySheetName == NONCE
+    assert ExcelReviewCopyCloseRequest(**{**REQUEST.model_dump(exclude_none=True), "closeVersion": 4}).copySheetName == NONCE
     for bad in ({'copySheetName': 'Workbook5'}, {'copySheetName': 'EB_' + 'G' * 20}, {'copySheetName': 'EB_' + 'a' * 19}):
         with pytest.raises(Exception):
-            ExcelReviewCopyCloseRequest(**{**{**REQUEST.model_dump(), "closeVersion": 4}, **bad})
+            ExcelReviewCopyCloseRequest(**{**{**REQUEST.model_dump(exclude_none=True), "closeVersion": 4}, **bad})
     with pytest.raises(Exception):
-        ExcelReviewCopyCloseRequest(**{**{**REQUEST.model_dump(), "closeVersion": 4}, 'hwnd': 12345})
+        ExcelReviewCopyCloseRequest(**{**{**REQUEST.model_dump(exclude_none=True), "closeVersion": 4}, 'hwnd': 12345})
 
 
 def test_same_named_workbook_or_switched_active_window_never_mis_closes():
@@ -814,22 +814,22 @@ def test_close_api_projects_only_close_fields_and_rejects_sensitive_payload(monk
     service, backend, _ = setup()
     monkeypatch.setattr(main, 'excel_window_layout', service)
     backend.add_copy()
-    response = client().post('/api/office/review-layout/close', json={**REQUEST.model_dump(), "closeVersion": 4})
+    response = client().post('/api/office/review-layout/close', json={**REQUEST.model_dump(exclude_none=True), "closeVersion": 4})
     assert response.status_code == 200
     body = response.json()
     # Nothing about the original's write state may travel in this response.
     assert set(body) == {'status', 'layoutVersion', 'copyClosed', 'recoveryCopyPath'} and body == {'status':'closed', 'layoutVersion':4, 'copyClosed':True, 'recoveryCopyPath': "E:/recovery/review-copy.xlsx"}
     assert 'written' not in response.text and 'E:/Original.xlsx' not in response.text
     for extra in ('plan', 'values', 'fullPath', 'hwnd', 'script'):
-        rejected = client().post('/api/office/review-layout/close', json={**{**REQUEST.model_dump(), "closeVersion": 4}, extra:'LOCAL_PRIVATE_SENTINEL'})
+        rejected = client().post('/api/office/review-layout/close', json={**{**REQUEST.model_dump(exclude_none=True), "closeVersion": 4}, extra:'LOCAL_PRIVATE_SENTINEL'})
         assert rejected.status_code == 422
-    assert client(origin='http://localhost:3889').post('/api/office/review-layout/close', json={**REQUEST.model_dump(), "closeVersion": 4}).status_code == 403
+    assert client(origin='http://localhost:3889').post('/api/office/review-layout/close', json={**REQUEST.model_dump(exclude_none=True), "closeVersion": 4}).status_code == 403
 
 
 def test_close_api_transport_failure_degrades_to_failed_never_to_a_write_result(monkeypatch):
     monkeypatch.setattr(main, 'excel_window_layout', SimpleNamespace(
         close_copy=lambda *a: (_ for _ in ()).throw(RuntimeError('SECRET_PATH_AND_CELL_VALUE'))))
-    response = client().post('/api/office/review-layout/close', json={**REQUEST.model_dump(), "closeVersion": 4})
+    response = client().post('/api/office/review-layout/close', json={**REQUEST.model_dump(exclude_none=True), "closeVersion": 4})
     assert response.status_code == 200
     assert response.json() == {'status':'failed', 'layoutVersion':4, 'copyClosed':False, 'recoveryCopyPath': None}
     assert 'SECRET_PATH_AND_CELL_VALUE' not in response.text
@@ -847,6 +847,22 @@ def test_suspend_keeps_copy_and_resume_reuses_existing_window():
     assert native.close_posted == []
 
 
+@pytest.mark.parametrize('original_tab,copy_tab', [('OtherTarget', 'Ledger'), ('Ledger', 'OtherTarget'), ('OtherTarget', 'ThirdTarget')])
+def test_suspend_owned_v2_copy_uses_workbook_identity_not_active_tabs(original_tab, copy_tab):
+    native = FakeWindows()
+    request = REQUEST.model_copy(update={'copyIdentityVersion': 2})
+    native.windows[SOURCE] = WindowInfo(SOURCE, request.workbookPathHash,
+        hashlib.sha256(original_tab.encode()).hexdigest(), original_tab, False)
+    native.windows[COPY] = WindowInfo(COPY, '', hashlib.sha256(copy_tab.encode()).hexdigest(), copy_tab, True, NONCE)
+    before = dict(native.windows)
+    layout = ExcelWindowLayout(native)
+    assert layout.view_copy(request, 'suspend') == {'status': 'suspended', 'copyRetained': True}
+    assert native.windows == before
+    assert native.moves == [('suspend', SOURCE, COPY)]
+    assert native.close_posted == []
+    assert not layout._tickets
+
+
 def test_hidden_copy_identity_keeps_original_sheet_label_through_full_lifecycle():
     native = FakeWindows()
     request = REQUEST.model_copy(update={'copyIdentityVersion': 2})
@@ -857,7 +873,7 @@ def test_hidden_copy_identity_keeps_original_sheet_label_through_full_lifecycle(
     assert layout.view_copy(request, 'suspend')['copyRetained'] is True
     assert layout.view_copy(request, 'resume').status == 'arranged'
     assert native.windows[COPY].sheet_name == native.windows[SOURCE].sheet_name == 'Ledger'
-    result = layout.close_copy(ExcelReviewCopyCloseRequest(**request.model_dump(), closeVersion=4))
+    result = layout.close_copy(ExcelReviewCopyCloseRequest(**request.model_dump(exclude_none=True), closeVersion=4))
     assert result.status == 'closed'
     assert closed_handles(native) == [COPY]
     assert SOURCE in native.windows
@@ -895,27 +911,73 @@ def test_legacy_copy_promotion_only_changes_label_and_hidden_constant():
     assert sheet.Name == NONCE
 
 
-@pytest.mark.parametrize('problem', ['missing', 'wrong_id', 'wrong_sheet', 'saved', 'duplicate'])
+@pytest.mark.parametrize('problem', ['missing', 'wrong_id', 'saved', 'duplicate'])
 def test_hidden_copy_identity_never_trusts_a_visible_sheet_name_alone(problem):
     native = FakeWindows()
     request = REQUEST.model_copy(update={'copyIdentityVersion': 2})
     nonce = '' if problem == 'missing' else 'EB_' + 'b' * 20 if problem == 'wrong_id' else NONCE
-    sheet_hash = hashlib.sha256(b'Other').hexdigest() if problem == 'wrong_sheet' else HASH
-    native.windows[COPY] = WindowInfo(COPY, 'saved-path' if problem == 'saved' else '', sheet_hash, 'Ledger', problem != 'saved', nonce)
+    native.windows[COPY] = WindowInfo(COPY, 'saved-path' if problem == 'saved' else '', HASH, 'Ledger', problem != 'saved', nonce)
     if problem == 'duplicate':
         native.windows[OTHER] = WindowInfo(OTHER, '', HASH, 'Ledger', True, NONCE)
     layout = ExcelWindowLayout(native)
     with pytest.raises(WindowLayoutError):
         layout.view_copy(request, 'suspend')
-    result = layout.close_copy(ExcelReviewCopyCloseRequest(**request.model_dump(), closeVersion=4))
-    if problem == 'wrong_sheet':
-        # Viewing remains tab-specific; closing uses the verified workbook nonce.
-        assert result.status == 'closed'
-        assert closed_handles(native) == [COPY]
-    else:
-        assert result.status in {'identity_lost', 'user_saved', 'ambiguous'}
-        assert native.close_posted == []
+    result = layout.close_copy(ExcelReviewCopyCloseRequest(**request.model_dump(exclude_none=True), closeVersion=4))
+    assert result.status in {'identity_lost', 'user_saved', 'ambiguous'}
+    assert native.close_posted == []
     assert native.moves == []
+
+
+def test_resume_still_requires_selected_snapshot_tab_before_positioning():
+    native = FakeWindows()
+    request = REQUEST.model_copy(update={'copyIdentityVersion': 2})
+    native.windows[COPY] = WindowInfo(COPY, '', hashlib.sha256(b'Other').hexdigest(), 'Other', True, NONCE)
+    layout = ExcelWindowLayout(native)
+    with pytest.raises(WindowLayoutError):
+        layout.view_copy(request, 'resume')
+    assert native.moves == [] and native.close_posted == []
+
+
+@pytest.mark.parametrize('problem', ['wrong_original', 'duplicate_original', 'changed_original', 'changed_copy', 'legacy_name_only'])
+def test_v2_suspend_rejects_unverified_workbooks_without_window_or_cell_mutations(problem):
+    native = FakeWindows()
+    request = REQUEST.model_copy(update={'copyIdentityVersion': 2})
+    native.windows[COPY] = WindowInfo(COPY, '', HASH, 'Ledger', True, NONCE)
+    if problem == 'wrong_original':
+        native.windows[SOURCE] = WindowInfo(SOURCE, path_hash('E:/Other.xlsx'), HASH, 'Ledger', False)
+    elif problem == 'duplicate_original':
+        native.windows[OTHER] = native.windows[SOURCE].__class__(OTHER, request.workbookPathHash, HASH, 'Ledger', False)
+    elif problem == 'legacy_name_only':
+        native.windows[COPY] = WindowInfo(COPY, '', '', NONCE, True)
+    else:
+        key = SOURCE if problem == 'changed_original' else COPY
+        calls = []
+        def inspect(seen):
+            if seen == key:
+                calls.append(seen)
+                if len(calls) == 2:
+                    native.windows[key] = WindowInfo(key, path_hash('E:/Replaced.xlsx'), HASH, 'Ledger', False)
+        native.inspect = inspect
+    with pytest.raises(WindowLayoutError):
+        ExcelWindowLayout(native).view_copy(request, 'suspend')
+    assert native.moves == [] and native.close_posted == []
+
+
+def test_v2_exit_reentry_and_whole_copy_cleanup_keep_the_same_owned_copy():
+    native = FakeWindows()
+    request = REQUEST.model_copy(update={'copyIdentityVersion': 2})
+    native.windows[SOURCE] = WindowInfo(SOURCE, request.workbookPathHash, hashlib.sha256(b'Target3').hexdigest(), 'Target3', False)
+    native.windows[COPY] = WindowInfo(COPY, '', HASH, 'Ledger', True, NONCE)
+    layout = ExcelWindowLayout(native)
+    assert layout.view_copy(request, 'suspend')['copyRetained']
+    # The existing adapter selects the requested original/snapshot tab for reentry.
+    native.windows[SOURCE] = WindowInfo(SOURCE, request.workbookPathHash, HASH, 'Ledger', False)
+    assert layout.select_copy_sheet(request) == {'status': 'selected'}
+    assert layout.view_copy(request, 'resume').status == 'arranged'
+    assert set(native.windows) == {SOURCE, COPY}
+    assert layout.close_copy(request).copyClosed
+    assert closed_handles(native) == [COPY]
+    assert SOURCE in native.windows
 
 
 def test_native_hidden_marker_is_a_hidden_constant_and_rechecked_before_close():
@@ -960,7 +1022,7 @@ def test_retained_copy_endpoints_keep_origin_and_payload_guards(monkeypatch, act
     assert response.status_code == 200
     assert native.close_posted == []
     assert client(origin='http://localhost:3889').post(f'/api/office/review-layout/{action}', json=REQUEST.model_dump()).status_code == 403
-    assert client().post(f'/api/office/review-layout/{action}', json={**REQUEST.model_dump(), 'script': 'forbidden'}).status_code == 422
+    assert client().post(f'/api/office/review-layout/{action}', json={**REQUEST.model_dump(exclude_none=True), 'script': 'forbidden'}).status_code == 422
 
 
 def test_close_owned_multi_sheet_copy_ignores_both_active_tabs():
@@ -999,3 +1061,67 @@ def test_close_restores_verified_original_window_before_copy_close_without_tab_n
     assert result.status == "closed"
     assert calls == [(SOURCE, COPY)]
     assert native.windows[SOURCE].sheet_name == "Ledger"
+
+
+@pytest.mark.parametrize('dpi', [96, 144, 192])
+@pytest.mark.parametrize('show', [1, 3])
+@pytest.mark.parametrize('readback', ['correct', 'offset', 'show_changed'])
+def test_suspend_restores_placement_in_capture_dpi_context_and_preserves_coordinates(monkeypatch, dpi, show, readback):
+    import ctypes
+    from unittest.mock import Mock
+    backend = WindowsExcelWindows.__new__(WindowsExcelWindows)
+    source = WindowInfo(SOURCE, REQUEST.workbookPathHash, HASH, 'Ledger', False)
+    copy = WindowInfo(COPY, '', HASH, 'Ledger', True, NONCE)
+    backend.describe = lambda key: {SOURCE: source, COPY: copy}.get(key)
+    # Includes a negative monitor origin and a top/left taskbar workspace offset.
+    baseline = (0, show, (-1, -1), (-1, -1), (-1700, 80, -200, 1000))
+    backend._review_placements = {(SOURCE, COPY): baseline}
+    thread = {'context': 123, 'placement': (0, 1, (-1,-1), (-1,-1), (0,0,500,900))}
+    def context(value):
+        previous = thread['context']
+        thread['context'] = ctypes.c_ssize_t(value.value).value if hasattr(value, 'value') else value
+        return previous
+    def restore(hwnd, placement):
+        assert thread['context'] == -4, 'capture was per-monitor aware; restoration must use the same coordinates'
+        assert hwnd == SOURCE.hwnd and placement == baseline
+        thread['placement'] = placement
+    def observed(hwnd):
+        actual = thread['placement']
+        if readback == 'offset':
+            return (*actual[:4], (-1700, 280, -200, 1200))
+        if readback == 'show_changed':
+            return (actual[0], 3 if show == 1 else 1, *actual[2:])
+        return actual
+    backend.con = SimpleNamespace(SW_MINIMIZE=6, SW_MAXIMIZE=3)
+    backend.gui = SimpleNamespace(ShowWindow=Mock(), SetWindowPlacement=Mock(side_effect=restore),
+        GetWindowPlacement=Mock(side_effect=observed), IsIconic=Mock(return_value=True))
+    setter = Mock(side_effect=context)
+    monkeypatch.setattr(ctypes, 'WinDLL', lambda *a, **k: SimpleNamespace(SetThreadDpiAwarenessContext=setter,
+        GetDpiForWindow=Mock(return_value=dpi)), raising=False)
+    if readback == 'correct':
+        backend.suspend_pair(source, copy)
+    else:
+        with pytest.raises(WindowLayoutError) as error:
+            backend.suspend_pair(source, copy)
+        assert error.value.code == 'LAYOUT_POSITION_UNVERIFIED'
+    assert thread['context'] == 123
+    backend.gui.SetWindowPlacement.assert_called_once_with(SOURCE.hwnd, baseline)
+    backend.gui.GetWindowPlacement.assert_called_with(SOURCE.hwnd)
+    backend.gui.ShowWindow.assert_called_once_with(COPY.hwnd, 6)
+
+
+def test_suspend_missing_dpi_context_has_no_window_mutations(monkeypatch):
+    import ctypes
+    from unittest.mock import Mock
+    backend = WindowsExcelWindows.__new__(WindowsExcelWindows)
+    source = WindowInfo(SOURCE, REQUEST.workbookPathHash, HASH, 'Ledger', False)
+    copy = WindowInfo(COPY, '', HASH, 'Ledger', True, NONCE)
+    backend.describe = lambda key: {SOURCE: source, COPY: copy}.get(key)
+    backend.con = SimpleNamespace(SW_MINIMIZE=6, SW_MAXIMIZE=3)
+    backend.gui = SimpleNamespace(ShowWindow=Mock(), SetWindowPlacement=Mock(), IsIconic=Mock(return_value=True))
+    monkeypatch.setattr(ctypes, 'WinDLL', lambda *a, **k: SimpleNamespace(SetThreadDpiAwarenessContext=Mock(return_value=None)), raising=False)
+    with pytest.raises(WindowLayoutError) as error:
+        backend.suspend_pair(source, copy)
+    assert error.value.code == 'LAYOUT_DPI_UNAVAILABLE'
+    backend.gui.ShowWindow.assert_not_called()
+    backend.gui.SetWindowPlacement.assert_not_called()

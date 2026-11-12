@@ -1,7 +1,7 @@
 import { act, type ReactElement } from "react";
 import { createRoot } from "react-dom/client";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import { listModels, validatePlan } from "../../excel-addin/src/api";
+import { listModels, validatePlan, sendExecutionReview } from "../../excel-addin/src/api";
 import WpsAgentPanel from "./WpsAgentPanel";
 import { runWpsReadonlyTurn } from "./wpsReadonlyAgent";
 import { getWpsApplication } from "./wpsHost";
@@ -401,9 +401,10 @@ function installFormatHost() {
   let copyCreated = false;
 
   const sheetCache = new Map<string, WpsWorksheet>();
+  let sheetIdentitySequence = 0;
   function buildSheet(name: string, sheetState: CellState[][]): WpsWorksheet {
     return {
-      Name: name,
+      Name: name, SId: `format-sheet-${++sheetIdentitySequence}`,
       ProtectContents: false,
       Range: (address: unknown) => makeRange(sheetState, parseA1(String(address)))
     };
@@ -614,4 +615,20 @@ describe("WPS 面板 · 格式动作点击链路（真实面板 + 真实审阅/�
     // 只关本次副本。
     expect(host.copyClosed()).toBe(true);
   });
+  it.each(['确认全部变更','放弃全部变更'] as const)('registered WPS %s keeps missing-ledger retry instead of pretending session-only', async button => {
+    const host=installFormatHost();
+    vi.mocked(sendExecutionReview).mockRejectedValue(new Error('execution not found'));
+    const container=await mountPreview(boldPlan,'把 A2:B3 加粗');
+    await click(findButton(container,button));
+    await until(()=>findButton(container,'重试记录结果')!==null,'durable decision must remain pending');
+    expect(sendExecutionReview).toHaveBeenCalledTimes(1);
+    expect(textOf(container)).toContain('execution not found');
+    expect(host.cell(2,1).bold).toBe(button==='确认全部变更');
+    vi.mocked(sendExecutionReview).mockResolvedValue(undefined);
+    await click(findButton(container,'重试记录结果'));
+    await until(()=>findButton(container,'重试记录结果')===null,'retry should settle only the durable decision');
+    expect(sendExecutionReview).toHaveBeenCalledTimes(2);
+    expect(host.cell(2,1).bold).toBe(button==='确认全部变更');
+  });
+
 });

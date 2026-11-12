@@ -1,4 +1,5 @@
 import type { ComposerPrimaryAction } from "@excel-bro/core/composerPrimaryAction";
+import type { ReviewTargetConflict } from "@excel-bro/core/resultReview";
 import "./taskExecutionNotice.css";
 
 /**
@@ -20,8 +21,11 @@ import "./taskExecutionNotice.css";
  * 换句话说：**状态留在这里，动作全在右下角。**
  */
 /** Parent registration and rendering must use the same visible-text criterion. */
-export function taskExecutionNoticeText(action: ComposerPrimaryAction, reviewing = false): string | null {
-  if (reviewing) return '等待审阅结果';
+export function taskExecutionNoticeText(action: ComposerPrimaryAction, reviewing = false, reviewConflict?: ReviewTargetConflict | null): string | null {
+  // This conflict belongs to the same ResultReview snapshot as `reviewing`.
+  // Its execution-bound decision already explains the wait. Independent running/
+  // paused task notices below remain visible; do not deduplicate by rendered text.
+  if (reviewing && !reviewConflict) return '等待审阅结果';
   return action.kind === 'pausing' ? '正在停止当前处理…'
     : action.kind === 'pause' && action.disabled ? action.reason || null
     : action.kind === 'continue' ? '已暂停，可从右下角继续' : null;
@@ -29,15 +33,17 @@ export function taskExecutionNoticeText(action: ComposerPrimaryAction, reviewing
 
 export function TaskExecutionNotice({
   action,
-  reviewing
+  reviewing,
+  reviewConflict
 }: {
   action: ComposerPrimaryAction;
   reviewing?: boolean;
+  reviewConflict?: ReviewTargetConflict | null;
 }) {
-  const text = taskExecutionNoticeText(action, reviewing);
+  const text = taskExecutionNoticeText(action, reviewing, reviewConflict);
   if (!text) return null;
   return (
-    <p className="task-execution-notice" role="status" data-notice={reviewing ? "reviewing" : action.kind}>
+    <p className="task-execution-notice" role="status" data-notice={reviewing && !reviewConflict ? "reviewing" : action.kind}>
       {text}
     </p>
   );
