@@ -14,7 +14,7 @@ import zipfile
 from datetime import datetime, timezone
 from pathlib import Path
 
-ROOTS = {"apps", "packages", "server", "config", "scripts", "docs", "packaging", ".github"}
+ROOTS = {"apps", "packages", "server", "config", "scripts", "docs", "packaging", "native", ".github"}
 ROOT_FILES = {"AGENTS.md", "README.md", "package.json", "package-lock.json", ".gitignore",
               ".gitattributes", ".eslintrc.cjs", "pyproject.toml", "requirements.txt",
               "tsconfig.json", "eslint.config.js", ".eslintrc.json"}

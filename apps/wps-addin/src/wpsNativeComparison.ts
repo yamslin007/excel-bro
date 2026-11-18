@@ -45,6 +45,7 @@ export type WpsNativeComparison = {
   wholeCopyEvidence?: string;
   snapshotNotice?: string;
   snapshotScope?: string;
+  comparisonLayoutHelp?: string;
   original: WpsWorkbook;
   copy: WpsWorkbook;
   copyIdentity: WpsComparisonWorkbookIdentity;
@@ -939,6 +940,21 @@ export function suspendWpsComparison(application: WpsApplication, staged: WpsNat
   return window.Visible === false ? null : '宿主未隐藏副本，副本继续保留。';
 }
 
+/** UI-only claim. No range getters, cell changes, save, activation or close. */
+export function wpsComparisonStripWindows(application: WpsApplication, staged: WpsNativeComparison) {
+  if (copyOwnershipVerdict(staged.copy, staged.copyIdentity) || !application.Workbooks ||
+      staged.original.Windows?.Count !== 1 || staged.copy.Windows?.Count !== 1)
+    throw new Error('原生对比条无法核实唯一的原簿和副本窗口。');
+  const originalIdentity = {name: staged.plan.authorization.workbookName,
+    fullName: staged.plan.authorization.workbookFullName, path: staged.plan.authorization.workbookPath};
+  const books = Array.from({length: application.Workbooks.Count}, (_, i) => application.Workbooks!.Item(i + 1));
+  if (!sameWorkbookIdentity(comparisonWorkbookIdentity(staged.original), originalIdentity) ||
+      books.filter(book => sameWorkbookIdentity(comparisonWorkbookIdentity(book), originalIdentity)).length !== 1 ||
+      books.filter(book => sameWorkbookIdentity(comparisonWorkbookIdentity(book), staged.copyIdentity)).length !== 1)
+    throw new Error('原生对比条的窗口归属已变化。');
+  return {before: staged.copy.Windows.Item(1), after: staged.original.Windows.Item(1)};
+}
+
 export function activateWpsBeforeComparison(application: WpsApplication, staged: WpsNativeComparison): void {
   if (staged.constructionIssue) throw new Error(staged.constructionIssue);
   if (staged.beforeSheets && staged.suspended === false) return;
@@ -976,7 +992,7 @@ export function switchWpsBeforeComparison(application: WpsApplication, staged: W
  * 只做两件宿主级操作，绝不写任何单元格：重新激活原表并再次
  * `Windows.CompareSideBySideWith(副本题注)`，若宿主提供 `ResetPositionsSideBySide`
  * 则先复位默认左右位置。WPS 的 `Window` 没有可写的宽度成员，**两表的窗口宽度由宿主决定，
- * 不由本加载项设置**；因此这里只承诺"已请求宿主重新并排"，不承诺 35/65。
+ * 不由本加载项设置**；因此这里只承诺"已请求宿主重新并排"，不承诺精确 50/50。
  *
  * 身份在调用前后各核一次；任何证据不足或宿主拒绝都返回 `unavailable`，绝不谎报已排列。
  */
@@ -1013,7 +1029,11 @@ export function rearrangeWpsComparison(
     if (application.Windows.CompareSideBySideWith(caption) !== true) return "unavailable";
     if (!identityHolds()) return "unavailable";
     // 同步滚动是独立能力：重新排列后尽力恢复，失败只影响联动，不影响排列结论。
-    try { if (application.Windows) application.Windows.SyncScrollingSideBySide = true; } catch { /* optional */ }
+    staged.comparisonLayoutHelp = '两侧已并排，WPS 未确认同步滚动。';
+    try {
+      application.Windows.SyncScrollingSideBySide = true;
+      if (application.Windows.SyncScrollingSideBySide === true) staged.comparisonLayoutHelp = undefined;
+    } catch { /* Keep the independent scroll status. */ }
     return "arranged";
   } catch {
     return "unavailable";

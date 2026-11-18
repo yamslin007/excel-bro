@@ -23,6 +23,72 @@ function read(plan: AnalysisPlan, snapshot=source()) {
   return {output,files,sheet,styles};
 }
 describe('compatibility OOXML projection', () => {
+  it('keeps exact saved automatic height instead of persisting the rounded host measurement', () => {
+    const snapshot = source(); snapshot.rowHeights = [17.75,30];
+    snapshot.layout = {standardHeight:13.5,standardWidth:9,standardColumns:[],standardRows:[false,false],
+      savedRows:[{height:17.65,customHeight:false,hidden:false},{height:30,customHeight:true,hidden:false}]};
+    const {sheet} = read(p([]),snapshot);
+    expect(sheet.querySelector('row[r="5"]')?.getAttribute('ht')).toBe('17.65');
+    expect(sheet.querySelector('row[r="5"]')?.hasAttribute('customHeight')).toBe(false);
+    expect(sheet.querySelector('row[r="6"]')?.getAttribute('customHeight')).toBe('1');
+    const resized = read(p([{type:'resizeRange',sheet:'Ledger',range:'B5',rowHeight:25}]),snapshot).sheet;
+    expect(resized.querySelector('row[r="5"]')?.getAttribute('ht')).toBe('25');
+    expect(resized.querySelector('row[r="5"]')?.getAttribute('customHeight')).toBe('1');
+  });
+  it('does not infer solid white from a color without a fill-pattern witness', () => {
+    const snapshot = source(); snapshot.properties[0][0] = {format:{fill:{color:'#FFFFFF'}}};
+    const {styles,sheet} = read(p([]),snapshot);
+    const index = Number(sheet.querySelector('c[r="B5"]')?.getAttribute('s'));
+    expect(styles.querySelector('cellXfs')!.children[index].getAttribute('fillId')).toBe('0');
+    snapshot.properties[0][0] = {format:{fill:{color:'#FFFFFF',pattern:'Solid'}}};
+    const explicit = read(p([]),snapshot);
+    const explicitIndex = Number(explicit.sheet.querySelector('c[r="B5"]')?.getAttribute('s'));
+    expect(explicit.styles.querySelector('cellXfs')!.children[explicitIndex].getAttribute('fillId')).not.toBe('0');
+  });
+  it('keeps the Normal font, measured column widths and inherited row heights on the before sheet', () => {
+    const snapshot = source();
+    snapshot.layout = {normalFont:{name:'Carlito',size:11,bold:false,italic:false}, standardHeight:13.5,
+      standardWidth:8.43, standardColumnPoints:54, standardColumns:[true,false,false], standardRows:[true,false]};
+    snapshot.columnWidths = [54,138,72];
+    snapshot.rowHeights = [13.5,14];
+    const files = readSeedEntries(buildBeforeReviewWorkbook([snapshot],p([]),20000,8388608,'EB_'+'d'.repeat(20),'Ledger').base64);
+    const parser = new DOMParser();
+    const sheet = parser.parseFromString(files['xl/worksheets/sheet1.xml'],'application/xml');
+    const styles = parser.parseFromString(files['xl/styles.xml'],'application/xml');
+    expect(styles.querySelector('fonts > font > name')?.getAttribute('val')).toBe('Carlito');
+    expect(sheet.querySelector('sheetFormatPr')?.getAttribute('defaultRowHeight')).toBe('13.5');
+    expect(sheet.querySelector('sheetFormatPr')?.getAttribute('defaultColWidth')).toBe('9');
+    expect(sheet.querySelector('col[min="2"]')).toBeNull();
+    expect(sheet.querySelector('col[min="3"]')?.getAttribute('width')).toBe('23');
+    expect(sheet.querySelector('col[min="4"]')?.getAttribute('width')).toBe('12');
+    expect(sheet.querySelector('row[r="5"]')?.hasAttribute('customHeight')).toBe(false);
+    expect(sheet.querySelector('row[r="6"]')?.getAttribute('ht')).toBe('14');
+    expect(sheet.querySelector('row[r="6"]')?.getAttribute('customHeight')).toBe('1');
+  });
+  it('distinguishes no fill from white and emits a shared edge once without erasing single or different edges', () => {
+    const snapshot = source();
+    const double = {style:'Double',color:'#336699'} as const;
+    const thin = {style:'Continuous',weight:'Thin',color:'#336699'} as const;
+    snapshot.properties = [
+      [{format:{fill:{pattern:'None',color:'#FFFFFF'},borders:{bottom:double}}}, {}, {format:{borders:{bottom:double}}}],
+      [{format:{fill:{pattern:'Solid',color:'#FFFFFF'},borders:{top:double}}}, {format:{borders:{top:thin}}}, {format:{borders:{top:thin}}}]
+    ];
+    const files = readSeedEntries(buildBeforeReviewWorkbook([snapshot],p([]),20000,8388608,'EB_'+'d'.repeat(20),'Ledger').base64);
+    const parser = new DOMParser();
+    const sheet = parser.parseFromString(files['xl/worksheets/sheet1.xml'],'application/xml');
+    const styles = parser.parseFromString(files['xl/styles.xml'],'application/xml');
+    function cellStyle(address: string, section: 'fills' | 'borders', id: 'fillId' | 'borderId') {
+      const index = Number(sheet.querySelector(`c[r="${address}"]`)!.getAttribute('s'));
+      const xf = styles.querySelector('cellXfs')!.children[index];
+      return styles.querySelector(section)!.children[Number(xf.getAttribute(id))];
+    }
+    expect(cellStyle('B5','fills','fillId').querySelector('patternFill')?.getAttribute('patternType')).toBe('none');
+    expect(cellStyle('B6','fills','fillId').querySelector('fgColor')?.getAttribute('rgb')).toBe('FFFFFFFF');
+    expect(cellStyle('B5','borders','borderId').querySelector('bottom')?.getAttribute('style')).toBe('double');
+    expect(cellStyle('B6','borders','borderId').querySelector('top')?.hasAttribute('style')).toBe(false);
+    for (const address of ['C6','D6'])
+      expect(cellStyle(address,'borders','borderId').querySelector('top')?.getAttribute('style')).toBe('thin');
+  });
   it('reconstructs an independently authored contextual XLSX with no live formulas or changed original content',()=>{
     const snapshot=golden.snapshot as SheetSnapshot;
     const result=buildBeforeReviewWorkbook([snapshot],p([]),20000,8388608,'EB_'+'c'.repeat(20),'上下文');

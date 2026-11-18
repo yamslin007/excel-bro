@@ -2,6 +2,9 @@ import type { WpsApplication, WpsRange, WpsWorkbook } from './wpsHost';
 import type { WpsPreparedPlan } from './wpsPlanExecutor';
 import { wpsReadWorkbook } from './wpsResultReviewTarget';
 import { reviewMarkStyleForPlan, REVIEW_MARK_COLORS } from '@excel-bro/core/reviewMarkStyle';
+import {createReviewMarkRecords, isReviewMarkFormula, type ReviewMarkRecord} from '@excel-bro/core/reviewMarkRecords';
+import {wpsWorkbookIdentity} from './wpsExecutionLedger';
+import {wpsStableSheetId} from './wpsTargetWorksheetIdentity';
 
 type BorderEdge = { Color?: number; LineStyle?: number; Weight?: unknown };
 type Rule = {
@@ -74,7 +77,7 @@ function deleteOwnedRules(rules: Rule[], formula: string): void {
   }
   for (const rule of rules) rule.Delete!();
 }
-export type WpsResultMarks = { workbook: WpsWorkbook; workbookFullName: string; formula: string; rules: Rule[]; ranges?: MarkRange[] };
+export type WpsResultMarks = { workbook: WpsWorkbook; workbookFullName: string; formula: string; executionId?: string; rules: Rule[]; ranges?: MarkRange[] };
 
 /**
  * 标记归属的**持久记录**（刷新/重载后用来认领遗留规则）。
@@ -83,36 +86,37 @@ export type WpsResultMarks = { workbook: WpsWorkbook; workbookFullName: string; 
  * `Formula1`（`=N("EB_REVIEW_<nonce>")=0`）。所以记录里存的是
  * **簿身份 + 表名 + 区域 + 这个公式**，不存任何单元格内容。
  *
- * 2026-10-25 起记录是**多条**：旧任务没清完就开新审阅时，两条必须并存、各自
- * 清理。旧版（`v: 1`）是单条、字段平铺，读的时候照样按同一条记录认领，
- * 下一次写回时升级成 `v: 2` 的列表 —— 旧记录一条都不丢。
+ * 每个随机公式使用独立键。旧记录继续可读，但缺少执行身份，不参与自动清理。
  */
 const STORAGE_KEY = 'excel-bro.wps.reviewMarks.v1';
 const STORAGE_VERSION = 2;
-type MarkRange = { sheet: string; range: string };
-type StoredRecord = { workbookFullName: string; formula: string; ranges: MarkRange[] };
-type StoredMarks = { v: typeof STORAGE_VERSION; records: readonly StoredRecord[] };
+type MarkRange = { sheet: string; range: string; sheetId?: string };
+export type StoredWpsReviewMark = ReviewMarkRecord & { workbookFullName: string; ready?: boolean; ranges: MarkRange[] };
 
 /**
  * 只接受**这四个字段**：簿身份、随机公式、表名、区域。
  *
  * 反过来说，任何业务单元格值（甚至多出来的字段）都不会被读进来，也不会被写出去。
  */
-function parseRecord(value: unknown): StoredRecord | null {
+function parseRecord(value: unknown): StoredWpsReviewMark | null {
   if (!value || typeof value !== 'object') return null;
-  const holder = value as { workbookFullName?: unknown; formula?: unknown; ranges?: unknown };
+  const holder = value as { workbookFullName?: unknown; formula?: unknown; ranges?: unknown; executionId?: unknown; ready?: unknown };
   if (typeof holder.workbookFullName !== 'string' || !holder.workbookFullName ||
-      typeof holder.formula !== 'string' || !holder.formula || !Array.isArray(holder.ranges)) return null;
+      typeof holder.formula !== 'string' || !isReviewMarkFormula(holder.formula) || !Array.isArray(holder.ranges)) return null;
   const ranges: MarkRange[] = [];
   for (const entry of holder.ranges) {
-    const item = entry as { sheet?: unknown; range?: unknown } | null;
+    const item = entry as { sheet?: unknown; range?: unknown; sheetId?: unknown } | null;
     if (!item || typeof item.sheet !== 'string' || typeof item.range !== 'string') return null;
-    ranges.push({ sheet: item.sheet, range: item.range });
+    ranges.push({ sheet: item.sheet, range: item.range,
+      ...(typeof item.sheetId === 'string' ? { sheetId: item.sheetId } : {}) });
   }
-  return { workbookFullName: holder.workbookFullName, formula: holder.formula, ranges };
+  return { workbookFullName: holder.workbookFullName, identity: wpsWorkbookIdentity(holder.workbookFullName) ?? holder.workbookFullName,
+    formula: holder.formula, ranges,
+    ...(typeof holder.executionId === 'string' ? {executionId: holder.executionId} : {}),
+    ...(typeof holder.ready === 'boolean' ? {ready: holder.ready} : {}) };
 }
 
-function readStored(): StoredRecord[] {
+function readStored(): StoredWpsReviewMark[] {
   try {
     const raw = globalThis.localStorage?.getItem(STORAGE_KEY);
     if (!raw) return [];
@@ -120,9 +124,9 @@ function readStored(): StoredRecord[] {
     if (!parsed || typeof parsed !== 'object') return [];
     const holder = parsed as { v?: unknown; records?: unknown };
     if (holder.v === STORAGE_VERSION && Array.isArray(holder.records)) {
-      return holder.records.map(parseRecord).filter((record): record is StoredRecord => record !== null);
+      return holder.records.map(parseRecord).filter((record): record is StoredWpsReviewMark => record !== null);
     }
-    // v1：单条、字段平铺。仍然认领，写回时升级成列表。
+    // v1：单条、字段平铺。
     if (holder.v === 1) {
       const single = parseRecord(parsed);
       return single ? [single] : [];
@@ -131,21 +135,19 @@ function readStored(): StoredRecord[] {
   } catch { return []; }
 }
 
-function writeStored(records: readonly StoredRecord[]): void {
+export const wpsReviewMarkRecords = createReviewMarkRecords<StoredWpsReviewMark>('wps', parseRecord, () =>
+  readStored().map(({executionId, ...legacy}) => legacy)
+);
+
+function removeRecord(record: ReviewMarkRecord): void {
+  wpsReviewMarkRecords.remove(record);
   try {
-    if (records.length === 0) { globalThis.localStorage?.removeItem(STORAGE_KEY); return; }
-    globalThis.localStorage?.setItem(STORAGE_KEY, JSON.stringify({ v: STORAGE_VERSION, records } satisfies StoredMarks));
-  } catch { /* 存不下不影响本次标记；只是重载后需要用户自己看图清理。 */ }
-}
-
-/** 只登记/更新**同一个公式**那一条；别的任务、别的簿的记录原样保留。 */
-function upsertRecord(record: StoredRecord): void {
-  writeStored([...readStored().filter((item) => item.formula !== record.formula), record]);
-}
-
-/** 只删**这一个公式**那一条；清不掉的那些由调用方重新写回。 */
-function removeRecord(formula: string): void {
-  writeStored(readStored().filter((item) => item.formula !== formula));
+    const legacy = readStored();
+    const remaining = legacy.filter(row => row.formula !== record.formula || row.identity !== record.identity);
+    if (remaining.length === legacy.length) return;
+    if (remaining.length) localStorage.setItem(STORAGE_KEY, JSON.stringify({v: STORAGE_VERSION, records: remaining}));
+    else localStorage.removeItem(STORAGE_KEY);
+  } catch { /* optional storage */ }
 }
 
 /**
@@ -265,36 +267,44 @@ function clearOneCopyRange(
 export function markWpsResult(
   application: WpsApplication,
   plan: WpsPreparedPlan,
-  onFormula?: (formula: string) => void
+  onFormula?: (formula: string) => void,
+  executionId?: string
 ): WpsResultMarks {
   // 标记永远打在**原表**上：副本获得焦点不代表目标是副本。
   const workbook = wpsReadWorkbook(application);
   if (!workbook || String(workbook.FullName ?? '') !== plan.authorization.workbookFullName) throw new Error('标记目标工作簿已变化。');
   const formula = `=N("EB_REVIEW_${crypto.randomUUID().replace(/-/g, '')}")=0`;
   onFormula?.(formula);
-  const marks: WpsResultMarks = { workbook, workbookFullName: plan.authorization.workbookFullName, formula, rules: [] };
+  const marks: WpsResultMarks = { workbook, workbookFullName: plan.authorization.workbookFullName, formula, executionId, rules: [] };
+  const record = {identity: wpsWorkbookIdentity(marks.workbookFullName) ?? marks.workbookFullName,
+    workbookFullName: marks.workbookFullName, formula, executionId};
   // 按整份计划的重叠关系，一次算清每个区域该用哪种标记（不是逐个动作判）。
   // WPS 侧动作字段叫 `sheetName`，映射成共享判据要的 `sheet`（两端读同一份函数）。
   const styleByRange = reviewMarkStyleForPlan(
     plan.actions.map(action => ({ type: action.type, sheet: action.sheetName, range: action.range }))
   );
-  const ranges = new Map<string, Conditions>();
+  const ranges = new Map<string, { conditions: Conditions; sheetId?: string }>();
   // Check availability for every target before adding the first rule.
   for (const action of plan.actions) {
     if (styleByRange.get(`${action.sheetName}\u0000${action.range}`) === 'none') continue;
-    const range = workbook.Worksheets.Item(action.sheetName).Range?.(action.range) as unknown as { FormatConditions?: Conditions };
+    const sheet = workbook.Worksheets.Item(action.sheetName);
+    const range = sheet.Range?.(action.range) as unknown as { FormatConditions?: Conditions };
     if (typeof range?.FormatConditions?.Add !== 'function') throw new Error('当前 WPS 不提供独立审阅标记接口，业务格式未被覆盖。');
-    ranges.set(JSON.stringify([action.sheetName, action.range]), range.FormatConditions);
+    let sheetId: string | undefined;
+    if (executionId) {
+      try { sheetId = wpsStableSheetId(sheet.SId) ?? undefined; } catch { /* Only the live rule can be cleaned. */ }
+    }
+    ranges.set(JSON.stringify([action.sheetName, action.range]), { conditions: range.FormatConditions, sheetId });
   }
-  const tracked: Array<{ sheet: string; range: string }> = [];
+  const tracked: MarkRange[] = [];
   marks.ranges = tracked;
   const handles = new Map<string, Rule>();
   try {
-    for (const [key, conditions] of ranges.entries()) {
+    for (const [key, { conditions, sheetId }] of ranges.entries()) {
       const [sheet, range] = JSON.parse(key) as [string, string];
-      tracked.push({ sheet, range });
+      tracked.push({ sheet, range, ...(sheetId ? { sheetId } : {}) });
       // Persist before Add: the host may create a rule and then return null or throw.
-      upsertRecord({ workbookFullName: marks.workbookFullName, formula, ranges: tracked });
+      wpsReviewMarkRecords.save({...record, ranges: tracked, ready: false});
       let rule = conditions.Add(2, undefined, formula); // xlExpression; never retry Add
       if (!rule) {
         const matches = ownedRules(conditions, formula);
@@ -329,6 +339,7 @@ export function markWpsResult(
         rule.Interior.Color = parseColor(REVIEW_MARK_COLORS.fill);
       }
     }
+    if (tracked.length) wpsReviewMarkRecords.save({...record, ranges: tracked, ready: true});
     return marks;
   } catch (reason) {
     const remaining: typeof tracked = [];
@@ -340,16 +351,16 @@ export function markWpsResult(
         const handle = handles.get(key);
         // A verified Add handle is sufficient even on older hosts without Item.
         // Otherwise enumerate the exact nonce, including Add-then-throw side effects.
-        deleteOwnedRules(handle ? [handle] : ownedRules(ranges.get(key), formula), formula);
+        deleteOwnedRules(handle ? [handle] : ownedRules(ranges.get(key)?.conditions, formula), formula);
       } catch { remaining.push(entry); }
     }
     if (remaining.length > 0) {
       // 只写回**本次**这一条（区域收窄到真正没清掉的那些），别的任务/别的簿的记录不动。
-      upsertRecord({ workbookFullName: marks.workbookFullName, formula, ranges: remaining });
+      wpsReviewMarkRecords.save({...record, ranges: remaining, ready: true});
       throw new Error(`${reason instanceof Error ? reason.message : '标记创建失败'}；${remaining.length} 处标记状态待核对、暂未移除，可在下次打开时重试清理。`);
     }
     // 本次的规则已经全部清掉（或根本没建出来）：只撤掉本次的归属记录。
-    removeRecord(formula);
+    removeRecord(record);
     throw reason;
   }
 }
@@ -362,7 +373,7 @@ export function clearWpsResultMarks(application: WpsApplication, marks: WpsResul
   if (!marks.workbookFullName || String(wpsReadWorkbook(application)?.FullName ?? '') !== marks.workbookFullName ||
       String(marks.workbook.FullName ?? '') !== marks.workbookFullName) throw new Error('请返回本次执行的工作簿，再移除标记。');
   deleteOwnedRules(marks.rules, marks.formula);
-  const ranges = marks.ranges ?? readStored().find(record => record.formula === marks.formula && record.workbookFullName === marks.workbookFullName)?.ranges ?? [];
+  const ranges = marks.ranges ?? wpsReviewMarkRecords.list().find(record => record.formula === marks.formula && record.workbookFullName === marks.workbookFullName)?.ranges ?? [];
   for (const entry of ranges) {
     const range = marks.workbook.Worksheets.Item(entry.sheet).Range?.(entry.range) as unknown as { FormatConditions?: RuleCollection };
     if (ownedRules(range?.FormatConditions, marks.formula).length)
@@ -370,53 +381,35 @@ export function clearWpsResultMarks(application: WpsApplication, marks: WpsResul
   }
 
   // 只撤掉本次的归属记录：同一本簿里别的任务（新旧两轮）的记录必须留着。
-  removeRecord(marks.formula);
+  removeRecord({identity:wpsWorkbookIdentity(marks.workbookFullName) ?? marks.workbookFullName, formula:marks.formula});
 }
 
-/**
- * 刷新/重载后处理上一次遗留的标记。
- *
- * 记录是**多条**（新旧两轮可能同时在等清理）。只按每条记录自己的 `Formula1`
- * （本次随机 nonce）认领：
- *  - 同一区域里 Formula1 不等于它的规则**一律不碰**（别的任务 / 用户自建）；
- *  - 只处理**当前这本簿**的记录；别的簿的记录原样保留（不串用、不顺手清）；
- *  - 某一条清不掉的区域留在**它自己**那条记录里，下次再试；绝不改成"按区域清空规则"。
- */
-export function recoverWpsResultMarks(application: WpsApplication): string | null {
-  const stored = readStored();
-  if (stored.length === 0) return null;
-  const active = wpsReadWorkbook(application);
-  const activeFullName = String(active?.FullName ?? '');
-  if (!active || !activeFullName) {
-    return '当前没有可读取的工作簿，未做任何改动；请在原工作簿中打开后再清理。';
+/** Clear only exact rules of a record whose terminal task was verified by the caller. */
+export function clearStoredWpsResultMarks(application: WpsApplication, record: StoredWpsReviewMark, isCurrent = () => true): void {
+  const workbook = wpsReadWorkbook(application);
+  const requireOwner = () => {
+    if (!isCurrent() || !workbook || wpsWorkbookIdentity(workbook.FullName) !== record.identity ||
+        wpsWorkbookIdentity(wpsReadWorkbook(application)?.FullName) !== record.identity)
+      throw new Error('标记目标工作簿已变化。');
+  };
+  requireOwner();
+  if (!isReviewMarkFormula(record.formula)) throw new Error('审阅标记归属公式无效。');
+  const matches = (entry: MarkRange) => {
+    requireOwner();
+    const sheet = workbook!.Worksheets.Item(entry.sheet);
+    if (entry.sheetId && wpsStableSheetId(sheet.SId) !== entry.sheetId) throw new Error('原工作表身份已变化。');
+    const range = sheet.Range?.(entry.range) as unknown as {FormatConditions?: RuleCollection};
+    const rules = ownedRules(range?.FormatConditions, record.formula);
+    if (rules.length > 1) throw new Error('审阅标记归属不唯一。');
+    return rules;
+  };
+  for (const entry of record.ranges) matches(entry);
+  for (const entry of record.ranges) {
+    const rules = matches(entry);
+    requireOwner();
+    deleteOwnedRules(rules, record.formula);
+    if (matches(entry).length) throw new Error('审阅标记尚未移除。');
   }
-  const mine = stored.filter((record) => record.workbookFullName === activeFullName);
-  if (mine.length === 0) {
-    return '上次审阅留下的标记属于另一本工作簿，未做任何改动；请回到那本工作簿后再清理。';
-  }
-  let removed = 0;
-  const survivors: StoredRecord[] = [];
-  for (const record of mine) {
-    const remaining: MarkRange[] = [];
-    for (const entry of record.ranges) {
-      try {
-        const holder = active.Worksheets.Item(entry.sheet).Range?.(entry.range) as unknown as {
-          FormatConditions?: { Count?: number; Item?(index: number): Rule };
-        };
-        const matches = ownedRules(holder?.FormatConditions, record.formula);
-        deleteOwnedRules(matches, record.formula);
-        if (ownedRules(holder?.FormatConditions, record.formula).length) throw new Error("审阅颜色标记尚未移除");
-        removed += matches.length;
-      } catch { remaining.push(entry); }
-    }
-    if (remaining.length > 0) survivors.push({ ...record, ranges: remaining });
-  }
-  writeStored([...stored.filter((record) => record.workbookFullName !== activeFullName), ...survivors]);
-  const pending = survivors.reduce((total, record) => total + record.ranges.length, 0);
-  if (pending === 0) {
-    return removed > 0 ? '已清理上次审阅遗留的标记。' : '上次审阅的标记已不存在，记录已清除。';
-  }
-  return removed > 0
-    ? `已清理上次审阅遗留的 ${removed} 处标记，另有 ${pending} 处未清理；可稍后重试。`
-    : `上次审阅遗留的 ${pending} 处标记未清理；可稍后重试。`;
+  requireOwner();
+  removeRecord(record);
 }

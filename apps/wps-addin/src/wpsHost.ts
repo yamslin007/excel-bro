@@ -173,6 +173,14 @@ export type WpsShowDialog = (
 ) => boolean | WpsWebDialog | undefined;
 
 export type WpsApplication = {
+  /** Optional native COM bridge. Absence is a capability failure, never a write fallback. */
+  COMAddIns?: {Item(progId: string): {Connect: boolean; Object?: {
+    ProtocolVersion: number;
+    FactoryReady: boolean;
+    OpenComparison(before: WpsNativeWindow, after: WpsNativeWindow, nonce: string, heightPoints: number, leaseSeconds: number): string;
+    ReadState(nonce: string): string;
+    CloseComparison(nonce: string): void;
+  }}};
   Version?: string;
   /** ET documented main application width in points; do not use a sheet subwindow width. */
   Width?: number;

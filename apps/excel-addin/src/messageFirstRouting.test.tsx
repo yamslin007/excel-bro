@@ -174,6 +174,30 @@ async function send(text: string) {
 }
 
 describe("Excel actual composer: message first", () => {
+  it("preserves the original workbook and request on a failed task when history opens in another book", async () => {
+    vi.mocked(understandMessage).mockRejectedValueOnce(new Error("本次需求理解失败"));
+    const view = await send("请计算本次合计");
+    const failure = await view.findByText("本次需求理解失败");
+    const origin = failure.closest("article")?.querySelector(".task-message-origin")?.textContent;
+    expect(origin).toContain("book.xlsx");
+    expect(origin).toContain("请计算本次合计");
+    view.unmount();
+
+    const originalTarget = fixtures.target;
+    const originalSnapshot = fixtures.snapshot;
+    try {
+      fixtures.target = { ...originalTarget, fileKey: "office:second-book", name: "second.xlsx" };
+      fixtures.snapshot = { ...originalSnapshot, name: "second.xlsx" };
+      const reopened = render(<App />);
+      const retained = await reopened.findByText("本次需求理解失败");
+      expect(retained.closest("article")?.querySelector(".task-message-origin")?.textContent)
+        .toBe(origin?.replace(/^任务记录/, "历史任务"));
+      expect(understandMessage).toHaveBeenCalledTimes(1);
+    } finally {
+      fixtures.target = originalTarget;
+      fixtures.snapshot = originalSnapshot;
+    }
+  });
   it("opens EB utilities from the composer logo and places recovery and history beside new conversation without a header", async () => {
     const view = render(<App />);
     expect(view.container.querySelector('.chat-header')).toBeNull();

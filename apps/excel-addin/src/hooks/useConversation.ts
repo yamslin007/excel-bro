@@ -166,17 +166,19 @@ export function useConversation() {
    * 界面卡在"提示还在、实际已经能发"或反之。
    */
   const setMessages = useCallback((
-    update: ChatMessage[] | ((current: ChatMessage[]) => ChatMessage[])
+    update: ChatMessage[] | ((current: ChatMessage[]) => ChatMessage[]),
+    conversationId?: string
   ) => {
     setChatHistory((current) => {
       const now = new Date().toISOString();
+      const targetId = conversationId ?? current.activeConversationId;
       return {
         ...current,
-        legacyCredentialConversationIds: (
-          current.legacyCredentialConversationIds ?? []
-        ).filter((id) => id !== current.activeConversationId),
+        legacyCredentialConversationIds: conversationId
+          ? current.legacyCredentialConversationIds
+          : (current.legacyCredentialConversationIds ?? []).filter((id) => id !== targetId),
         conversations: current.conversations.map((conversation) => {
-          if (conversation.id !== current.activeConversationId) {
+          if (conversation.id !== targetId) {
             return conversation;
           }
           const nextMessages =

@@ -360,7 +360,8 @@ def test_native_accessibility_adapter_uses_64_bit_pointer_and_releases_original_
 @pytest.mark.parametrize('failure', [None, 'move', 'geometry', 'pid_reused'])
 @pytest.mark.parametrize('window_dpi', [96, 192])
 @pytest.mark.parametrize('invalid_size', [False, True])
-def test_native_positioning_exact_pair_geometry_and_rollback(monkeypatch, failure, window_dpi, invalid_size):
+@pytest.mark.parametrize('work_width', [1000, 1001])
+def test_native_positioning_exact_pair_geometry_and_rollback(monkeypatch, failure, window_dpi, invalid_size, work_width):
     import ctypes
     from unittest.mock import Mock
     backend = WindowsExcelWindows.__new__(WindowsExcelWindows)
@@ -375,7 +376,7 @@ def test_native_positioning_exact_pair_geometry_and_rollback(monkeypatch, failur
         if failure == 'move' and hwnd == 20:
             raise RuntimeError('native failure')
         rects[hwnd] = (x,y,x+width,y+height)
-    backend.api = SimpleNamespace(MonitorFromWindow=lambda *a:1,GetMonitorInfo=lambda *a:{'Work':(-1000,50,-999,850) if invalid_size else (-1000,50,0,850)})
+    backend.api = SimpleNamespace(MonitorFromWindow=lambda *a:1,GetMonitorInfo=lambda *a:{'Work':(-1000,50,-999,850) if invalid_size else (-1000,50,work_width-1000,850)})
     backend.con = SimpleNamespace(MONITOR_DEFAULTTONEAREST=2,SW_RESTORE=9,HWND_TOP=0,SWP_NOACTIVATE=16,SWP_NOOWNERZORDER=512)
     backend.gui = SimpleNamespace(GetWindowPlacement=lambda hwnd:placements[hwnd],ShowWindow=Mock(),SetWindowPos=move,
                                   GetWindowRect=lambda hwnd:(0,0,1,1) if failure == 'geometry' else rects[hwnd],
@@ -395,12 +396,14 @@ def test_native_positioning_exact_pair_geometry_and_rollback(monkeypatch, failur
         result = backend.position_pair(SOURCE,COPY)
         assert result.model_dump() == {'status':'arranged', 'layoutVersion':3, 'copySide':'left', 'originalSide':'right', 'synchronousScrolling':'different_instance'}
         assert moved == [10,20] and not restored
-        # Work area (-1000,50)..(0,850): width 1000. Copy 35% = 350, original+AI 65% = 650.
-        expected = {10:(-650,50,0,850),20:(-1000,50,-650,850)}
+        # Equal visible frames, with at most one pixel left over on odd widths.
+        edge = work_width - 1000
+        middle = edge - work_width // 2
+        expected = {10:(middle,50,edge,850),20:(-1000,50,middle,850)}
         assert rects == expected  # original + AI right; copy left; no overlap/off-screen
         assert rects[10][0] - rects[20][2] == 0
-        assert rects[10][2] - rects[10][0] > rects[20][2] - rects[20][0]
-        assert rects[10][2] - rects[10][0] == 650 and rects[20][2] - rects[20][0] == 350
+        assert abs((rects[10][2] - rects[10][0]) - (rects[20][2] - rects[20][0])) <= 1
+        assert rects[10][2] - rects[10][0] == work_width // 2
     assert dpi.call_count == 2  # restore the worker thread's previous DPI context
     if not failure and not invalid_size:
         # Switching to another sheet copy must retain the first normal placement.
@@ -598,9 +601,9 @@ def test_visible_frame_positioning_removes_invisible_resize_border_gap(monkeypat
                                   GetWindowRect=rects.get,SetWindowPlacement=Mock())
     monkeypatch.setattr(ctypes,'WinDLL',lambda *a,**k:SimpleNamespace(SetThreadDpiAwarenessContext=Mock(return_value=123),GetDpiForWindow=Mock(return_value=window_dpi)),raising=False)
     result = backend.position_pair(SOURCE,COPY)
-    # Work area 2000 wide → copy 35% = 700, original + AI 65% = 1300.
-    assert backend._visible_rect(20) == (0,0,700,1000)
-    assert backend._visible_rect(10) == (700,0,2000,1000)
+    # Work area 2000 wide → two equal 1000px visible frames, despite DWM insets.
+    assert backend._visible_rect(20) == (0,0,1000,1000)
+    assert backend._visible_rect(10) == (1000,0,2000,1000)
     assert result.synchronousScrolling == 'different_instance'
 
 
@@ -1107,7 +1110,7 @@ def test_suspend_restores_placement_in_capture_dpi_context_and_preserves_coordin
     assert thread['context'] == 123
     backend.gui.SetWindowPlacement.assert_called_once_with(SOURCE.hwnd, baseline)
     backend.gui.GetWindowPlacement.assert_called_with(SOURCE.hwnd)
-    backend.gui.ShowWindow.assert_called_once_with(COPY.hwnd, 6)
+    backend.gui.ShowWindow.assert_not_called()  # The retained copy was already minimized.
 
 
 def test_suspend_missing_dpi_context_has_no_window_mutations(monkeypatch):

@@ -78,6 +78,7 @@ import {
   invalidateWorkbookStructureCache
 } from "./excel";
 import { createOfficeTestHost, installOfficeTestHost, type TestOfficeHost } from "./officeTestHost";
+import { excelReviewMarkRecords, markExcelResult } from "./resultReviewMarkers";
 import {
   clearPendingOfficeExecution,
   loadPendingOfficeExecution,
@@ -763,6 +764,82 @@ async function clickSave(view: ReturnType<typeof render>) {
   return save;
 }
 const text = (view: ReturnType<typeof render>) => view.container.textContent ?? "";
+
+it("同一会话普通重开时只隐藏旧版跨簿高亮启动提示，保留原话和主动历史指路", async () => {
+  const key = 'excel-bro.chat.v4';
+  const oldNotice = '上次审阅留下的标记属于另一本工作簿，未做任何改动；请回到那本工作簿后再清理。';
+  const createdAt = '2026-11-18T00:00:00Z';
+  const otherBook = 'https://contoso.sharepoint.com/folder-a/book.xlsx';
+  const executionId = 'historical-review-in-A';
+  localStorage.setItem(key, JSON.stringify({ activeConversationId: 'legacy-review-session', conversations: [{
+    id: 'legacy-review-session', title: '同一会话', createdAt, updatedAt: createdAt,
+    messages: [
+      { id: 'old-startup', role: 'system', text: oldNotice, createdAt },
+      { id: 'user-quote', role: 'user', text: oldNotice, createdAt },
+      { id: 'bound', role: 'system', text: oldNotice, taskOriginLabel: { workbookName: 'book.xlsx', taskId: 'current-task' }, createdAt },
+      { id: 'other-error', role: 'system', text: '原任务需要核对目标', createdAt },
+      { id: 'old-review', role: 'assistant', text: '此前的工作结果', executedExecutionId: executionId, createdAt }
+    ]
+  }] }));
+  const getStatus = vi.mocked(getOfficeExecutionStatus);
+  const original = getStatus.getMockImplementation();
+  getStatus.mockResolvedValue({ operationId: executionId, workbookIdentity: `url:${otherBook}`, status: 'completed',
+    review: { state: 'confirmed' } } as never);
+  try {
+    const first = render(<App />);
+    await waitFor(() => expect(first.container.querySelector('[data-message-id="user-quote"]')).toBeTruthy());
+    first.unmount();
+    const reopened = render(<App />);
+    await waitFor(() => expect(reopened.container.querySelector('[data-message-id="user-quote"]')).toBeTruthy());
+    expect(reopened.container.querySelector('[data-message-id="old-startup"]')).toBeNull();
+    expect(reopened.container.querySelector('[data-message-id="user-quote"]')?.textContent).toContain(oldNotice);
+    expect(reopened.container.querySelector('[data-message-id="bound"]')?.textContent).toContain(oldNotice);
+    expect(reopened.container.querySelector('[data-message-id="other-error"]')?.textContent).toContain('原任务需要核对目标');
+    expect(reopened.queryByText(/请回到本次执行的工作簿/)).toBeNull();
+    fireEvent.click(await reopened.findByRole('button', { name: '查看变更' }));
+    expect(await reopened.findByText(`请回到本次执行的工作簿查看变更：${otherBook}`)).toBeTruthy();
+    const saved = JSON.parse(localStorage.getItem(key)!);
+    expect(saved.activeConversationId).toBe('legacy-review-session');
+    expect(saved.conversations[0].messages).toContainEqual(expect.objectContaining({ id: 'old-startup', text: oldNotice }));
+    expect(host.originalWrites()).toHaveLength(0);
+  } finally {
+    if (original) getStatus.mockImplementation(original);
+    else getStatus.mockReset();
+  }
+});
+
+it("普通面板按工作簿切换保留待审阅；回到同簿确认终态后只删高亮", async () => {
+  const identity = currentOfficeWorkbookIdentity()!;
+  const id = "excel-review-highlight-A";
+  const plan = { id, title: "审阅高亮", summary: "", assumptions: [], warnings: [],
+    actions: [{ type: "writeValues", sheet: TARGET, range: "A1", values: [[1]] }] } as const;
+  await markExcelResult(plan as never, identity, id);
+  let state = "pending";
+  const getStatus = vi.mocked(getOfficeExecutionStatus);
+  const original = getStatus.getMockImplementation();
+  getStatus.mockImplementation(async operationId => operationId === id ? {
+    operationId, workbookIdentity: identity, status: "completed", review: { state }
+  } as never : original!(operationId));
+  try {
+    const view = render(<App />);
+    await waitFor(() => expect(view.queryByText("有变更待审阅")).toBeTruthy());
+    expect(host.conditionalFormatCount(TARGET)).toBe(1);
+    host.setDocumentUrl("https://contoso.sharepoint.com/folder-b/book.xlsx");
+    fireEvent.focus(window);
+    await waitFor(() => expect(view.container.querySelector('[aria-label="审阅高亮"]')).toBeNull());
+    expect(host.conditionalFormatCount(TARGET)).toBe(1);
+    state = "confirmed";
+    host.setDocumentUrl(BOOK_URL);
+    fireEvent.focus(window);
+    await waitFor(() => expect(host.conditionalFormatCount(TARGET)).toBe(0));
+    expect(excelReviewMarkRecords.list()).toHaveLength(0);
+    expect(host.originalWrites()).toHaveLength(0);
+    expect(view.container.querySelector('[aria-label="审阅高亮"]')).toBeNull();
+  } finally {
+    if (original) getStatus.mockImplementation(original);
+    else getStatus.mockReset();
+  }
+});
 
 describe("主表执行结果审阅（真实 App/执行器，宿主与网络替身）", () => {
   it("默认开发面板不显示旧故障注入入口", async () => {
@@ -3292,6 +3369,8 @@ describe("Excel 未完成执行的发现入口（真实 App / 宿主与网络替
     // 基线：没人跟它抢的时候，输入区确实归恢复操作区（没有 textarea）。
     expect(view.container.querySelector("[data-recovery-composer]")).not.toBeNull();
     expect(view.container.querySelector(".composer-box textarea")).toBeNull();
+    const statusReads = vi.mocked(getOfficeExecutionStatus).mock.calls;
+    expect(new Set(statusReads.map(([id]) => id))).toEqual(new Set([OPERATION]));
 
     /*
      * 用户先做别的事：「另提需求」把输入框要回来，发一条会写单元格的任务并走到审阅。
@@ -3338,6 +3417,7 @@ describe("Excel 未完成执行的发现入口（真实 App / 宿主与网络替
 
     // 显式切过去：卡与入口都还在，用户随时能看清这条待办是什么。
     const writesBefore = host.writes().length;
+    const readsBefore = statusReads.length;
     fireEvent.click(chip!);
     await waitFor(() =>
       expect(view.container.querySelector('[data-dock-view="recovery"]')).not.toBeNull()
@@ -3351,10 +3431,8 @@ describe("Excel 未完成执行的发现入口（真实 App / 宿主与网络替
     // 切过来也没有主操作可点 —— 输入区仍然归审阅，不许在这里另画一颗。
     expect(view.container.querySelector(".composer-box [data-recovery-primary]")).toBeNull();
 
-    // 发现这条链路依然只读：一次状态查询（发现时那一次），零补记、零写入。
-    expect(
-      vi.mocked(getOfficeExecutionStatus).mock.calls.every(([operationId]) => operationId === OPERATION)
-    ).toBe(true);
+    // 新审阅会核对自己的标记。单看这次点击，只允许查询所选恢复任务。
+    expect(statusReads.slice(readsBefore).every(([id]) => id === OPERATION)).toBe(true);
     expect(reconcileOfficeActionReceipt).not.toHaveBeenCalled();
     expect(host.writes()).toHaveLength(writesBefore);
   });
@@ -3379,14 +3457,39 @@ describe("Excel 未完成执行的发现入口（真实 App / 宿主与网络替
     const view = await bootApp();
     await waitFor(() => expect(view.container.querySelector(".office-recovery-choices")).not.toBeNull());
     fireEvent.click(view.getAllByRole("button", { name: "核对这一次" })[0]);
-    await waitFor(() => expect(text(view)).toContain("当前不是产生该断点的工作簿"));
+    await view.findByRole("region", {name: "暂时查不到上次修改的结果"});
     expect(view.queryByRole("button", { name: RECOVERY_RESUME_BUTTON })).toBeNull();
     expect(view.queryByRole("button", { name: "核对并继续" })).toBeNull();
-    expect(view.getByRole("button", { name: "重新核对（只读）" })).toBeTruthy();
+    expect(view.getByRole("button", { name: "重新检查" })).toBeTruthy();
     // 点选本身只读：一个写入类接口都不许被调用。
     expect(getOfficeExecutionStatus).toHaveBeenCalledTimes(1);
     expect(vi.mocked(getOfficeExecutionStatus).mock.calls[0][0]).toBe("op-other-book");
     expect(host.writes()).toEqual([]);
+    for (const spy of mutationSpies()) expect(spy).not.toHaveBeenCalled();
+  });
+
+  it("查询提醒关闭后同簿重开保持关闭，从任务记录只读找回恢复入口", async () => {
+    vi.mocked(listPendingOfficeExecutions).mockRejectedValue(new Error("A1_UNBOUND_OPERATION_REFUSED"));
+    const initial = await bootApp();
+    const notice = await initial.findByRole("region", {name: "暂时查不到上次修改的结果"});
+    expect(notice.closest(".composer")).not.toBeNull();
+    expect(notice.closest("[data-dock-view]")).toBeNull();
+    expect(notice.querySelector("details")?.open).toBe(false);
+    fireEvent.click(initial.getByRole("button", {name: "关闭提醒"}));
+    expect(initial.queryByRole("region", {name: "暂时查不到上次修改的结果"})).toBeNull();
+    initial.unmount();
+
+    const reopened = await bootApp();
+    expect(reopened.queryByRole("region", {name: "暂时查不到上次修改的结果"})).toBeNull();
+    fireEvent.click(reopened.getByRole("button", {name: "历史对话"}));
+    await reopened.findByRole("region", {name: "任务记录"});
+    discovery([candidate()]);
+    vi.mocked(getOfficeExecutionStatus).mockResolvedValue(executionState() as never);
+    fireEvent.click(reopened.getByRole("button", {name: "重新检查"}));
+    await reopened.findByRole("button", {name: RECOVERY_RESUME_BUTTON});
+    expect(host.writes()).toEqual([]);
+    expect(claimOfficeExecutionResume).not.toHaveBeenCalled();
+    expect(streamAssistantResponse).not.toHaveBeenCalled();
     for (const spy of mutationSpies()) expect(spy).not.toHaveBeenCalled();
   });
 
@@ -5279,15 +5382,11 @@ describe("Excel 未完成执行：重开后从账本材料撤销已写入的内�
     view.unmount();
     localStorage.clear();
     expect(loadPendingOfficeExecution()).toBeNull();
-    /*
-     * 再放一份**上一次审阅遗留的标记归属记录**：挂载时那段"认领并清理"会照着它
-     * 去删条件格式。这一步只允许清展示标记 —— 它既不是"用户确认过"，也不许顺手
-     * 把审阅状态写掉（见下面 `sendExecutionReview` 在点确认之前没被调用）。
-     */
+    // 旧标记只有归属、没有任务绑定。重新打开时应安静保留。
     localStorage.setItem("excel-bro.reviewMarks.v1", JSON.stringify({
       v: 1,
       identity: `url:${BOOK_URL}`,
-      formula: '=N("EB_REVIEW_0000000000000000000")=0',
+      formula: '=N("EB_REVIEW_00000000000000000000000000000000")=0',
       entries: [{ sheet: RESULTS[0], range: "B2", id: "rule-legacy-review-mark" }]
     }));
     vi.mocked(listPendingOfficeExecutions).mockResolvedValue({
@@ -5351,6 +5450,8 @@ describe("Excel 未完成执行：重开后从账本材料撤销已写入的内�
     }
     // 入口回来了（不是"本次没有需要你处理的后续操作"）。
     await stageReview(reopened);
+    expect(localStorage.getItem("excel-bro.reviewMarks.v1")).not.toBeNull();
+    expect(reopened.container.querySelector('[aria-label="审阅高亮"]')).toBeNull();
     expect(text(reopened)).not.toContain("没有需要你处理的后续操作");
     // 恢复审阅**没有**执行任何动作、也没有再提交一次完成回执。
     expect(contentWrites(host.originalWrites())).toHaveLength(writesAfterResume);
@@ -5359,10 +5460,7 @@ describe("Excel 未完成执行：重开后从账本材料撤销已写入的内�
     expect(vi.mocked(finishOfficeExecution).mock.calls.length).toBe(actionCalls.finish);
     // 也不给续跑入口（那是"待续写"，不是"待审阅"）。
     expect(reopened.queryByRole("button", { name: RECOVERY_RESUME_BUTTON })).toBeNull();
-    /*
-     * 启动时那次"清理遗留标记"**没有**顺手确认：审阅还在，决定还没落账。
-     * 这是"清理标记 ≠ 用户确认"的可观测证据（标记清理本身是展示层收尾）。
-     */
+    // 打开待审阅时不提交决定。
     expect(vi.mocked(sendExecutionReview)).not.toHaveBeenCalled();
 
     if(outcome === 'replacement') {

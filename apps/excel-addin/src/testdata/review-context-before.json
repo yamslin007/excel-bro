@@ -12355,21 +12355,15 @@
       15.0
     ],
     "columnWidths": [
-      48.00749999999999,
-      48.00749999999999,
-      48.00749999999999,
-      48.00749999999999,
-      48.00749999999999,
-      48.00749999999999,
-      48.00749999999999,
-      48.00749999999999,
-      48.00749999999999,
-      48.00749999999999,
-      124.5,
-      66.75,
-      66.75,
-      108.75
+      54, 54, 54, 54, 54, 54, 54, 54, 54, 54,
+      138, 72, 72, 120
     ],
+    "layout": {
+      "normalFont": { "name": "Carlito", "size": 11, "bold": false, "italic": false },
+      "standardHeight": 15, "standardWidth": 8.43, "standardColumnPoints": 54,
+      "standardColumns": [true,true,true,true,true,true,true,true,true,true,false,false,false,false],
+      "standardRows": [true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,false,true,true,true,true,true]
+    },
     "mergedAreas": [
       "K37:N37"
     ]

@@ -9,7 +9,7 @@ import type { WpsApplication, WpsWorkbook } from './wpsHost';
  *
  * 设计边界（不可放宽）：
  *  - 只认**本次审阅**创建的那一份副本，判据是创建时记下的完整身份
- *    （name + fullName + path）+ 未保存 + 单表 + 与登记的原表并存且唯一；
+ *    （name + fullName + path）+ 未另存 + 精确的任务子表清单 + 与登记的原表并存且唯一；
  *    不用"工作簿1"、`EB_` 前缀、活动窗口或名字相似度。
  *  - 只影响**读取**（识别当前目标是谁、列出工作表）；写入/关闭各自有明确目标，
  *    不经过这里，也不做"全局把 ActiveWorkbook 换成原表" —— 无关工作簿仍是无关工作簿。
@@ -25,6 +25,8 @@ export type WpsReviewTargetBinding = {
   copyIdentity: WpsReviewCopyIdentity;
   /** 写入目标表（副本只复制这一张）。 */
   writeSheet: { index: number; name: string };
+  /** 原生会话已核实的整次副本子表；仅作界面读取路由，不授予写入身份。 */
+  copySheets?: Array<{index:number;name:string}>;
 };
 
 let binding: WpsReviewTargetBinding | null = null;
@@ -57,8 +59,9 @@ export function isWpsReviewCopyWorkbook(book: WpsWorkbook | undefined | null): b
   // 已另存成磁盘文件 ⇒ 那是用户自己的文件，不再当成我们的副本。
   if (identity.path) return false;
   try {
-    if (Number(book.Worksheets?.Count ?? 0) !== 1) return false;
-    if (String(book.Worksheets.Item(1).Name ?? "") !== binding.writeSheet.name) return false;
+    const expected=binding.copySheets??[binding.writeSheet];
+    if(!expected.length||new Set(expected.map(s=>s.name)).size!==expected.length||Number(book.Worksheets?.Count??0)!==expected.length)return false;
+    if(expected.some((sheet,i)=>String(book.Worksheets.Item(i+1).Name??'')!==sheet.name))return false;
   } catch { return false; }
   return true;
 }
@@ -88,7 +91,7 @@ export function resolveWpsReviewOriginal(app: WpsApplication): WpsWorkbook | nul
     const original = binding.original;
     if (!original) return null;
     if (!sameIdentity(identityOf(original) ?? binding.originalIdentity, binding.originalIdentity)) return null;
-    if (String(original.Worksheets.Item(binding.writeSheet.index)?.Name ?? "") !== binding.writeSheet.name) return null;
+    if ((binding.copySheets??[binding.writeSheet]).some(sheet=>String(original.Worksheets.Item(sheet.index)?.Name??'')!==sheet.name)) return null;
     return original;
   } catch { return null; }
 }

@@ -1,4 +1,5 @@
 import { removeHistoryConversation } from "@excel-bro/core/conversationHistory";
+import { restoredMessageOrigin } from "@excel-bro/core/taskMessageOrigin";
 // 对话 / 历史相关的纯函数与常量（从 App.tsx 抽出，避免单文件过大的维护负担）。
 import type {
   ChatConversation,
@@ -155,6 +156,7 @@ export function normalizeStoredMessage(message: ChatMessage): ChatMessage {
     : undefined;
   const normalizedMessage: ChatMessage = {
     ...message,
+    taskOriginLabel: restoredMessageOrigin(message),
     plan: message.plan ?? staleSourceConfirm?.plan,
     verification: normalizeStoredVerification(message.verification),
     executionUndone: message.executionUndone === true,

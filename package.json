@@ -16,6 +16,7 @@
     "start:excel": "npm run start:desktop --workspace @excel-bro/addin",
     "stop:excel": "npm run stop:desktop --workspace @excel-bro/addin",
     "dev:wps": "npm run debug --workspace excel-bro-wps",
+    "start:wps": "node scripts/start_wps_current.mjs",
     "build:wps": "npm run build --workspace excel-bro-wps",
     "test:wps": "npm run test --workspace excel-bro-wps",
     "publish:wps": "npm run publish --workspace excel-bro-wps",

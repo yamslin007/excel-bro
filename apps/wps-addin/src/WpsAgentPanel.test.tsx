@@ -1,4 +1,7 @@
 import {retainExecutionReview} from '../../excel-addin/src/api';
+import {webcrypto} from 'node:crypto';
+import * as nativeSessions from './wpsNativeSession';
+const realNativeAuthorize=nativeSessions.authorizeNativeSession;
 import {continueWpsCellCopy,claimCellCopyRestore} from "../../excel-addin/src/api";
 import {listWorksheetCheckpoints,worksheetCheckpointStatus} from "../../excel-addin/src/api";
 import {queryFixture} from "./wpsQueryRecovery.testHost";
@@ -45,7 +48,7 @@ import {
   COMPOSER_RESIZE_LABEL
 } from "../../excel-addin/src/hooks/useComposerResize";
 import { compareCommittedWpsResultToCopy, discardWpsNativeComparison, stageWpsBeforeComparison } from "./wpsNativeComparison";
-import { clearReviewMarksFromCopySheet } from "./wpsResultReviewMarkers";
+import { clearReviewMarksFromCopySheet, wpsReviewMarkRecords } from "./wpsResultReviewMarkers";
 import type { AnalysisPlan } from "../../excel-addin/src/contracts";
 import { loadTools } from "../../excel-addin/src/storage";
 
@@ -815,6 +818,9 @@ const singleWritePlan: AnalysisPlan = {
 beforeEach(() => {
   localStorage.clear();
   vi.clearAllMocks();
+  // Existing fixtures have no native STA service. Explicitly model that
+  // absence rather than allowing a WebSocket to the user's local backend.
+  vi.spyOn(nativeSessions,'authorizeNativeSession').mockRejectedValue(new Error('No native session service in this fixture'));
   // 本机后端恢复包存储按用例隔离：上一例留下的材料绝不能变成这一例的"可续跑证据"。
   resetBackendRecovery();
   // 账本侧的发现也按用例隔离：上一条用例登记的执行不许被这一条"发现"出来。
@@ -2330,7 +2336,7 @@ describe("WPS Excel Bro chat UI", () => {
 
   it("keeps a secret leaked by an upstream error out of the persisted chat history", async () => {
     // 这条断言必须**先注入**再检查：如果不往流程里塞一个密钥，
-    // `not.toContain("sk-")` 会因为压根没有密钥而空过 —— 那是假绿灯。
+    // 没有注入密钥时，仅断言历史不含密钥可能空过。
     // 通道是真实的：`turnErrorMessage` 会把非连接类错误的 message 原样写进
     // 对话历史，而服务端错误 message 源自 `str(error)`，可能带上请求里的凭据。
     const secret = "sk-test1234567890";
@@ -2354,7 +2360,8 @@ describe("WPS Excel Bro chat UI", () => {
     // 所以不能把「出现 Bearer 字面」当成泄漏。
     expect(persisted).not.toContain(secret);
     expect(persisted).not.toContain("sk-live");
-    expect(persisted).not.toContain("sk-");
+    // A real key starts a token. A legitimate task-… identifier also contains the letters "sk-".
+    expect(persisted).not.toMatch(/\bsk-/);
     expect(textOf(container)).not.toContain(secret);
     // 正向锚点：这条错误确实写进了历史（否则上面的负向断言可能空过），
     // 且密钥位置被换成了明确占位符 —— 是「被隐藏」而不是「整段消失」。
@@ -6264,31 +6271,36 @@ describe("WPS 写入耐久恢复（CAP-03）", () => {
     expect(textOf(container)).not.toContain("找不到原执行的本机恢复记录");
   });
 
-  it("服务不可达时说\"暂时读不到\"，绝不说成\"没有未完成任务\"", async () => {
+  it("服务不可达时给可关闭提醒，同簿重开后可从任务记录只读找回恢复入口", async () => {
     const f = await interruptedAfterSecondWrite();
     f.storage.clear();
     localStorage.removeItem(PENDING_KEY);
     f.writes.length = 0;
-    pendingDiscoveryBackend().failLists(new Error("本机服务不可达"));
+    pendingDiscoveryBackend().failLists(new Error("A1_UNBOUND_OPERATION_REFUSED"));
     getWpsApplicationMock.mockReturnValue({...f.application});
 
-    const {container} = await mountPanel();
-    await until(() => textOf(container).includes("暂时读不到"), "查不到必须如实说读不到");
-    // 徽标必须落在"暂时读不到"，而不是"没有未完成任务"。
-    expect(container.querySelector(".wps-write-recovery-badge")?.textContent).toBe("暂时读不到");
-    expect(textOf(container)).not.toContain("没有未完成的任务");
-    expect(textOf(container)).not.toContain("暂无未完成的写入");
-    // 真的查过（不是"根本没发请求，于是什么都没有"）。
+    const first = await mountPanel();
+    await until(() => first.container.querySelector(".execution-lookup-notice") !== null, "应展示查询提醒");
+    const notice = first.container.querySelector(".execution-lookup-notice")!;
+    expect(notice.closest("[data-dock-view]")).toBeNull();
+    expect(notice.querySelector("details")?.open).toBe(false);
     expect(listPendingWpsMock).toHaveBeenCalled();
-    expect(container.querySelector(".wps-write-recovery")).not.toBeNull();
     expect(getWpsExecutionStatusMock).not.toHaveBeenCalled();
-    expect(f.writes).toEqual([]);
-    // 一恢复可用就重新核对：这张卡不是终态。
+    await click(findButton(first.container, "关闭提醒"));
+    expect(first.container.querySelector(".execution-lookup-notice")).toBeNull();
+    first.unmount();
+    const {container} = await mountPanel();
+    expect(container.querySelector(".execution-lookup-notice")).toBeNull();
+    await click(findButton(container, "历史对话"));
+    expect(container.querySelector('[aria-label="任务记录"]')).not.toBeNull();
     pendingDiscoveryBackend().clearFailure();
     pendingDiscoveryBackend().publish(inFlightJob(f));
     getWpsExecutionStatusMock.mockResolvedValue(inFlightState(f) as never);
-    await click(findButton(container, "重新核对（只读）"));
+    await click(findButton(container, "重新检查"));
     await until(() => textOf(container).includes("任务中断"), "恢复后应重新发现");
+    expect(f.writes).toEqual([]);
+    expect(claimWpsExecutionResumeMock).not.toHaveBeenCalled();
+    expect(runTurnMock).not.toHaveBeenCalled();
   });
 
   it("恢复材料损坏时仍按既有判据拒绝续写，只允许重新规划", async () => {
@@ -8516,6 +8528,31 @@ async function stageAndSaveRemounted(container: HTMLElement, host: ReturnType<ty
  * WPS 测试替身都不提供这两样，正好证明"可选能力缺失不阻断主表执行"。
  */
 describe("标记生命周期与可选双视图（面板级）", () => {
+  it("同一会话普通重开时只隐藏旧版跨簿高亮启动提示", async () => {
+    const host = writeRangeHost();
+    const key = 'excel-bro.wps.chat.v1';
+    const oldNotice = '上次审阅留下的标记属于另一本工作簿，未做任何改动；请回到那本工作簿后再清理。';
+    const createdAt = '2026-11-18T00:00:00Z';
+    localStorage.setItem(key, JSON.stringify({ activeConversationId: 'legacy-review-session', conversations: [{
+      id: 'legacy-review-session', title: '同一会话', createdAt, updatedAt: createdAt,
+      messages: [
+        { id: 'old-startup', role: 'system', text: oldNotice, createdAt },
+        { id: 'user-quote', role: 'user', text: oldNotice, createdAt },
+        { id: 'other-error', role: 'system', text: '原任务需要核对目标', createdAt }
+      ]
+    }] }));
+    const first = await mount(panel());
+    unmountMounted(first.container);
+    const reopened = await mount(panel());
+    expect(reopened.container.querySelector('[data-message-id="old-startup"]')).toBeNull();
+    expect(reopened.container.querySelector('[data-message-id="user-quote"]')?.textContent).toContain(oldNotice);
+    expect(reopened.container.querySelector('[data-message-id="other-error"]')?.textContent).toContain('原任务需要核对目标');
+    const saved = JSON.parse(localStorage.getItem(key)!);
+    expect(saved.activeConversationId).toBe('legacy-review-session');
+    expect(saved.conversations[0].messages).toContainEqual(expect.objectContaining({ id: 'old-startup', text: oldNotice }));
+    expect(host.writes()).toBe(0);
+  });
+
   it("宿主没有 Copy 接口：主表仍可执行并确认，双视图按钮只是不可用而不是写入前置", async () => {
     const host = writeRangeHost();
     const { container } = await mountPlanPreview(singleWritePlan, "把 A1 改成 90");
@@ -8532,23 +8569,69 @@ describe("标记生命周期与可选双视图（面板级）", () => {
     expect(host.writes()).toBe(1);
   });
 
-  it("刷新后认出上次遗留的标记记录：读不到规则就保留记录、如实说明，不按区域清空", async () => {
-    /*
-     * 宿主替身没有 FormatConditions：无法证明规则是否还在，就不许声称"已清理"。
-     * 这正是"归属不确定时不得按区域批量删"的可观测后果。
-     */
+  it("刷新后保留未绑定执行的旧高亮，安静迁移且不给清理按钮", async () => {
+    const host = writeRangeHost();
+    const formula = '=N("EB_REVIEW_aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa")=0';
     localStorage.setItem("excel-bro.wps.reviewMarks.v1", JSON.stringify({
       v: 1,
-      // 与替身宿主同一个磁盘路径（用 join 拼，避免转义把判据写错）。
       workbookFullName: ["C:", "Data", "测试.xlsx"].join(String.fromCharCode(92)),
-      formula: '=N("EB_REVIEW_legacy")=0',
+      formula,
       ranges: [{ sheet: "Sheet1", range: "A1" }]
     }));
     const { container } = await mount(panel());
-    await until(() => textOf(container).includes("上次审阅"), "应识别并说明遗留标记");
-    expect(textOf(container)).toContain("未清理");
-    // 记录保留：下一次（有能力时）还能认领它。
+    await until(() => Object.keys(localStorage).some(key => key.startsWith('excel-bro.wps.reviewMark.v3:')), "旧标记归属应迁移");
+    expect(wpsReviewMarkRecords.list().find(record => record.formula === formula)?.executionId).toBeUndefined();
+    expect(container.querySelector('[aria-label="审阅高亮"]')).toBeNull();
+    expect(textOf(container)).not.toContain("上次审阅");
+    expect(host.writes()).toBe(0);
     expect(localStorage.getItem("excel-bro.wps.reviewMarks.v1")).not.toBeNull();
+  });
+
+  it("普通面板按工作簿切换保留待审阅；回到同簿确认终态后只删高亮", async () => {
+    const host = writeRangeHost();
+    const bookA = getWpsApplicationMock();
+    const file = bookA.ActiveWorkbook!.FullName!;
+    const identity = `wps-path:${file.toLowerCase()}`;
+    const formula = '=N("EB_REVIEW_bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb")=0';
+    const record = { identity, workbookFullName: file, formula, executionId: 'mark-task-A', ready: true,
+      ranges: [{ sheet: 'Sheet1', range: 'A1', sheetId: 'SId:101' }] };
+    wpsReviewMarkRecords.save(record);
+    let pending = true;
+    let rulePresent = true;
+    const remove = vi.fn(() => { rulePresent = false; });
+    const range = bookA.ActiveSheet!.Range!('A1') as unknown as Record<string, unknown>;
+    range.FormatConditions = {
+      get Count() { return rulePresent ? 2 : 1; },
+      Item: (index: number) => rulePresent && index === 2
+        ? { Formula1: formula, Delete: remove }
+        : { Formula1: '=A1>0' }
+    };
+    const load = getWpsExecutionStatusMock.getMockImplementation();
+    getWpsExecutionStatusMock.mockImplementation(async id => id === record.executionId ? ({
+      operationId: id, workbookIdentity: identity, status: 'completed',
+      review: { state: pending ? 'pending' : 'confirmed' }
+    } as never) : load!(id));
+    try {
+      const { container } = await mount(panel());
+      await until(() => textOf(container).includes('有变更待审阅'), '同一工作簿应保留待审阅高亮');
+      expect(remove).not.toHaveBeenCalled();
+      getWpsApplicationMock.mockReturnValue({ ...bookA, ActiveWorkbook: {
+        ...bookA.ActiveWorkbook!, Name: '第二本.xlsx', FullName: 'C:\\Data\\第二本.xlsx'
+      } } as never);
+      await act(async () => { window.dispatchEvent(new Event('focus')); });
+      await until(() => !container.querySelector('[aria-label="审阅高亮"]'), '另一工作簿没有提醒或入口');
+      expect(remove).not.toHaveBeenCalled();
+      pending = false;
+      getWpsApplicationMock.mockReturnValue(bookA);
+      await act(async () => { window.dispatchEvent(new Event('focus')); });
+      await until(() => remove.mock.calls.length === 1, '同簿终态应移除本次规则');
+      expect(wpsReviewMarkRecords.list()).toHaveLength(0);
+      expect(host.writes()).toBe(0);
+      expect(container.querySelector('[aria-label="审阅高亮"]')).toBeNull();
+    } finally {
+      if (load) getWpsExecutionStatusMock.mockImplementation(load);
+      else getWpsExecutionStatusMock.mockReset();
+    }
   });
 });
 
@@ -10615,4 +10698,177 @@ it('WPS 来源包装未知时提供新的原生选区授权入口，不以同名
   expect(textOf(restored.container)).toContain('窗格已重开');
   expect(reads.filter(([name])=>name==='综合票房')).toEqual([]);
   expect(runTurnMock).toHaveBeenCalledTimes(1);expect(registerWpsExecutionMock).not.toHaveBeenCalled();
+});
+
+async function verifyInstanceReviewCycle(failFirst=false,multiple=false){
+  vi.mocked(nativeSessions.authorizeNativeSession).mockImplementation(realNativeAuthorize);
+  const host=writeRangeHost();planningTransport.openBridge=false;
+  const application=getWpsApplication();
+  const old={hwnd:application.Hwnd,books:application.Workbooks,getPane:application.GetTaskPane,hash:window.location.hash};
+  const original=application.ActiveWorkbook!,copy={...original,Name:'PanelBeforeCopy',FullName:'PanelBeforeCopy',Path:''};
+  const oldSheets=original.Worksheets;
+  if(multiple){const first=original.Worksheets.Item(1);const sheets=[first,{...first,Name:'Sheet2',Index:2,SId:102,CodeName:'Sheet2Code'},{...first,Name:'Sheet3',Index:3,SId:103,CodeName:'Sheet3Code'}];
+    original.Worksheets={Count:3,Item:(index:number|string)=>typeof index==='number'?sheets[index-1]:sheets.find(s=>s.Name===index)!};copy.Worksheets=original.Worksheets;}
+  const pane={ID:'panel-test',Visible:true,Width:440};
+  application.Hwnd=123;application.GetTaskPane=()=>pane;
+  application.Workbooks={Count:2,Item:(name:number|string)=>name==='PanelBeforeCopy'||name===2?copy:original};
+  application.PluginStorage.setItem('excel_bro_taskpane_id','panel-test');window.location.hash='#/taskpane';
+  const operations:string[]=[];let state='authorized',value:unknown='before',writes=0,comparing=false,exitRequested=false,stripUnavailable=false;
+  let verifiedSheet='Sheet1';
+  class NativeSocket {
+    static OPEN=1;readyState=0;onopen:(()=>void)|null=null;onclose:(()=>void)|null=null;onerror:(()=>void)|null=null;
+    onmessage:((event:{data:string})=>void)|null=null;
+    constructor(){queueMicrotask(()=>{this.readyState=1;this.onopen?.();});}
+    close(){this.readyState=3;this.onclose?.();}
+    send(text:string){const request=JSON.parse(text);operations.push(request.operation);queueMicrotask(()=>{
+      let result:Record<string,unknown>={state,value,formula:value,writeCalls:writes};
+      if(request.operation==='prepare'){state='prepared';result={state,beforeValue:value,beforeFormula:value,snapshotFingerprint:'panel-before',...(multiple?{targets:request.plan.actions.map((a:{sheet:string;range:string},i:number)=>({...a,beforeValue:i,beforeFormula:i,snapshotFingerprint:'before-'+i}))}:{})};}
+      if(request.operation==='commit'){writes+=multiple?3:1;state='verified';value='完成';result={state,value,writeCalls:writes};}
+      if(request.operation==='mark')result={state:'marked',markerCount:multiple?3:1};
+      if(request.operation==='clearMarks')result={state:'marks_cleared',markerCount:0};
+      if(request.operation==='configureComparison')result={state:'ready'};
+      if(request.operation==='showComparison'){comparing=true;exitRequested=false;}
+      if(request.operation==='hideComparison')comparing=false;
+      if(request.operation==='readPanelComparison'||request.operation==='showComparison'||request.operation==='hideComparison')result={state:comparing?'ready':'suspended',copyName:'PanelBeforeCopy',copyRetained:true,genuineBeforeCopy:true};
+      if(request.operation==='readComparison')result={state:stripUnavailable?'unavailable':exitRequested?'exit_requested':'ready',...(multiple?{comparisonSheet:verifiedSheet}:{})};
+      this.onmessage?.({data:JSON.stringify({requestId:request.requestId,ok:true,result})});
+    });}
+  }
+  vi.stubGlobal('WebSocket',NativeSocket);vi.stubGlobal('crypto',webcrypto);
+  try {
+    const plan={...singleWritePlan,actions:(multiple?['Sheet1','Sheet2','Sheet3']:['Sheet1']).map(sheet=>({type:'writeValues' as const,sheet,range:'A1',values:[['完成']]}))};
+    const {container}=await mountPlanPreview(plan,'A1填入完成','literal_range_edit',multiple?[1,2,3]:[1]);
+    expect(operations.filter(op=>op==='mark')).toHaveLength(1);
+    expect(textOf(container)).not.toContain('颜色标记未完整建立');
+    for(let cycle=0;cycle<2;cycle++){
+      await click(findButton(container,'双视图对比'));
+      await until(()=>pane.Visible===false,'原生条就绪后收起实际侧栏');
+      if(multiple){
+        await until(()=>operations.filter(op=>op==='configureComparison').length===cycle+1,'收起侧栏后一次配置完成视口证明');
+        const start=operations.lastIndexOf('showComparison'),end=operations.lastIndexOf('configureComparison');
+        expect(operations.slice(start+1,end+1)).toEqual(['configureComparison']);
+      }
+      expect(container.querySelector('.wps-panel-comparison-exit')).toBeNull();
+      if(multiple)application.ActiveWorkbook=copy;
+      if(multiple&&cycle===0)for(const sheet of ['Sheet3','Sheet2','Sheet3']){
+        verifiedSheet=sheet;
+        await act(async()=>{await new Promise(resolve=>setTimeout(resolve,650));});
+        expect(operations.filter(op=>op==='showComparison')).toHaveLength(1);
+        expect(operations.filter(op=>op==='configureComparison')).toHaveLength(1);
+      }
+      if(failFirst&&cycle===0)stripUnavailable=true;else exitRequested=true;
+      await act(async()=>{await new Promise(resolve=>setTimeout(resolve,600));});
+      await until(()=>pane.Visible===true,'原生点击返回原待审阅');
+      await until(()=>Boolean(findButton(container,'双视图对比')),'退出应结算对比状态，仍可从同审阅重入');
+      if(multiple)application.ActiveWorkbook=original;
+      expect(findButton(container,'退出双视图')).toBeFalsy();
+      expect(findButton(container,'确认全部变更')).toBeTruthy();
+      stripUnavailable=false;
+    }
+    expect(writes).toBe(multiple?3:1);expect(value).toBe('完成');expect(host.writes()).toBe(0);
+    expect(operations.filter(op=>op==='prepare')).toHaveLength(1);
+    if(multiple)expect(operations.filter(op=>op==='configureComparison')).toHaveLength(2);
+    expect(operations.filter(op=>op==='commit')).toHaveLength(1);
+    expect(operations.filter(op=>op==='showComparison')).toHaveLength(2);
+    expect(operations.filter(op=>op==='hideComparison').length).toBeGreaterThanOrEqual(2);
+    expect(operations.some(op=>['showPanelComparison','hidePanelComparison','discard'].includes(op))).toBe(false);
+    expect(pane.Visible).toBe(true);expect(runTurnMock).toHaveBeenCalledTimes(1);
+  } finally {
+    original.Worksheets=oldSheets;
+    application.Hwnd=old.hwnd;application.Workbooks=old.books;application.GetTaskPane=old.getPane;
+    window.location.hash=old.hash;window.dispatchEvent(new Event('pagehide'));vi.unstubAllGlobals();
+  }
+}
+it('instance-native strips hide the pane and return twice to the same review without replay',()=>verifyInstanceReviewCycle());
+it('instance-native strip fallback clears stale comparison and reenters the same pending review without replay',()=>verifyInstanceReviewCycle(true));
+it('instance-native multi-sheet normal panel uses one prepare and one commit for the whole review',()=>verifyInstanceReviewCycle(false,true));
+
+it('native session normal request writes once and discards through the same volatile connection',async()=>{
+  vi.mocked(nativeSessions.authorizeNativeSession).mockImplementation(realNativeAuthorize);
+  const host=writeRangeHost();planningTransport.openBridge=false;
+  const application=getWpsApplication(),oldHwnd=application.Hwnd;
+  application.Hwnd=123;
+  let value:unknown='native-before',state='authorized',writes=0,restores=0;
+  const operations:string[]=[];
+  class NativeSocket {
+    static OPEN=1;readyState=0;
+    onopen:(()=>void)|null=null;onclose:(()=>void)|null=null;onerror:(()=>void)|null=null;
+    onmessage:((event:{data:string})=>void)|null=null;
+    constructor(){queueMicrotask(()=>{this.readyState=1;this.onopen?.();});}
+    close(){this.readyState=3;this.onclose?.();}
+    send(text:string){
+      const request=JSON.parse(text);operations.push(request.operation);
+      queueMicrotask(()=>{
+        let result:Record<string,unknown>={state,value,formula:value,writeCalls:writes,restoreCalls:restores};
+        if(request.operation==='prepare') {state='prepared';result={state,beforeValue:value,beforeFormula:value,snapshotFingerprint:'native-snapshot'};}
+        if(request.operation==='commit') {if(!writes){writes++;value='完成';}state='verified';result={state,value,formula:value,writeCalls:writes};}
+        if(request.operation==='mark')result={state:'marked',markerCount:1};
+        if(request.operation==='clearMarks')result={state:'marks_cleared',markerCount:0};
+        if(request.operation==='discard') {restores++;state='restored';value='native-before';result={state,value,restoreCalls:restores};}
+        this.onmessage?.({data:JSON.stringify({requestId:request.requestId,ok:request.operation!=='componentInfo',
+          code:request.operation==='componentInfo'?'SESSION_STRIP_NOT_DISCOVERED':undefined,result})});
+      });
+    }
+  }
+  vi.stubGlobal('WebSocket',NativeSocket);vi.stubGlobal('crypto',webcrypto);
+  try {
+    const plan={...singleWritePlan,actions:[{type:'writeValues' as const,sheet:'Sheet1',range:'A1',values:[['完成']]}]};
+    const {container}=await mountPlanPreview(plan,'A1填入完成','literal_range_edit');
+    expect(writes).toBe(1);expect(value).toBe('完成');
+    expect(host.writes()).toBe(0);expect(registerWpsExecutionMock).not.toHaveBeenCalled();
+    expect(saveExecutionRecoveryPackage).not.toHaveBeenCalled();
+    expect(operations.filter(op=>op==='mark')).toHaveLength(1);
+    expect(textOf(container)).not.toContain('颜色标记未完整建立');
+    await click(findButton(container,'放弃全部变更'));
+    await until(()=>restores===1 && value==='native-before','原生会话应恢复写前值');
+    expect(operations.filter(op=>op==='commit')).toHaveLength(1);
+    expect(operations.filter(op=>op==='discard')).toHaveLength(1);
+    await until(()=>operations.filter(op=>op==='clearMarks').length===1,'放弃应清除同会话临时标记');
+    expect(runTurnMock).toHaveBeenCalledTimes(1);
+  } finally {application.Hwnd=oldHwnd;window.dispatchEvent(new Event('pagehide'));vi.unstubAllGlobals();}
+});
+
+it("keeps a rejected native prepare with its original workbook and task after switching books", async () => {
+  const host = writeRangeHost();
+  planningTransport.openBridge = false;
+  const failure = "同一 WPS 实例还有其他可见工作簿、额外窗口，或隐藏工作簿超过限额；已在写入前停止。请保留现场，不要重发请求。";
+  let rejectPrepare!: (reason: Error) => void;
+  const call = vi.fn(() => new Promise((_, reject) => { rejectPrepare = reject; }));
+  const client = { call, close: vi.fn(), active: true };
+  vi.mocked(nativeSessions.authorizeNativeSession).mockResolvedValue({
+    client, authorization: { workbookName: "测试.xlsx", sheets: [{ index: 1, name: "Sheet1" }] }
+  } as unknown as Awaited<ReturnType<typeof nativeSessions.authorizeNativeSession>>);
+  listModelsMock.mockResolvedValue({ defaultModelId: firstConnection.id, models: [firstConnection] });
+  runTurnMock.mockResolvedValue({ kind: "plan", plan: singleWritePlan, planOrigin: "literal_range_edit", turnId: "turn-book-a" });
+  validatePlanMock.mockImplementation(async plan => plan);
+  const { container } = await mount(panel());
+  const textarea = container.querySelector("textarea");
+  await until(() => container.querySelector<HTMLButtonElement>(".model-picker-trigger")?.title.includes("第一个连接") ?? false, "模型目录");
+  await type(textarea, "将 A1 填入 90");
+  await submit(textarea);
+  await until(() => call.mock.calls.length === 1, "原簿已进入准备阶段");
+  clarificationHost({ workbookName: "新簿.xlsx" });
+  await act(async () => { rejectPrepare(new Error(failure)); });
+  await until(() => textOf(container).includes(failure), "首次准备拒绝应进入任务历史");
+  const label = container.querySelector(".message-row.system .task-message-origin")?.textContent;
+  expect(label).toContain("测试.xlsx");
+  expect(label).toContain("将 A1 填入 90");
+  expect(label).toContain("turn-book-a");
+  unmountMounted(container);
+
+  // Same retained conversation, a different workbook, and an older message without metadata.
+  const key = "excel-bro.wps.chat.v1";
+  const history = JSON.parse(localStorage.getItem(key)!);
+  history.conversations[0].messages.push({ id: "legacy", role: "system", text: failure, createdAt: new Date().toISOString() });
+  localStorage.setItem(key, JSON.stringify(history));
+  clarificationHost({ workbookName: "新簿.xlsx" });
+  const reopened = await mount(panel());
+  const labels = [...reopened.container.querySelectorAll(".message-row.system .task-message-origin")].map(node => node.textContent);
+  expect(labels).toContain(label?.replace(/^(任务记录|其他工作簿的任务)/, "历史任务"));
+  expect(labels).toContain("历史消息 · 原工作簿与任务未记录");
+  expect(labels.join(" ")).not.toContain("新簿.xlsx");
+  expect(runTurnMock).toHaveBeenCalledTimes(1);
+  expect(call).toHaveBeenCalledWith("prepare", expect.anything());
+  expect(call).toHaveBeenCalledTimes(1);
+  expect(host.writes()).toBe(0);
 });

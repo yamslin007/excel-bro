@@ -208,6 +208,17 @@ html[data-eb-appearance] .chat-shell .conversation-message .recovery-terminal-re
  * 短系统反馈：取消过大的内外间距；底色只贴在文字上，消息间隙仍能看到壁纸
  * ------------------------------------------------------------------------- */
 html[data-eb-appearance] .chat-shell .conversation-message.system { margin-bottom: 4px; }
+.chat-shell .task-message-origin {
+  display: block;
+  width: fit-content;
+  max-width: 100%;
+  overflow-wrap: anywhere;
+  padding: 2px 10px;
+  border-radius: var(--radius-sm);
+  color: var(--color-text-secondary);
+  background: var(--appearance-reading-bg);
+  font-size: 12px;
+}
 html[data-eb-appearance] .chat-shell .conversation-message.system[data-group="start"]:not(:first-child) {
   padding-top: 4px;
 }
@@ -259,3 +270,35 @@ html[data-eb-appearance] .chat-shell .conversation-message.system > .conversatio
 .chat-shell .result-review-copy-cleanup p { margin: 0 0 4px; }
 .chat-shell .result-review-copy-cleanup details > summary { cursor: pointer; color: var(--color-brand-text); }
 .chat-shell .result-review-copy-cleanup ul { margin: 4px 0 0; padding-left: 18px; }
+.execution-lookup-notice {
+  padding: 8px 12px;
+  border: 1px solid var(--border-color, #d9e2db);
+  border-radius: 8px;
+  font-size: 0.9em;
+  overflow-wrap: anywhere;
+}
+
+.execution-lookup-notice p {
+  margin: 4px 0;
+}
+
+.execution-lookup-actions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+  margin: 6px 0;
+}
+
+.execution-lookup-history {
+  list-style: none;
+  padding: 0;
+  margin: 4px 0 0;
+}
+
+.execution-lookup-history li {
+  padding: 4px 0;
+}
+
+.execution-lookup-history button {
+  margin-inline-start: 8px;
+}

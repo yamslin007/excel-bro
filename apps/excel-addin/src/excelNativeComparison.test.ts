@@ -6,10 +6,13 @@ import { parseExplicitA1Rect } from "./planCore";
 import { readSeedEntries as unzipSeed } from "./nativeReviewTestHelpers";
 import { currentOfficeWorkbookIdentity, captureWorkbookSourceFingerprint, executePlan } from "./excel";
 import { ExcelReviewLayoutVersionError } from "./api";
+import {ExcelSavedFormatError} from './excelSavedFormatFailure';
+import {ExcelReviewLayoutError} from './excelReviewLayoutFailure';
+import {compactOfficeReviewPane} from './compactReviewPane';
 
-const layout = vi.hoisted(() => ({prepare: vi.fn(), arrange: vi.fn(), close: vi.fn(), select: vi.fn(), viewing: vi.fn()}));
-vi.mock('./excelWindowLayout', () => ({prepareLocalExcelWindows: layout.prepare, arrangeLocalExcelWindows: layout.arrange, closeLocalExcelWindows: layout.close,
-  selectLocalExcelCopySheet: layout.select, setLocalExcelCopyViewing: layout.viewing}));
+const layout = vi.hoisted(() => ({saved:vi.fn(), prepare: vi.fn(), arrange: vi.fn(), close: vi.fn(), select: vi.fn(), viewing: vi.fn()}));
+vi.mock('./excelWindowLayout', () => ({captureLocalExcelSavedFormat:layout.saved, prepareLocalExcelWindows: layout.prepare, arrangeLocalExcelWindows: layout.arrange, closeLocalExcelWindows: layout.close,
+  localWindowsPath: () => 'e:/original.xlsx', selectLocalExcelCopySheet: layout.select, setLocalExcelCopyViewing: layout.viewing}));
 beforeEach(() => { layout.prepare.mockReset().mockRejectedValue(new Error('unavailable')); layout.arrange.mockReset().mockResolvedValue({status:'arranged',layoutVersion:3,copySide:'left',originalSide:'right',synchronousScrolling:'enabled'});
   layout.close.mockReset().mockResolvedValue({status:'closed', layoutVersion:4, copyClosed:true, recoveryCopyPath:'E:/recovery/review-copy.xlsx'}); });
 
@@ -33,7 +36,7 @@ function host() {
     const cells = new Map<string, { value: CellValue; formula: CellValue; format: string; props: any }>();
     const put = (r: number, c: number, value: CellValue, formula: CellValue = value) => cells.set(`${r},${c}`, { value, formula, format: "General", props: {} });
     initial.forEach((row, r) => row.forEach((value, c) => put(r + 1, c + 1, value)));
-    const s: any = { name, id, load, protection: { protected: false, load }, calculate: vi.fn(),
+    const s: any = { name, id, load, standardHeight:16, standardWidth:8.43, protection: { protected: false, load }, calculate: vi.fn(),
       tables: { getCount: () => ({ value: 0 }) }, charts: { getCount: () => ({ value: 0 }) },
       shapes: { getCount: () => ({ value: 0 }) }, pivotTables: { getCount: () => ({ value: 0 }) }, names: { getCount: () => ({ value: 0 }) } };
     const cell = (r: number, c: number) => cells.get(`${r},${c}`) ?? { value: "", formula: "", format: "General", props: {} };
@@ -48,7 +51,8 @@ function host() {
           put(cr, cc, calculated, value);
         }));
       };
-      const rangeFormat = { load, rowHeight: 16, columnWidth: 60, horizontalAlignment: "General", verticalAlignment: "Bottom", wrapText: false, indentLevel: 0,
+      const rangeFormat = { load, rowHeight: 16, columnWidth: rect.startColumn === 1 ? 54 : 60,
+        useStandardHeight:true, useStandardWidth:rect.startColumn === 1, horizontalAlignment: "General", verticalAlignment: "Bottom", wrapText: false, indentLevel: 0,
         font: { load, bold: false, color: "#000000", name: "Arial", size: 11, italic: false, underline: "None" },
         borders: { getItem: () => ({ load, style: "None", color: "#000000", weight: "Thin" }) },
         fill: { get color() { return "#FFFFFF"; }, set color(value: string) { colors.push(`${id}:${address}:${value}`); } } };
@@ -121,6 +125,7 @@ function host() {
   const collection = { load, items: windows, compareCurrentSideBySideWith: vi.fn(), resetPositionsSideBySide: vi.fn() };
   const getItem = (name: string) => { if (name !== "Ledger") throw new Error("UNAUTHORIZED_READ"); return original; };
   const context = { sync: vi.fn(async () => undefined), workbook: { worksheets: { load, items: [original], getItem, getItemOrNullObject: getItem },
+    styles: { getItemOrNullObject: vi.fn(() => ({ load, isNullObject:false, font:{name:'Carlito',size:11,bold:false,italic:false} })) },
     tables: { load, items: [] }, pivotTables: { load, items: [] }, names: { getCount: () => ({ value: 0 }), load, items: [] }, application: { windows: collection, activeWindow: left } } };
   const createWorkbook = vi.fn(async (base64: string) => {
     const files = unzipSeed(base64), name = files["xl/workbook.xml"].match(/sheet name="([^"]+)"/)![1];
@@ -133,6 +138,39 @@ function host() {
 }
 afterEach(() => vi.unstubAllGlobals());
 describe("native authorized copy", () => {
+  it('retains structured 409 through preparation and reports its code without any cell write',async()=>{
+    const h=host(); (Office.context as any).platform='PC';
+    const failure={code:'FORMAT_DOCUMENT_UNAVAILABLE',diagnostic:{requestId:'12345678-1234-1234-1234-123456789abc',
+      stage:'document-binding' as const,exceptionType:'com_error',errorCode:null,hresult:-2147418111}};
+    layout.saved.mockReset().mockRejectedValueOnce(new ExcelSavedFormatError(failure));
+    const before=await captureExcelBeforeResult(plan(),['Ledger']);
+    expect(before).toHaveProperty('comparisonFailure',failure);
+    await expect(showExcelBeforeResult(before,currentOfficeWorkbookIdentity()!,plan(),['Ledger']))
+      .rejects.toThrow('FORMAT_DOCUMENT_UNAVAILABLE');
+    expect(h.createWorkbook).not.toHaveBeenCalled();
+    expect(h.writes).toEqual([]);expect(h.colors).toEqual([]);
+  });
+  it('captures exact saved format on Windows before any setter, with identity rechecked', async () => {
+    const h=host(); (Office.context as any).platform='PC';
+    h.context.workbook.worksheets.getItemOrNullObject=(id:string)=>{expect(id).toBe('original');return h.original;};
+    layout.saved.mockResolvedValue({version:1,rows:[{height:17.65,customHeight:false,hidden:false},...Array(2).fill({height:16,customHeight:false,hidden:false})],
+      fills:Array.from({length:3},()=>Array.from({length:3},()=>({pattern:'None'})))});
+    const before=await captureExcelBeforeResult(plan(),['Ledger']);
+    if ('sheets' in before || 'comparisonUnavailable' in before) throw new Error('missing exact format');
+    expect(before.layout?.savedRows?.[0]).toEqual({height:17.65,customHeight:false,hidden:false});
+    expect(before.properties[0][0].format?.fill?.pattern).toBe('None');
+    expect(layout.saved).toHaveBeenCalledWith(currentOfficeWorkbookIdentity(),'Ledger',1,1,3,3);
+    expect(h.writes).toEqual([]);expect(h.colors).toEqual([]);
+  });
+  it.each(['not saved','unsupported fill','sheet replaced'])('does not manufacture a format-faithful copy when %s',async reason=>{
+    const h=host(); (Office.context as any).platform='PC';
+    h.context.workbook.worksheets.getItemOrNullObject=()=>reason==='sheet replaced'?{...h.original,id:'replacement'}:h.original;
+    layout.saved.mockReset();
+    if (reason==='not saved') layout.saved.mockRejectedValue(new Error('FORMAT_SOURCE_NOT_SAVED'));
+    else layout.saved.mockResolvedValue({version:1,rows:[],fills:[[{pattern:reason==='unsupported fill'?'Unsupported':'None'}]]});
+    expect(await captureExcelBeforeResult(plan(),['Ledger'])).toHaveProperty('comparisonUnavailable');
+    expect(h.writes).toEqual([]);expect(h.colors).toEqual([]);
+  });
   it('captures missing cells as real blanks while keeping existing cached values and type evidence', async()=>{
     const h=host();
     const before=await captureExcelBeforeResult(plan([{type:'writeValues',sheet:'Ledger',range:'F5',values:[[12]]}]),['Ledger']);
@@ -142,6 +180,11 @@ describe("native authorized copy", () => {
     expect(before.values[2][2]).toBe('');
     expect(before.valueTypes?.[2][2]).toBe('String');
     expect(before.valueTypes?.[4][5]).toBe('Empty');
+    expect(before.layout).toEqual({
+      normalFont:{name:'Carlito',size:11,bold:false,italic:false}, standardHeight:16, standardWidth:8.43,
+      standardColumnPoints:54, standardRows:Array(5).fill(true), standardColumns:[true,false,false,false,false,false]
+    });
+    expect(h.context.workbook.styles.getItemOrNullObject).toHaveBeenCalledWith('Normal');
     expect(h.writes).toEqual([]);
   });
   it('uses the bounded bridge to explicitly enable scrolling even on the Desktop 1.1 path', async () => {
@@ -446,6 +489,76 @@ describe("native plan boundaries", () => {
 
 
 describe('executed-result comparison navigation', () => {
+  it.each([true, false])('checks final geometry only with chat hidden, including re-entry (viewport accepted: %s)', async accepted => {
+    const h = host();
+    h.original.activate = vi.fn();
+    const getRange = h.original.getRange;
+    h.original.getRange = (address: string) => ({...getRange(address), select: vi.fn()});
+    const before = await captureExcelBeforeResult(plan(), ['Ledger']);
+    layout.prepare.mockResolvedValue({token:'ticket',layoutVersion:3});
+    const events: string[] = [];
+    let hidden = false;
+    Object.assign(Office, {addin: {
+      hide: async () => { events.push('hide'); hidden = true; },
+      showAsTaskpane: async () => { events.push('show'); hidden = false; }
+    }});
+    layout.select.mockReset().mockImplementation(async (_identity, _sheet, _nonce, viewport) => {
+      events.push(viewport ? 'viewport' : 'pair');
+      if (viewport && (!hidden || !accepted)) throw new Error('视野未核实');
+      return {status:'selected'};
+    });
+    vi.stubGlobal('fetch', vi.fn(async (url: string) => {
+      const action = url.split('/').pop()!;
+      events.push(action);
+      return new Response(JSON.stringify({protocolVersion:1,session:'12345678-1234-1234-1234-123456789abc',
+        state:action === 'close' ? 'closed' : 'ready'}));
+    }));
+    const identity = currentOfficeWorkbookIdentity()!;
+    const session = await showExcelBeforeResult(before, identity, plan(), ['Ledger']);
+    expect(session.comparisonLayoutHelp).toBeUndefined();
+    const mount = () => compactOfficeReviewPane(vi.fn(), session, vi.fn());
+    if (accepted) {
+      const restore = await mount();
+      await restore!();
+      expect(events).toEqual(['pair','open','state','hide','viewport','close','show']);
+      events.length = 0;
+      session.suspended = true;
+      layout.viewing.mockResolvedValueOnce({status:'arranged',synchronousScrolling:'enabled'});
+      await switchExcelBeforeComparison(session, 'Ledger');
+      const restoreAgain = await mount();
+      await restoreAgain!();
+      expect(events).toEqual(['pair','pair','open','state','hide','viewport','close','show']);
+    } else {
+      await expect(mount()).rejects.toThrow('视野未核实');
+      expect(events).toEqual(['pair','open','state','hide','viewport','close','show']);
+    }
+    expect(h.createWorkbook).toHaveBeenCalledTimes(1);
+    expect(layout.close).not.toHaveBeenCalled();
+    expect(h.writes).toEqual([]);
+    layout.select.mockReset().mockResolvedValue({status:'selected'});
+  });
+  it('retains the opened before copy and safe diagnostic when pair selection fails, without business writes', async () => {
+    const h = host();
+    h.original.activate = vi.fn(() => { h.windows[0].activeWorksheet = h.original; });
+    const getRange = h.original.getRange;
+    h.original.getRange = (address: string) => ({...getRange(address), select: vi.fn()});
+    const before = await captureExcelBeforeResult(plan(), ['Ledger']);
+    layout.prepare.mockResolvedValue({token:'ticket',layoutVersion:3});
+    const failure = new ExcelReviewLayoutError({code:'LAYOUT_WINDOW_CHANGED',diagnostic:{
+      requestId:'12345678-1234-1234-1234-123456789abc',stage:'owner-recheck',
+      exceptionType:'com_error',errorCode:null,hresult:-2147418111}});
+    layout.select.mockReset().mockRejectedValueOnce(failure);
+    h.writes.length = 0;
+    const session = await showExcelBeforeResult(before, currentOfficeWorkbookIdentity()!, plan(), ['Ledger']);
+    expect(session.comparisonLayoutHelp).toContain('LAYOUT_WINDOW_CHANGED');
+    expect(session.comparisonLayoutHelp).toContain('owner-recheck');
+    expect(session.comparisonLayoutHelp).toContain('12345678-1234-1234-1234-123456789abc');
+    expect(h.createWorkbook).toHaveBeenCalledOnce();
+    expect(layout.select).toHaveBeenCalledOnce();
+    expect(layout.close).not.toHaveBeenCalled();
+    expect(h.writes).toEqual([]);
+    layout.select.mockReset().mockResolvedValue({status:'selected'});
+  });
   it('activates the selected original before layout, and opens its saved BEFORE values without rewriting', async () => {
     const h = host();
     const before = await captureExcelBeforeResult(plan(), ['Ledger']);

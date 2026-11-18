@@ -79,23 +79,69 @@ function projectFormatAction(target: Excel.CellPropertiesFormat, action: ExcelAc
   }
 }
 
-function styleTable() {
-  const fonts = ['<font><sz val="11"/><name val="Calibri"/></font>'];
+type ReviewLayout = NonNullable<SheetSnapshot['layout']>;
+type CellBorders = NonNullable<Excel.CellPropertiesFormat['borders']>;
+
+function borderStyle(border: CellBorders['bottom']): string | undefined {
+  switch (border?.style) {
+    case 'Continuous': return {Hairline:'hair',Thin:'thin',Medium:'medium',Thick:'thick'}[border.weight ?? 'Thin'];
+    case 'Dash': return border.weight === 'Medium' ? 'mediumDashed' : 'dashed';
+    case 'DashDot': return border.weight === 'Medium' ? 'mediumDashDot' : 'dashDot';
+    case 'DashDotDot': return border.weight === 'Medium' ? 'mediumDashDotDot' : 'dashDotDot';
+    case 'Dot': return 'dotted';
+    case 'Double': return 'double';
+    case 'SlantDashDot': return 'slantDashDot';
+  }
+}
+
+function maximumDigitPixels(layout: ReviewLayout | undefined) {
+  const font = layout?.normalFont;
+  if (!layout || !font) return 7; // Legacy package uses Calibri 11 as Normal.
+  if (layout.standardColumnPoints && layout.standardWidth >= 1) {
+    const pixels = Math.round(layout.standardColumnPoints * 96 / 72);
+    const digit = Math.round((pixels - 5) / layout.standardWidth);
+    if (digit > 0) return digit;
+  }
+  // A sheet can have only custom-width columns. Measure the Normal style in
+  // CSS pixels (96 dpi), independent of task pane scale and workbook zoom.
+  const canvas = typeof document !== 'undefined' ? document.createElement('canvas').getContext('2d') : null;
+  if (!canvas) return 7;
+  canvas.font = `${font.italic ? 'italic ' : ''}${font.bold ? 'bold ' : ''}${font.size}pt ${JSON.stringify(font.name)}`;
+  return Math.max(1, ...Array.from('0123456789', digit => Math.round(canvas.measureText(digit).width)));
+}
+
+function columnFileWidth(points: number, digitPixels: number) {
+  // Range width already includes the padding. OOXML stores the padded width in 1/256 characters.
+  return Math.min(255, Math.floor(Math.round(points * 96 / 72) * 256 / digitPixels) / 256);
+}
+
+function styleTable(normalFont?: ReviewLayout['normalFont']) {
+  const normal = normalFont ?? {name:'Calibri', size:11, bold:false, italic:false};
+  const fonts = [`<font><sz val="${normal.size}"/><name val="${xml(normal.name)}"/>${normal.bold ? '<b/>' : ''}${normal.italic ? '<i/>' : ''}</font>`];
   const fills = ['<fill><patternFill patternType="none"/></fill>', '<fill><patternFill patternType="gray125"/></fill>'];
   const borders = ['<border><left/><right/><top/><bottom/><diagonal/></border>'];
   const formats: string[] = [], xfs = ['<xf numFmtId="0" fontId="0" fillId="0" borderId="0" xfId="0"/>'];
   const add = (items: string[], entry: string) => { const old = items.indexOf(entry); if (old >= 0) return old; items.push(entry); return items.length - 1; };
-  function index(properties: Excel.CellProperties | undefined, numberFormat: string, changed: boolean): number {
+  function index(properties: Excel.CellProperties | undefined, numberFormat: string, changed: boolean,
+    above?: CellBorders['bottom'], left?: CellBorders['right']): number {
     const f = properties?.format ?? {}, font = f.font ?? {};
     const underline = ({Single:'single',Double:'double',SingleAccountant:'singleAccounting',DoubleAccountant:'doubleAccounting'} as Record<string,string>)[font.underline ?? 'None'];
-    const fontId = add(fonts, `<font><sz val="${Number.isFinite(font.size) && font.size! > 0 ? font.size : 11}"/><name val="${xml(font.name ?? 'Calibri')}"/>${font.bold ? '<b/>' : ''}${font.italic ? '<i/>' : ''}${color(font.color) ? `<color rgb="${color(font.color)}"/>` : ''}${underline ? `<u val="${underline}"/>` : ''}</font>`);
-    const rgb = changed ? 'FFE3F1E8' : color(f.fill?.color);
+    const size = Number.isFinite(font.size) && font.size! > 0 ? font.size : normal.size;
+    const fontId = add(fonts, `<font><sz val="${size}"/><name val="${xml(font.name ?? normal.name)}"/>${(font.bold ?? normal.bold) ? '<b/>' : ''}${(font.italic ?? normal.italic) ? '<i/>' : ''}${color(font.color) ? `<color rgb="${color(font.color)}"/>` : ''}${underline ? `<u val="${underline}"/>` : ''}</font>`);
+    // A white color alone is not proof of solid white (Excel can return white for None).
+    // Retain legacy non-white snapshots; Windows captures require a saved pattern witness.
+    const capturedColor = color(f.fill?.color);
+    const rgb = changed ? 'FFE3F1E8' : f.fill?.pattern === 'Solid' ||
+      (f.fill?.pattern == null && capturedColor !== 'FFFFFFFF') ? capturedColor : undefined;
     const fillId = rgb ? add(fills, `<fill><patternFill patternType="solid"><fgColor rgb="${rgb}"/><bgColor indexed="64"/></patternFill></fill>`) : 0;
-    const borderStyles: Record<string, string> = { Continuous:'thin', Dash:'dashed', DashDot:'dashDot', DashDotDot:'dashDotDot', Dot:'dotted', Double:'double', SlantDashDot:'slantDashDot' };
     const borderXml = (['left','right','top','bottom'] as const).map(side => {
-      const b = f.borders?.[side], base = b && borderStyles[b.style ?? 'None'];
-      const style = base === 'thin' ? ({Hairline:'hair',Thin:'thin',Medium:'medium',Thick:'thick'} as Record<string,string>)[b?.weight ?? 'Thin'] ?? 'thin' : base;
-      return style ? `<${side} style="${style}">${color(b?.color) ? `<color rgb="${color(b?.color)}"/>` : ''}</${side}>` : `<${side}/>`;
+      const edge = f.borders?.[side];
+      const style = borderStyle(edge), rgb = color(edge?.color);
+      // Excel can report the same visible boundary on both adjoining cells.
+      const opposite = side === 'top' ? above : side === 'left' ? left : undefined;
+      if (!style || (style === borderStyle(opposite) && rgb === color(opposite?.color)
+        && (edge?.tintAndShade ?? 0) === (opposite?.tintAndShade ?? 0))) return `<${side}/>`;
+      return `<${side} style="${style}">${rgb ? `<color rgb="${rgb}"/>` : ''}</${side}>`;
     }).join('');
     const borderId = add(borders, `<border>${borderXml}<diagonal/></border>`);
     const numFmtId = !numberFormat || numberFormat === 'General' ? 0 : 164 + add(formats, numberFormat);
@@ -111,7 +157,7 @@ function styleTable() {
 // Projection only: never evaluates formulas or calls host setters. The plan has already
 // passed nativeComparisonPlanIssue. Excel recalculates this standalone workbook on open.
 export function buildManualReviewFile(sheetName: string, source: SheetSnapshot, plan: AnalysisPlan, maxCells: number, maxBytes: number, reviewCopyId?: string): { base64: string; markedCells: number } {
-  const styles = styleTable();
+  const styles = styleTable(source.layout?.normalFont);
   const sheet = manualReviewSheet(source, plan, maxCells, styles);
   return {base64: nativeReviewPackage(sheetName, sheet.xml, maxBytes, styles.xml(), reviewCopyId), markedCells: sheet.markedCells};
 }
@@ -119,14 +165,14 @@ export function buildManualReviewFile(sheetName: string, source: SheetSnapshot, 
 export function buildBeforeReviewWorkbook(sources: SheetSnapshot[], plan: AnalysisPlan, maxCells: number, maxBytes: number, reviewCopyId: string, selected: string) {
   if (sources.reduce((sum, s) => sum + s.values.reduce((n, row) => n + row.length, 0), 0) > maxCells)
     throw new Error('执行前比对工作簿超过本机范围限额。');
-  const styles = styleTable();
+  const styles = styleTable(sources.find(source => source.layout?.normalFont)?.layout?.normalFont);
   const sheets = sources.map(source => ({name: source.name,
-    xml: manualReviewSheet({...source, formulaCells: []}, {...plan, actions: []}, maxCells, styles).xml}));
+    xml: manualReviewSheet({...source, formulaCells: []}, {...plan, actions: []}, maxCells, styles, true).xml}));
   const activeTab = sources.findIndex(s => s.name === selected);
   if (activeTab < 0) throw new Error('对比目标不在执行前快照内。');
   return {base64: nativeReviewWorkbookPackage(sheets, maxBytes, styles.xml(), reviewCopyId, activeTab)};
 }
-function manualReviewSheet(source: SheetSnapshot, plan: AnalysisPlan, maxCells: number, styles: ReturnType<typeof styleTable>) {
+function manualReviewSheet(source: SheetSnapshot, plan: AnalysisPlan, maxCells: number, styles: ReturnType<typeof styleTable>, before = false) {
   const sourceRect = parseExplicitA1Rect(source.address)!;
   const rects = [sourceRect, ...plan.actions.map(action => parseExplicitA1Rect('range' in action ? action.range : '')!)];
   const firstRow = Math.min(...rects.map(r => r.startRow)), lastRow = Math.max(...rects.map(r => r.endRow));
@@ -143,6 +189,9 @@ function manualReviewSheet(source: SheetSnapshot, plan: AnalysisPlan, maxCells: 
   // 行高/列宽投影：先复制源的逐行/逐列尺寸，再按 resizeRange 覆盖命中行列。
   const projectedRowHeights = [...source.rowHeights];
   const projectedColumnWidths = [...source.columnWidths];
+  const standardRows = [...(source.layout?.standardRows ?? [])];
+  const savedRows = [...(source.layout?.savedRows ?? [])];
+  const standardColumns = [...(source.layout?.standardColumns ?? [])];
   const sourceFormatAt = (row: number, column: number): Excel.CellPropertiesFormat | undefined =>
     source.properties[row - source.startRow]?.[column - source.startColumn]?.format;
   const projectedFormatAt = (row: number, column: number, address: string): Excel.CellPropertiesFormat => {
@@ -159,11 +208,14 @@ function manualReviewSheet(source: SheetSnapshot, plan: AnalysisPlan, maxCells: 
         if (action.rowHeight != null) {
           for (let row = rect.startRow; row <= rect.endRow; row += 1) {
             projectedRowHeights[row - source.startRow] = action.rowHeight;
+            standardRows[row - source.startRow] = false;
+            savedRows[row - source.startRow] = {height:action.rowHeight,customHeight:true,hidden:action.rowHeight === 0};
           }
         }
         if (action.columnWidth != null) {
           for (let column = rect.startColumn; column <= rect.endColumn; column += 1) {
             projectedColumnWidths[column - source.startColumn] = action.columnWidth;
+            standardColumns[column - source.startColumn] = false;
           }
         }
         continue;
@@ -200,6 +252,17 @@ function manualReviewSheet(source: SheetSnapshot, plan: AnalysisPlan, maxCells: 
       }
     }
   }
+  // Merged ranges have their own edge ownership. Keep the host's captured
+  // borders on and around them instead of folding them across a merge.
+  const merged = (source.mergedAreas ?? []).filter(area => parseExplicitA1Rect(area));
+  const mergedCells = new Set<number>();
+  const stride = lastColumn - firstColumn + 1;
+  for (const address of merged) {
+    const rect = parseExplicitA1Rect(address)!;
+    for (let row = Math.max(firstRow,rect.startRow); row <= Math.min(lastRow,rect.endRow); row++)
+      for (let column = Math.max(firstColumn,rect.startColumn); column <= Math.min(lastColumn,rect.endColumn); column++)
+        mergedCells.add((row-firstRow)*stride + column-firstColumn);
+  }
   let rows = '';
   for (let row=firstRow; row<=lastRow; row++) {
     let cells = '';
@@ -215,7 +278,11 @@ function manualReviewSheet(source: SheetSnapshot, plan: AnalysisPlan, maxCells: 
       const numberFormat = projectedNumberFormat.get(address) ?? source.numberFormat[r]?.[c] ?? 'General';
       // Keep format previews visually faithful; a green marker must not overwrite
       // either the requested fill or the cell's unchanged background.
-      const style = styles.index(properties, numberFormat, marked.has(address) && !projectedFormat.has(address));
+      const position = (row-firstRow)*stride + column-firstColumn;
+      const foldEdges = before && !mergedCells.has(position);
+      const above = foldEdges && !mergedCells.has(position-stride) && projectedRowHeights[r-1] > 0 ? source.properties[r-1]?.[c]?.format?.borders?.bottom : undefined;
+      const left = foldEdges && !mergedCells.has(position-1) && projectedColumnWidths[c-1] > 0 ? source.properties[r]?.[c-1]?.format?.borders?.right : undefined;
+      const style = styles.index(properties, numberFormat, marked.has(address) && !projectedFormat.has(address), above, left);
       const head = `<c r="${address}" s="${style}"`;
       if (formula) cells += `${head}><f>${xml(formula.slice(1))}</f></c>`;
       else if (value === null) cells += `${head}/>`;
@@ -227,16 +294,28 @@ function manualReviewSheet(source: SheetSnapshot, plan: AnalysisPlan, maxCells: 
       else cells += `${head} t="inlineStr"><is><t xml:space="preserve">${xml(value)}</t></is></c>`;
     }
     const height = projectedRowHeights[row-source.startRow];
-    rows += `<row r="${row}"${height >= 0 && Number.isFinite(height) ? ` ht="${height}" customHeight="1"${height===0?' hidden="1"':''}` : ''}>${cells}</row>`;
+    // For a standard row let Excel lay it out using the captured fonts. Its
+    // measured screen height can be rounded differently from its saved height.
+    const inherited = standardRows[row-source.startRow] && height > 0;
+    const saved = savedRows[row-source.startRow];
+    const rowSize = saved ? attribute('ht', saved.height) + attribute('customHeight', saved.customHeight ? true : undefined) + attribute('hidden', saved.hidden ? true : undefined) : Number.isFinite(height) && height >= 0 && !inherited
+      ? attribute('ht', height) + attribute('customHeight', true) + attribute('hidden', height === 0 ? true : undefined) : '';
+    rows += `<row r="${row}"${rowSize}>${cells}</row>`;
   }
-  // Office widths are points; OOXML widths are font character units (approximate).
-  const columns = projectedColumnWidths.map((width,c) => width >= 0 && Number.isFinite(width) ? `<col min="${source.startColumn+c}" max="${source.startColumn+c}" width="${Math.max(0,(width*96/72-5)/7).toFixed(4)}" customWidth="1"${width===0?' hidden="1"':''}/>` : '').join('');
+  const digitPixels = maximumDigitPixels(source.layout);
+  const defaultPoints = source.layout?.standardColumnPoints;
+  const defaultWidth = defaultPoints && defaultPoints > 0 ? columnFileWidth(defaultPoints, digitPixels) : undefined;
+  const columns = projectedColumnWidths.map((width,c) => {
+    if (!Number.isFinite(width) || width < 0 || (standardColumns[c] && width === defaultPoints)) return '';
+    return `<col min="${source.startColumn+c}" max="${source.startColumn+c}" width="${columnFileWidth(width,digitPixels)}" customWidth="1"${width===0?' hidden="1"':''}/>`;
+  }).join('');
   const topLeft = `${nativeColumnName(firstColumn)}${firstRow}`;
   const focus = source.focusAddress && parseExplicitA1Rect(source.focusAddress) ? source.focusAddress : topLeft;
   const viewport = reviewViewport(focus);
   const viewOrigin = `${nativeColumnName(viewport.leftColumn)}${viewport.topRow}`;
-  const merged = (source.mergedAreas ?? []).filter(area => parseExplicitA1Rect(area));
   const merges = merged.length ? `<mergeCells count="${merged.length}">${merged.map(area => `<mergeCell ref="${xml(area)}"/>`).join('')}</mergeCells>` : '';
-  const sheetXml = `<worksheet xmlns="${NS}"><dimension ref="${topLeft}:${nativeColumnName(lastColumn)}${lastRow}"/><sheetViews><sheetView workbookViewId="0" topLeftCell="${viewOrigin}"><selection activeCell="${focus}" sqref="${focus}"/></sheetView></sheetViews><sheetFormatPr defaultRowHeight="15"/><cols>${columns}</cols><sheetData>${rows}</sheetData>${merges}</worksheet>`;
+  const defaultHeight = source.layout?.standardHeight;
+  const dimensions = `<sheetFormatPr defaultRowHeight="${defaultHeight && defaultHeight > 0 ? defaultHeight : 15}"${attribute('defaultColWidth', defaultWidth)}/>`;
+  const sheetXml = `<worksheet xmlns="${NS}"><dimension ref="${topLeft}:${nativeColumnName(lastColumn)}${lastRow}"/><sheetViews><sheetView workbookViewId="0" topLeftCell="${viewOrigin}"><selection activeCell="${focus}" sqref="${focus}"/></sheetView></sheetViews>${dimensions}${columns ? `<cols>${columns}</cols>` : ''}<sheetData>${rows}</sheetData>${merges}</worksheet>`;
   return { xml: sheetXml, markedCells: marked.size };
 }

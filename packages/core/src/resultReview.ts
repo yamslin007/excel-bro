@@ -7,7 +7,17 @@ import {
   dedupeReviewCopyCleanupIssues,
   type ReviewCopyCleanupIssue
 } from './operationFeedback';
+function comparisonUnavailableReason(before: unknown): string | undefined {
+  if (before && typeof before === 'object' && 'comparisonUnavailable' in before) {
+    return String(before.comparisonUnavailable || '执行前完整快照不可用，无法打开双视图。');
+  }
+  return undefined;
+}
 export type ResultReviewPhase = 'idle' | 'executing' | 'reviewing' | 'confirmed' | 'discarded' | 'not_started' | 'failed' | 'retained';
+/** Failed presentation may still own partial host rules that must be cleaned. */
+export class PartialReviewMarkerError<Marker> extends Error {
+  constructor(message: string, readonly marker: Marker) { super(message); }
+}
 export type ResultReviewState = {
   phase: ResultReviewPhase;
   key: string | null;
@@ -16,6 +26,7 @@ export type ResultReviewState = {
   conflict?: ReviewTargetConflict | null;
   retentionError?: string | null;
   comparing: boolean;
+  comparisonUnavailable?: string;
   comparisonSheets?: string[];
   comparisonSheet?: string;
   notice: string | null;
@@ -100,6 +111,7 @@ export interface ResultReviewOperations<Before, Receipt extends ResultReviewRece
   switchComparison?(copy: Copy, sheet: string): Promise<boolean>;
   /** Leave viewing without discarding the owned copy; re-entry reuses it. */
   suspendComparison?(copy: Copy): Promise<string | null>;
+  exitNotice?(copy: Copy): string | undefined;
   saveComparisons?(receipt: Receipt, copies: Array<[string, Copy]>): Promise<void>;
   loadComparisons?(receipt: Receipt): Promise<Array<[string, Copy]>>;
   comparisonNotice?(copy: Copy): string | null;
@@ -152,6 +164,15 @@ export class ResultReview<Before, Receipt extends ResultReviewReceipt, Marker, C
   getComparisonCopy = (): Copy | undefined =>
     this.state.phase === 'reviewing' && this.state.comparing ? this.copy : undefined;
 
+  /** A host-verified switch receipt updates presentation only; never repeats the switch. */
+  acknowledgeComparisonSheet(key: string, copy: Copy, sheet: string): boolean {
+    if (key !== this.state.key || this.state.phase !== 'reviewing' || !this.state.comparing ||
+        this.state.pending || this.copy !== copy || !this.state.comparisonSheets?.includes(sheet)) return false;
+    this.assertCurrent();
+    if (sheet !== this.state.comparisonSheet) this.update({comparisonSheet:sheet});
+    return true;
+  }
+
   subscribe = (listener: () => void) => { this.listeners.add(listener); return () => { this.listeners.delete(listener); }; };
   private update(change: Partial<ResultReviewState>) {
     this.state = { ...this.state, ...change };
@@ -176,17 +197,20 @@ export class ResultReview<Before, Receipt extends ResultReviewReceipt, Marker, C
     try {
       this.assertCurrent();
       this.before = await operations.prepare();
-      this.update({ comparisonSheets: operations.comparisonSheets?.(this.before) ?? [] });
+      this.update({ comparisonSheets: operations.comparisonSheets?.(this.before) ?? [], comparisonUnavailable: comparisonUnavailableReason(this.before) });
       this.assertCurrent();
       executionStarted = true;
       this.receipt = await operations.execute(this.before);
-      this.update({ executionId: this.receipt.executionId || null });
+      this.update({ executionId: this.receipt.executionId || null, comparisonUnavailable: comparisonUnavailableReason(this.before) });
       if (!this.receipt.executionId || !this.receipt.verified || !this.receipt.undoable) {
         throw new Error('执行结果或恢复点未完整验证，请查看执行记录；不会自动重试或显示已确认。');
       }
       // A marker failure must not hide a successful write or remove its undo entry.
       try { this.assertCurrent(); this.marker = await operations.mark(this.receipt); this.update({ marked: true }); }
-      catch (reason) { this.update({ notice: `结果已写入，颜色标记未完整建立：${this.reason(reason)}` }); }
+      catch (reason) {
+        if (reason instanceof PartialReviewMarkerError) this.marker = reason.marker;
+        this.update({ notice: `结果已写入，颜色标记未完整建立：${this.reason(reason)}` });
+      }
       this.update({ phase: 'reviewing' });
       return true;
     } catch (reason) {
@@ -206,7 +230,7 @@ export class ResultReview<Before, Receipt extends ResultReviewReceipt, Marker, C
    */
   async adoptCompleted(key: string, before: Before, receipt: Receipt,
     operations: Omit<ResultReviewOperations<Before, Receipt, Marker, Copy>, 'prepare' | 'execute'>,
-    options: { restored?: boolean } = {}): Promise<boolean> {
+    options: { restored?: boolean; skipMarker?: boolean } = {}): Promise<boolean> {
     if (!key || this.state.pending || this.state.phase === 'reviewing' || this.attempted.has(key)) return false;
     this.attempted.add(key);
     this.operations = operations; this.before = before; this.receipt = receipt;
@@ -217,7 +241,7 @@ export class ResultReview<Before, Receipt extends ResultReviewReceipt, Marker, C
     this.comparisonRestoreIssue = undefined;
     this.update({phase:'executing', conflict:null, retentionError:null, key, executionId:receipt.executionId, pending:true,
       comparing:false, comparisonHelp:undefined, notice:null, marked:false, markerPending:false, decisionPending:null,
-      comparisonSheets: operations.comparisonSheets?.(before) ?? [], comparisonSheet: undefined, copyCleanup:null});
+      comparisonSheets: operations.comparisonSheets?.(before) ?? [], comparisonUnavailable: comparisonUnavailableReason(before), comparisonSheet: undefined, copyCleanup:null});
     try {
       this.assertCurrent();
       if (!receipt.executionId) throw new Error('这次审阅没有执行身份，不能进入审阅。');
@@ -233,8 +257,13 @@ export class ResultReview<Before, Receipt extends ResultReviewReceipt, Marker, C
           this.update({notice: this.comparisonRestoreIssue});
         }
       }
-      try {this.marker = await operations.mark(receipt);this.update({marked:true});}
-      catch(reason) {this.update({notice:`结果已写入，颜色标记未完整建立：${this.reason(reason)}`});}
+      if (!options.skipMarker) {
+        try {this.marker = await operations.mark(receipt);this.update({marked:true});}
+        catch(reason) {
+          if (reason instanceof PartialReviewMarkerError) this.marker = reason.marker;
+          this.update({notice:`结果已写入，颜色标记未完整建立：${this.reason(reason)}`});
+        }
+      }
       this.update({phase:'reviewing'}); return true;
     } catch(reason) {this.update({phase:'failed',notice:this.reason(reason)});return false;}
     finally {this.update({pending:false});}
@@ -346,6 +375,7 @@ export class ResultReview<Before, Receipt extends ResultReviewReceipt, Marker, C
     await this.operations.settle(this.receipt, decision);
   }
   async compare(key: string, sheet?: string): Promise<boolean> {
+    if (this.state.comparisonUnavailable) { this.update({notice:this.state.comparisonUnavailable}); return false; }
     if (key !== this.state.key || this.state.phase !== 'reviewing' || this.state.pending || !this.receipt) return false;
     if (this.comparisonRestoreIssue) { this.update({notice: this.comparisonRestoreIssue}); return false; }
     const target = sheet ?? this.state.comparisonSheet ?? this.state.comparisonSheets?.[0];
@@ -409,8 +439,10 @@ export class ResultReview<Before, Receipt extends ResultReviewReceipt, Marker, C
       this.assertCurrent();
       const issue = await (this.operations!.suspendComparison ?? this.operations!.closeBefore)(this.copy);
       if (issue) { this.update({ notice: `未退出双视图：${issue}` }); return false; }
+      this.assertCurrent();
+      const notice = this.operations!.exitNotice?.(this.copy) ?? null;
       if (!this.operations!.suspendComparison) this.copy = undefined;
-      this.update({ comparing: false, notice: null });
+      this.update({ comparing: false, notice });
       return true;
     } catch (reason) {
       this.update({ notice: `未退出双视图：${this.reason(reason)}` });
@@ -430,12 +462,12 @@ export class ResultReview<Before, Receipt extends ResultReviewReceipt, Marker, C
     let cleaningMarker = false;
     try {
       this.assertCurrent();
+      await this.operations!.validateResult?.(this.receipt);
+      this.assertCurrent();
       cleaningMarker = true;
       await this.clearMarker();
       cleaningMarker = false;
       this.update({ markerPending: false });
-      this.assertCurrent();
-      await this.operations!.validateResult?.(this.receipt);
       this.assertCurrent();
       this.operations!.accepted(this.receipt);
       this.update({ phase: 'confirmed', notice: null });

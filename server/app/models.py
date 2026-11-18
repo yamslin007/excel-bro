@@ -154,6 +154,7 @@ class PythonMatrixResult(BaseModel):
 
 
 class ExcelReviewViewport(BaseModel):
+    """Preferred left column; both windows may advance together up to focusColumn."""
     model_config = ConfigDict(extra="forbid")
     focusRow: int = Field(strict=True, ge=1, le=1048576)
     focusColumn: int = Field(strict=True, ge=1, le=16384)
@@ -180,6 +181,72 @@ class ExcelReviewViewportReceipt(BaseModel):
     copy_: ExcelReviewVisibleRange = Field(alias="copy")
 
 
+class ExcelReviewLayoutDiagnostic(BaseModel):
+    model_config = ConfigDict(extra='forbid')
+    requestId: str = Field(pattern=r'^[a-f0-9-]{36}$')
+    stage: Literal['native-initialize', 'owner-selection', 'owner-recheck', 'sheet-selection',
+                   'copy-document-binding', 'original-document-binding', 'sheet-activation',
+                   'original-activation', 'selected-sheet-recheck', 'viewport-binding',
+                   'viewport-identity', 'viewport-topology', 'viewport-sync-disable',
+                   'viewport-selection', 'viewport-zoom', 'viewport-scroll',
+                   'viewport-sync-restore', 'viewport-readback', 'viewport-final-recheck', 'unknown',
+                   'suspend-document-binding', 'suspend-link-check', 'suspend-break', 'suspend-window-restore']
+    exceptionType: str = Field(pattern=r'^[A-Za-z_][A-Za-z0-9_]{0,63}$')
+    errorCode: int | None = Field(default=None, strict=True, ge=-(2**31), le=2**32-1)
+    hresult: int | None = Field(default=None, strict=True, ge=-(2**31), le=2**32-1)
+
+
+class ExcelReviewLayoutFailure(BaseModel):
+    model_config = ConfigDict(extra='forbid')
+    code: str
+    diagnostic: ExcelReviewLayoutDiagnostic | None = None
+
+
+class ExcelSavedReviewFormatDiagnostic(BaseModel):
+    model_config = ConfigDict(extra='forbid')
+    requestId: str = Field(pattern=r'^[a-f0-9-]{36}$')
+    stage: Literal['native-initialize', 'owner-selection', 'owner-recheck', 'document-binding',
+                   'saved-state-before', 'worksheet-binding', 'saved-file-read', 'saved-state-after', 'unknown']
+    exceptionType: str = Field(pattern=r'^[A-Za-z_][A-Za-z0-9_]{0,63}$')
+    errorCode: int | None = None
+    hresult: int | None = None
+
+
+class ExcelSavedReviewFormatFailure(BaseModel):
+    model_config = ConfigDict(extra='forbid')
+    code: str
+    diagnostic: ExcelSavedReviewFormatDiagnostic | None = None
+
+
+class ExcelSavedReviewFormatRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    workbookPathHash: str = Field(pattern=r"^[0-9a-f]{64}$")
+    worksheetNameHash: str = Field(pattern=r"^[0-9a-f]{64}$")
+    startRow: int = Field(ge=1, le=1048576)
+    startColumn: int = Field(ge=1, le=16384)
+    rowCount: int = Field(ge=1, le=20000)
+    columnCount: int = Field(ge=1, le=16384)
+
+
+class ExcelSavedReviewRow(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    height: float = Field(ge=0, le=409, allow_inf_nan=False)
+    customHeight: bool
+    hidden: bool
+
+
+class ExcelSavedReviewFill(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    pattern: Literal['None', 'Solid', 'Unsupported']
+
+
+class ExcelSavedReviewFormat(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    version: Literal[1]
+    rows: list[ExcelSavedReviewRow]
+    fills: list[list[ExcelSavedReviewFill]]
+
+
 class ExcelReviewLayoutPrepareRequest(BaseModel):
     """Window metadata only. Never accept paths, plans, values or window handles."""
     model_config = ConfigDict(extra="forbid")
@@ -189,6 +256,16 @@ class ExcelReviewLayoutPrepareRequest(BaseModel):
     # v2 supports the hidden workbook name; v1 identifies legacy nonce-named sheets.
     copyIdentityVersion: Literal[1, 2] = 1
     viewport: ExcelReviewViewport | None = None
+
+
+class NativeReviewStripCommand(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    session: str = Field(pattern=r"^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$")
+
+
+class NativeReviewStripSession(NativeReviewStripCommand):
+    protocolVersion: Literal[1] = 1
+    state: Literal['ready', 'exit_requested', 'closed', 'expired', 'unavailable']
 
 
 class ExcelReviewPaneMeasurement(BaseModel):
@@ -209,6 +286,7 @@ class ExcelReviewLayoutTicket(BaseModel):
 class ExcelReviewCopySuspendResult(BaseModel):
     status: Literal["suspended"] = "suspended"
     copyRetained: Literal[True] = True
+    restoration: Literal['already_parked', 'kept_current_placement'] | None = None
 
 
 class ExcelReviewCopySelectResult(BaseModel):
@@ -358,6 +436,18 @@ class WriteValuesAction(BaseModel):
         if width == 0 or any(len(row) != width for row in self.values):
             raise ValueError("writeValues 必须是规则二维数组")
         return self
+
+
+class WpsNativeSessionSheet(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    index: int = Field(ge=1, le=16384)
+    name: SheetName
+
+
+class WpsNativeSessionScope(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    workbookPathHash: str = Field(pattern=r"^[0-9a-f]{64}$")
+    sheets: list[WpsNativeSessionSheet] = Field(min_length=1, max_length=20)
 
 
 class SetFillAction(BaseModel):
@@ -4485,3 +4575,28 @@ class WpsCopyContinueRequest(BaseModel):
     registration: WpsExecutionRegisterRequest
     recoveryPackageJson: str = Field(min_length=2)
     noWrite: bool = False
+
+
+class WpsNativeSessionCommand(BaseModel):
+    """Volatile WPS connection command, never persisted as target evidence."""
+    model_config = ConfigDict(extra="forbid")
+    requestId: str = Field(pattern=r"^[0-9a-f-]{36}$")
+    operation: Literal["authorize", "prepare", "commit", "inspect", "discard", "mark", "clearMarks",
+                       "showComparison", "readComparison", "hideComparison", "componentInfo",
+                       "showPanelComparison", "readPanelComparison", "hidePanelComparison", "configureComparison"]
+    scope: WpsNativeSessionScope | None = None
+    plan: AnalysisPlan | None = None
+    trustedLiteral: bool = False
+    sheet: str | None = Field(default=None, min_length=1, max_length=31)
+
+    @model_validator(mode="after")
+    def exact_shape(self):
+        if (self.scope is not None) != (self.operation == "authorize"):
+            raise ValueError("scope only belongs to authorize")
+        if (self.plan is not None) != (self.operation == "prepare"):
+            raise ValueError("plan only belongs to prepare")
+        if self.trustedLiteral and self.operation != "prepare":
+            raise ValueError("literal only belongs to prepare")
+        if self.sheet is not None and self.operation != 'showComparison':
+            raise ValueError('sheet only belongs to showComparison')
+        return self

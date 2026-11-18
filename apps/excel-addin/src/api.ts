@@ -5,6 +5,8 @@ import { waitForPlanning } from "@excel-bro/core/planningReplay";
 import type { PlanningPauseAck } from "./contracts";
 import type { ModelCatalog } from "./contracts";
 import capabilities from "../../../config/capabilities.json";
+import {ExcelSavedFormatError,savedFormatFailure} from './excelSavedFormatFailure';
+import {ExcelReviewLayoutError,reviewLayoutFailure} from './excelReviewLayoutFailure';
 import { modelUsageNotice } from "@excel-bro/core/modelUsageNotice";
 import {
   assertExecutionRecoveryPackage,
@@ -123,7 +125,7 @@ export class ExcelReviewLayoutVersionError extends Error {
   }
 }
 
-async function reviewLayoutRequest(path: "prepare" | "arrange" | "measure" | "close" | "suspend" | "resume" | "select-sheet", body: ExcelReviewCopyCloseRequest | ExcelReviewLayoutPrepareRequest | Pick<ExcelReviewLayoutTicket, 'token'>): Promise<unknown> {
+async function reviewLayoutRequest(path: "prepare" | "arrange" | "measure" | "close" | "suspend" | "resume" | "select-sheet" | "source-format", body: ExcelReviewCopyCloseRequest | ExcelReviewLayoutPrepareRequest | import('./contracts').ExcelSavedReviewFormatRequest | Pick<ExcelReviewLayoutTicket, 'token'>): Promise<unknown> {
   const endpoint = new URL(API_BASE_URL);
   if (!['localhost', '127.0.0.1', '[::1]'].includes(endpoint.hostname) || !['http:', 'https:'].includes(endpoint.protocol)) {
     throw new Error('自动窗口排列仅能连接本机服务，请手动并排查看。');
@@ -133,6 +135,15 @@ async function reviewLayoutRequest(path: "prepare" | "arrange" | "measure" | "cl
     signal: AbortSignal.timeout(capabilities.excelWindowLayout.requestTimeoutMs), redirect: 'error'
   });
   if (!response.ok) {
+    if ((path === 'select-sheet' || path === 'suspend') && response.status === 409) {
+      const detail:unknown = await response.json().catch(() => null);
+      throw new ExcelReviewLayoutError(reviewLayoutFailure(detail,
+        path === 'suspend' ? 'LAYOUT_SUSPEND_UNAVAILABLE' : 'LAYOUT_SELECT_UNAVAILABLE'), path);
+    }
+      if (path === 'source-format' && response.status === 409) {
+        const detail:unknown=await response.json().catch(()=>null);
+        throw new ExcelSavedFormatError(savedFormatFailure(detail));
+      }
     if (response.status === 404 || response.status === 422) throw new Error('本机服务版本不匹配，请重启新版 Excel Bro 本机服务后再试；对比副本已保留。');
     throw new Error('未能核实或调整本次对比窗口，副本已保留；请核对原工作簿与对比窗口后再试。');
   }
@@ -178,12 +189,27 @@ function validateReviewLayout(value: unknown): ExcelReviewLayoutResult {
       !('synchronousScrolling' in value) || typeof value.synchronousScrolling !== 'string' || !['enabled', 'different_instance', 'unavailable'].includes(value.synchronousScrolling)) throw new Error('窗口排列结果未核实，请手动并排查看。');
   return value as ExcelReviewLayoutResult;
 }
+export async function getExcelSavedReviewFormat(request: import('./contracts').ExcelSavedReviewFormatRequest): Promise<import('./contracts').ExcelSavedReviewFormat> {
+  const value = await reviewLayoutRequest('source-format', {workbookPathHash:request.workbookPathHash,
+    worksheetNameHash:request.worksheetNameHash, startRow:request.startRow, startColumn:request.startColumn,
+    rowCount:request.rowCount, columnCount:request.columnCount}) as import('./contracts').ExcelSavedReviewFormat;
+  if (!value || Object.keys(value).sort().join(',') !== 'fills,rows,version' || value.version !== 1 ||
+      !Array.isArray(value.rows) || value.rows.length !== request.rowCount || !value.rows.every(row => row &&
+        Object.keys(row).sort().join(',') === 'customHeight,height,hidden' && Number.isFinite(row.height) && row.height >= 0 && row.height <= 409 &&
+        typeof row.customHeight === 'boolean' && typeof row.hidden === 'boolean') ||
+      !Array.isArray(value.fills) || value.fills.length !== request.rowCount || !value.fills.every(row => Array.isArray(row) &&
+        row.length === request.columnCount && row.every(fill => fill && Object.keys(fill).join(',') === 'pattern' && ['None','Solid','Unsupported'].includes(fill.pattern))))
+    throw new Error('执行前保存格式证据不完整。');
+  return value;
+}
 export async function setExcelReviewCopyViewing(request: ExcelReviewLayoutPrepareRequest, viewing: boolean) {
   const value = await reviewLayoutRequest(viewing ? 'resume' : 'suspend', {
     workbookPathHash: request.workbookPathHash, worksheetNameHash: request.worksheetNameHash, copySheetName: request.copySheetName
   });
   if (viewing) return validateReviewLayout(value);
-  if (!value || typeof value !== 'object' || Object.keys(value).length !== 2 ||
+  if (!value || typeof value !== 'object' ||
+      ('restoration' in value ? (value.restoration !== 'already_parked' && value.restoration !== 'kept_current_placement') ||
+        Object.keys(value).length !== 3 : Object.keys(value).length !== 2) ||
       !('status' in value) || value.status !== 'suspended' || !('copyRetained' in value) || value.copyRetained !== true)
     throw new Error('未能核实比对窗口已收起，副本仍保留。');
   return value as import('./contracts').ExcelReviewCopySuspendResult;
@@ -195,14 +221,19 @@ export async function selectExcelReviewCopySheet(request: ExcelReviewLayoutPrepa
       topRow:request.viewport.topRow,leftColumn:request.viewport.leftColumn}}:{})});
   if (!value || typeof value !== 'object' || Object.keys(value).length !== (request.viewport?2:1) || !('status' in value) || value.status !== 'selected')
     throw new Error('未能核实副本已切换到对应子表。');
-  if (request.viewport) {
-    const receipt=(value as import('./contracts').ExcelReviewCopySelectResult).viewport;
-    if (!receipt || Object.keys(receipt).sort().join(',')!=='copy,original' || ![receipt.original,receipt.copy].every(view=>view &&
-      Object.keys(view).sort().join(',')==='bottomRow,leftColumn,rightColumn,topRow' &&
-      view.topRow===request.viewport!.topRow && view.leftColumn===request.viewport!.leftColumn &&
-      Number.isInteger(view.bottomRow) && Number.isInteger(view.rightColumn) &&
-      view.bottomRow>request.viewport!.focusRow && view.rightColumn>request.viewport!.focusColumn))
+  const preferred = request.viewport;
+  if (preferred) {
+    const receipt = (value as import('./contracts').ExcelReviewCopySelectResult).viewport;
+    if (!receipt || Object.keys(receipt).sort().join(',') !== 'copy,original' ||
+        ![receipt.original, receipt.copy].every(view => view &&
+          Object.keys(view).sort().join(',') === 'bottomRow,leftColumn,rightColumn,topRow' &&
+          view.topRow === preferred.topRow && Number.isInteger(view.leftColumn) &&
+          view.leftColumn >= preferred.leftColumn && view.leftColumn <= preferred.focusColumn &&
+          Number.isInteger(view.bottomRow) && view.bottomRow > preferred.focusRow && view.bottomRow <= 1048576 &&
+          Number.isInteger(view.rightColumn) && view.rightColumn > preferred.focusColumn && view.rightColumn <= 16384) ||
+        receipt.original.leftColumn !== receipt.copy.leftColumn) {
       throw new Error('两侧可见区域未核实，副本已保留；请手动核对视野。');
+    }
   }
   return value as import('./contracts').ExcelReviewCopySelectResult;
 }

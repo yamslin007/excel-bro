@@ -1,4 +1,17 @@
 {
+  "reviewMarkColors": { "fill": "#FFF3B0", "border": "#B8860B" },
+  "wpsNativeSession": {
+    "enabled": true,
+    "developmentOnly": true,
+    "allowedActions": ["writeValues"],
+    "maxCells": 8,
+    "maxTargetSheets": 8,
+    "maxParkedBooks": 8,
+    "maxSessionSeconds": 1800,
+    "maxCommandBytes": 65536,
+    "maxPendingCommands": 8,
+    "maxCommands": 5000
+  },
   "openaiSdkTransport": {
     "maxRequestBytes": 16777216,
     "maxResponseBytes": 8388608,
@@ -41,6 +54,13 @@
     "maxCells": 20000,
     "maxBytes": 8388608
   },
+  "nativeReviewStrip": {
+    "heightPoints": 24,
+    "leaseSeconds": 30,
+    "sessionTtlSeconds": 60,
+    "pollIntervalMs": 500,
+    "maxSessions": 20
+  },
   "excelWindowLayout": {
     "ticketTtlSeconds": 120,
     "maxTickets": 20,
@@ -52,7 +72,7 @@
     "positionTolerancePixels": 4
   },
   "reviewPaneSizing": {
-    "reviewCopyWidthFraction": 0.35,
+    "reviewCopyWidthFraction": 0.5,
     "reviewAiWidthFraction": 0.3,
     "reviewTaskPaneMinWidthCssPx": 320,
     "reviewSheetMinWidthCssPx": 280,

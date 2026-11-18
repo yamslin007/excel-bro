@@ -1,3 +1,7 @@
+import { useCompactComparison } from './hooks/useCompactComparison';
+import { compactOfficeReviewPane } from './compactReviewPane';
+import {beginFormatPhaseTrace, sampleFormatPhase} from './excelFormatPhaseTrace';
+import {FormatTraceCheckpoint} from './components/FormatTraceCheckpoint';
 import { HistoricalExecutionText } from './components/ExecutionResultCard';
 import { ReviewConflictNotice } from './components/ReviewConflictNotice';
 import { useReviewHistoryStatus } from './hooks/useReviewHistoryStatus';
@@ -16,6 +20,7 @@ import {assertOfficeTargetWorksheets, captureOfficeTargetWorksheets, officeRecov
 import { assertOfficeCalculatedSources, assertOfficeCalculatedTargets, captureOfficeCalculatedTargets, captureOfficePendingTargets, assertOfficePendingTargets } from "./excel";
 import { CalculatedSourceChanged, attestCalculatedResult } from "@excel-bro/core/calculatedResultEvidence";
 import { ConversationMessage } from "./components/ConversationMessage";
+import { originRequestText, taskMessageOrigin } from "@excel-bro/core/taskMessageOrigin";
 import { ClarificationMessageIntro } from "./components/ClarificationMessageIntro";
 import { ConversationUtilityButtons } from "./components/ConversationUtilityButtons";
 import { ComposerAppMenu } from "./components/ComposerAppMenu";
@@ -107,10 +112,13 @@ import { currentActionShortLabel } from "@excel-bro/core/currentActionCard";
 import { isHistoryStorageNoticeVisible } from "./components/HistoryStorageNotice";
 import { ResultReview, ReviewNotStartedError } from '@excel-bro/core/resultReview';
 import { ResultReviewBar, resultReviewComposerActive, resultReviewNeedsDecision, resultReviewVisible, reviewStatusBarSuppressedByRecovery } from './components/ResultReviewBar';
-import { excelBeforeComparisonSheets, captureExcelBeforeResult, showExcelBeforeResult, closeExcelNativeComparison, suspendExcelBeforeComparison, activateExcelBeforeComparison, switchExcelBeforeComparison, type ExcelBeforeResult } from './excelNativeComparison';
-import { saveReviewBefore, loadReviewBefore, deleteReviewBefore } from './utils/reviewBeforeStore';
+import { excelBeforeComparisonSheets, loadVerifiedExcelBeforeResult, captureExcelBeforeResult, showExcelBeforeResult, closeExcelNativeComparison, suspendExcelBeforeComparison, activateExcelBeforeComparison, switchExcelBeforeComparison, type ExcelBeforeResult } from './excelNativeComparison';
+import { saveReviewBeforeFirstWrite, loadReviewBefore, deleteReviewBefore } from './utils/reviewBeforeStore';
 import { saveExcelComparisonCopies, loadExcelComparisonCopies } from './excelNativeComparison';
-import { markExcelResult, clearExcelResultMarks, recoverExcelResultMarks, type ExcelResultMarks } from './resultReviewMarkers';
+import { markExcelResult, clearExcelResultMarks, excelReviewMarkRecords, type ExcelResultMarks } from './resultReviewMarkers';
+import { isLegacyReviewMarkNotice } from '@excel-bro/core/reviewMarkRecords';
+import { useReviewMarkRecovery, useLiveReviewMarkFailure } from '@excel-bro/core/useReviewMarkRecovery';
+import { ReviewMarkRecoveryNotice, ReviewMarkHistoryAction } from './components/ReviewMarkRecoveryNotice';
 import type { PlanExecutionResult, ExecutionUndoSnapshot } from './contracts';
 import type { HostWriteAudit } from '@excel-bro/core/hostWriteAudit';
 import {
@@ -338,6 +346,8 @@ import { messageRowPresentation } from "@excel-bro/core/messageRows";
 import { selectCurrentAction } from "@excel-bro/core/currentActionCard";
 import ChangeReviewSummaryCard from "./components/ChangeReviewSummaryCard";
 import OfficeRecoveryChoicesCard from "./components/OfficeRecoveryChoicesCard";
+import {ExecutionLookupHistory, ExecutionLookupNotice} from "./components/ExecutionLookupNotice";
+import {executionLookupDetail, useExecutionLookupNotices} from "@excel-bro/core/useExecutionLookupNotices";
 /*
  * 恢复卡的**可点击那一份**住在输入区上方（`OfficeRecoveryPanel`），消息里只留
  * 只读的 `OfficeRecoveryRecord`。两张共用同一份结论，入口由共享选择器挑出唯一一条。
@@ -437,7 +447,6 @@ import {
 import {
   PENDING_DISCOVERY_CHOOSE_DETAIL,
   PENDING_DISCOVERY_TRUNCATED_DETAIL,
-  PENDING_DISCOVERY_UNAVAILABLE_DETAIL,
   pendingExecutionCandidateLabel,
   type PendingExecutionCandidate
 } from "@excel-bro/core/pendingExecutionDiscovery";
@@ -1054,22 +1063,13 @@ export default function App() {
   const [resumedReviewTitle, setResumedReviewTitle] = useState('');
   const [reviewUpdateOnly,setReviewUpdateOnly]=useState(false);
   const [resultReview] = useState(() => new ResultReview<ExcelBeforeResult, ResultReceipt, ExcelResultMarks, ExcelNativeComparison>());
-  /*
-   * 刷新/重载后认领**上一次**遗留的审阅标记。
-   *
-   * 标记只存在于工作簿的条件格式里，内存里的会话对象随刷新消失；没有这一步，
-   * 那些边框会一直留在表上，而加载项既不认识它们也不敢按区域批量删。
-   * 优先核对规则 id + 完整随机公式；id 缺失时仅接受原区域内唯一完整公式匹配。
-   */
-  const recoveredMarks = useRef(false);
-  useEffect(() => {
-    if (recoveredMarks.current) return;
-    recoveredMarks.current = true;
-    void recoverExcelResultMarks().then(note => {
-      if (note) appendMessage({ role: "system", text: note });
-    }).catch(() => { /* 认领失败不能影响面板启动 */ });
-  }, []);
+  const reviewMarkerOwner = useRef<{ identity: string; executionId: string } | null>(null);
+  const markOfficeReview = (plan: AnalysisPlan, identity: string, executionId: string) => {
+    reviewMarkerOwner.current = { identity, executionId };
+    return markExcelResult(plan, identity, executionId);
+  };
   const resultReviewState = useSyncExternalStore(resultReview.subscribe, resultReview.getSnapshot, resultReview.getSnapshot);
+  const compactComparison = useCompactComparison(resultReview, resultReviewState, compactOfficeReviewPane);
   /*
    * 收尾状态**留在消息里**，不靠固定条保留。
    *
@@ -1359,7 +1359,7 @@ export default function App() {
   } = useUIState(
     resultReviewState.comparing || (resultReviewState.phase === 'reviewing' && resultReviewState.pending) ||
       excelReviewBlocksNewCopy(nativeComparison.review) || nativeComparison.pending,
-    resultReview.getComparisonCopy() ??
+    compactComparison.hostHidden ? undefined : resultReview.getComparisonCopy() ??
       (excelReviewBlocksNewCopy(nativeComparison.review) ? nativeComparison.review?.session : undefined), reviewPaneRearm);
 
   const themeApi = useTheme();
@@ -1789,12 +1789,13 @@ export default function App() {
     candidates: PendingExecutionCandidate[];
     truncated: boolean;
   } | null>(null);
-  /** 发现本身的失败（服务不可达、身份被拒、响应不合规）。与"没有未完成任务"分开表达。 */
+  /** 已找到执行，但审阅无法重建时的说明。查询异常由 officeLookup 单独展示。 */
   const [officeDiscoveryFailure, setOfficeDiscoveryFailure] = useState<string | null>(null);
   /** 当前工作簿的**已保存**身份；变化即触发重新发现（挂载、另存为、切簿）。 */
   const [officeRecoveryIdentityKey, setOfficeRecoveryIdentityKey] = useState<string | null>(
     () => currentOfficeRecoveryIdentity()
   );
+  const officeLookup = useExecutionLookupNotices("office", sourceMode === "workbook" ? officeRecoveryIdentityKey : null);
   /**
    * 用户在**本次会话**里确认过的授权范围（`null` = 还没确认过）。
    *
@@ -2118,6 +2119,7 @@ export default function App() {
     void resultReview.start(candidate.id, {
       isCurrent,
       prepare: async () => {
+        await sampleFormatPhase('plan-ready-before-prepare');
         if (sdkBridge.failure()) throw new Error('本轮本地读取未通过现场核对，请重新读取后生成结果；原表未写入。');
         if (!(await targetGuard.check()) || !isCurrent()) throw new Error('当前计划或授权已变化，未执行。');
         unmarkPlanVerified(candidate.plan.id);
@@ -2145,21 +2147,25 @@ export default function App() {
           { plan: executionPlan, authorization: candidate.authorization, workbookIdentity: candidate.identity,
             requestMessageId: candidate.id },
           (result, registered) => { observed = result; persistence = registered ? 'ledger' : 'session'; },
-          operationId => { reviewExecutionOperationIdRef.current = { key: candidate.id, operationId }; });
+          async operationId => {
+            reviewExecutionOperationIdRef.current = { key: candidate.id, operationId };
+            if (!('comparisonUnavailable' in before) && !await saveReviewBeforeFirstWrite(candidate.identity, operationId, candidate.authorization, executionPlan.id, before))
+              appendMessage({role:'system',text:'首写前快照未能保存到本机；当前窗格仍保留真实快照，重连后整表对比将不可用。'});
+          });
         const result = observed as PlanExecutionResult | null;
         if (!succeeded || !result) throw new Error('执行未完成，请查看执行记录和恢复入口；不会自动重试。');
-        if (result.undoSnapshot?.executionId && !await saveReviewBefore('office', candidate.identity, result.undoSnapshot.executionId, candidate.authorization, before))
-          appendMessage({ role: 'system', text: '执行前快照保留在当前窗格；本机持久存储不可用，刷新后可能无法重新打开完整比对。' });
+
         return { executionId: result.undoSnapshot?.executionId ?? '', persistence, verified: result.verification.status === 'verified',
           undoable: result.undoSnapshot?.postStateCoverage === 'complete', undo: result.undoSnapshot ?? null };
       },
-      mark: () => markExcelResult(executionPlan, candidate.identity),
+      mark: receipt => markOfficeReview(executionPlan, candidate.identity, receipt.executionId),
       clearMarker: clearExcelResultMarks,
       comparisonSheets: excelBeforeComparisonSheets,
       showBefore: (before, _receipt, sheet) => showExcelBeforeResult(before, candidate.identity, executionPlan, candidate.authorization, sheet),
       comparisonHelp: copy => ({ scope: copy.comparisonScope, layout: copy.comparisonLayoutHelp }),
       comparisonNotice: copy => copy.comparisonNotice ?? null,
       suspendComparison: suspendExcelBeforeComparison,
+      exitNotice: copy => copy.exitNotice,
       saveComparisons: (receipt, copies) => saveExcelComparisonCopies(candidate.identity, receipt.executionId, copies),
       activateComparison: activateExcelBeforeComparison,
       switchComparison: switchExcelBeforeComparison,
@@ -2710,26 +2716,24 @@ export default function App() {
     if (officeRecoveryAttachStartedRef.current) return;
     officeRecoveryAttachStartedRef.current = true;
     const pending = loadPendingOfficeExecution();
-    if (!pending) return;
+    const identity = currentOfficeRecoveryIdentity();
+    if (!pending || !identity || pending.workbookIdentity !== identity) return;
     officeIndexAttachRef.current = true;
+    let active = true;
+    const isCurrent = () => active && currentOfficeRecoveryIdentity() === identity;
 
     const attach = async () => {
       let persisted;
       try {
-        persisted = await getOfficeExecutionContinuation(pending.operationId,getOfficeExecutionStatus);
+        persisted = await readOfficeExecutionForWorkbook(pending.operationId, identity);
+        if (!isCurrent()) return;
+        officeLookup.resolved(identity, pending.operationId);
         if(persisted.operationId!==pending.operationId){pending.operationId=persisted.operationId;savePendingOfficeExecution(pending);}
         markServerOnline();
       } catch (reason) {
-        if (isLocalServiceConnectionError(reason)) {
-          markServerOffline();
-          return;
-        }
-        appendOfficeExecutionNotice(
-          pending,
-          `无法找回上次 Office 写入任务：${
-            reason instanceof Error ? reason.message : String(reason)
-          }。没有创建新执行，也没有再次写入。`
-        );
+        if (!isCurrent()) return;
+        if (isLocalServiceConnectionError(reason)) markServerOffline();
+        officeLookup.failed(identity, pending.operationId, executionLookupDetail(reason));
         return;
       }
 
@@ -2753,12 +2757,14 @@ export default function App() {
        * 这里同样先取一次证据（只读），让"来源/现场"的结论也有出处。
        */
       const evidence = await officeRecoveryEvidenceFor(persisted);
+      if (!isCurrent()) return;
       const notice = officeRecoveryNoticeFor(persisted, evidence);
       appendOfficeExecutionNotice(pending, notice.text, notice.card);
       officeSelectedRecoveryRef.current = { operationId: pending.operationId, source: "auto" };
     };
 
     void attach();
+    return () => { active = false; };
   }, []);
 
   /**
@@ -2845,7 +2851,7 @@ export default function App() {
     void discoverOfficeRecovery(officeRecoveryIdentityKey, isCurrent);
     return () => {
       // 依赖变化（身份/范围）即作废旧代数，迟到的响应不会再落到界面上。
-      if (officeDiscoveryGenerationRef.current === generation) officeDiscoveryGenerationRef.current += 1;
+      officeDiscoveryGenerationRef.current += 1;
     };
     // Scope/identity changes only repeat GET + local judgment, never claim/reconcile/write.
     // eslint-disable-next-line react-hooks/exhaustive-deps
@@ -2865,7 +2871,7 @@ export default function App() {
         current,
         nextMessage,
         activeActivityMessageIdRef.current
-      )
+      ), message.taskOriginLabel ? chatHistory.activeConversationId : undefined
     );
     if (message.plan) enqueueProducedPlan(id, message.plan, Boolean(message.staleSourceConfirm));
     return id;
@@ -3578,7 +3584,7 @@ export default function App() {
       setReviewUpdateOnly(Boolean(completed.parentOperationId));
       setResumedReviewTitle(completed.plan.title);
       await resultReview.adoptCompleted(`recovered:${completed.operationId}`,
-        await loadReviewBefore<ExcelBeforeResult>('office', completed.workbookIdentity, completed.operationId, completed.authorizedSheetNames) ??
+        await loadVerifiedExcelBeforeResult(completed.workbookIdentity, completed.operationId, completed.plan, completed.authorizedSheetNames) ??
           {comparisonUnavailable:'这次中断执行没有保留完整的执行前表快照；局部恢复点仍可用于放弃，但不能作为整表双视图。'},
         {executionId:completed.operationId,verified:result.verification.status === 'verified',
           undoable:undo?.postStateCoverage === 'complete',undo}, {
@@ -3586,13 +3592,14 @@ export default function App() {
             resultLive.current.workbookIdentity === completed.workbookIdentity &&
             resultLive.current.authorization === facts.authorization &&
             resultLive.current.conversationId === facts.conversationId,
-          mark: () => markExcelResult(completed.plan, completed.workbookIdentity),
+          mark: receipt => markOfficeReview(completed.plan, completed.workbookIdentity, receipt.executionId),
           clearMarker: clearExcelResultMarks,
           comparisonSheets: excelBeforeComparisonSheets,
           showBefore: (before, _receipt, sheet) => showExcelBeforeResult(before, completed.workbookIdentity, completed.plan, completed.authorizedSheetNames, sheet),
           comparisonHelp: copy => ({ scope: copy.comparisonScope, layout: copy.comparisonLayoutHelp }),
       comparisonNotice: copy => copy.comparisonNotice ?? null,
           suspendComparison: suspendExcelBeforeComparison,
+          exitNotice: copy => copy.exitNotice,
           saveComparisons: (receipt, copies) => saveExcelComparisonCopies(completed.workbookIdentity, receipt.executionId, copies),
           activateComparison: activateExcelBeforeComparison,
           switchComparison: switchExcelBeforeComparison,
@@ -4346,7 +4353,11 @@ export default function App() {
     isCurrent: () => boolean
   ): Promise<{ kind: "adopted"; ready: boolean } | { kind: "settled" } | { kind: "blocked" }> => {
     officeLedgerStates.current.set(state.operationId,state);
-    if (resultReview.getSnapshot().executionId===state.operationId && resultReview.getSnapshot().phase==='retained') return {kind:'settled'};
+    const reviewing = resultReview.getSnapshot();
+    if (reviewing.executionId === state.operationId) {
+      if (reviewing.phase === "retained") return {kind:"settled"};
+      if (reviewing.phase === "reviewing") return {kind:"adopted",ready:true};
+    }
     const result = isPlanExecutionResult(state.result) ? state.result : null;
     const undo = result?.undoSnapshot ?? null;
     let currentSheets: string[] = [];
@@ -4392,7 +4403,9 @@ export default function App() {
      * 迟到的读数不许画到已经换了的现场上。
      */
     const recorded = state.authorizedSheetNames;
-    const savedBefore = await loadReviewBefore<ExcelBeforeResult>('office', state.workbookIdentity, state.operationId, recorded);
+    const savedBefore = await loadVerifiedExcelBeforeResult(state.workbookIdentity, state.operationId, state.plan, recorded);
+    if (!isCurrent()) return { kind: "adopted", ready: false };
+    reviewMarkerOwner.current = { identity: state.workbookIdentity, executionId: state.operationId };
     setReviewUpdateOnly(Boolean(state.parentOperationId));
     const adopted = await resultReview.adoptCompleted(
       `restored-review:${state.operationId}`,
@@ -4413,7 +4426,7 @@ export default function App() {
         isCurrent: () =>
           currentOfficeWorkbookIdentity() === state.workbookIdentity &&
           resultLive.current.workbookIdentity === state.workbookIdentity,
-        mark: () => markExcelResult(state.plan, state.workbookIdentity),
+        mark: async () => { throw new Error('恢复审阅不创建新高亮。'); },
         clearMarker: clearExcelResultMarks,
         comparisonSheets: excelBeforeComparisonSheets,
         showBefore: (before, _receipt, sheet) =>
@@ -4421,6 +4434,7 @@ export default function App() {
         comparisonHelp: copy => ({ scope: copy.comparisonScope, layout: copy.comparisonLayoutHelp }),
       comparisonNotice: copy => copy.comparisonNotice ?? null,
         suspendComparison: suspendExcelBeforeComparison,
+        exitNotice: copy => copy.exitNotice,
         loadComparisons: receipt => loadExcelComparisonCopies(state.workbookIdentity, receipt.executionId),
         saveComparisons: (receipt, copies) => saveExcelComparisonCopies(state.workbookIdentity, receipt.executionId, copies),
         activateComparison: activateExcelBeforeComparison,
@@ -4456,7 +4470,7 @@ export default function App() {
         },
         accepted: () => markPlanVerified(state.plan.id)
       },
-      { restored: true }
+      { restored: true, skipMarker: true }
     );
     if (!isCurrent()) return { kind: "adopted", ready: false };
     if (!adopted) {
@@ -4486,6 +4500,16 @@ export default function App() {
    *
    * 阻断时不写本机索引：索引会让下一次挂载直接挂接这条执行，而**当前这条本来就不能跑**。
    */
+  const readOfficeExecutionForWorkbook = (operationId: string, identity: string) =>
+    getOfficeExecutionContinuation(operationId, async id => {
+      const state = await getOfficeExecutionStatus(id);
+      if (state.operationId !== id || state.workbookIdentity !== identity ||
+          currentOfficeRecoveryIdentity() !== identity) {
+        throw new Error("执行记录与当前工作簿不匹配。");
+      }
+      return state;
+    });
+
   const adoptOfficeRecoveryCandidate = async (
     candidate: { operationId: string },
     isCurrent: () => boolean,
@@ -4498,19 +4522,23 @@ export default function App() {
     | { kind: "blocked" }
   > => {
     // 先清候选列表：无论结果如何，用户都已经（或自动）做出了选择，不该停在两份入口上。
+    const identity = currentOfficeRecoveryIdentity();
+    if (!identity) return { kind: "abandoned" };
     if (source === "selected") setOfficeRecoveryChoices(null);
     let state: OfficeExecutionState | null = null;
+    let failure: unknown;
     try {
-      state = await getOfficeExecutionContinuation(candidate.operationId,getOfficeExecutionStatus);
-    } catch {
-      state = null;
+      state = await readOfficeExecutionForWorkbook(candidate.operationId, identity);
+    } catch (error) {
+      failure = error;
     }
-    if (!isCurrent()) return { kind: "abandoned" };
+    if (!isCurrent() || currentOfficeRecoveryIdentity() !== identity) return { kind: "abandoned" };
     if (!state) {
       // 发现说"有"、状态却读不出：不许退化成"没有未完成任务"。
-      setOfficeDiscoveryFailure(PENDING_DISCOVERY_UNAVAILABLE_DETAIL);
+      officeLookup.failed(identity, candidate.operationId, executionLookupDetail(failure));
       return { kind: "unavailable" };
     }
+    officeLookup.resolved(identity, candidate.operationId);
     if (state.status === "completed") {
       /*
        * 已完成的记录**不是**"待续写"：挂载那条路已经负责"找回完成回执"（并回收本机
@@ -4583,18 +4611,22 @@ export default function App() {
     if (!current) return;
     if (officeRecoveryActionLock.current) return;
     const operationId = current.operationId;
+    const identity = currentOfficeRecoveryIdentity();
+    if (!identity) return;
     let latest: OfficeExecutionState | null = null;
+    let failure: unknown;
     try {
-      latest = await getOfficeExecutionContinuation(operationId,getOfficeExecutionStatus);
-    } catch {
-      latest = null;
+      latest = await getOfficeExecutionContinuation(operationId, getOfficeExecutionStatus);
+    } catch (error) {
+      failure = error;
     }
-    if (!isCurrent()) return;
+    if (!isCurrent() || currentOfficeRecoveryIdentity() !== identity) return;
     if (!latest) {
       // 读不到时**保留卡片**：清卡等于把用户的入口弄丢。
-      setOfficeDiscoveryFailure(PENDING_DISCOVERY_UNAVAILABLE_DETAIL);
+      officeLookup.failed(identity, operationId, executionLookupDetail(failure));
       return;
     }
+    officeLookup.resolved(identity, operationId);
     const readiness = officeResumeReadinessFor(latest);
     if (!isCurrent() || officeRecoveryActionLock.current) return;
     if (officeSelectedRecoveryRef.current?.operationId !== operationId) return;
@@ -4631,9 +4663,9 @@ export default function App() {
    *
    * 全程只读：不 claim、不补记、不推进 revision、不写单元格。
    */
-  const discoverOfficeRecovery = async (identity: string | null, isCurrent: () => boolean): Promise<void> => {
+  const discoverOfficeRecovery = async (identity: string | null, isCurrent: () => boolean, scanOnly = false): Promise<void> => {
     if (sourceMode !== "workbook" || officeRecoveryActionLock.current) return;
-    const selected = officeSelectedRecoveryRef.current;
+    const selected = scanOnly ? null : officeSelectedRecoveryRef.current;
     /*
      * 用户已经点过一条：那张卡就是用户的决定，自动发现不许改判或退回候选列表。
      * 但身份/授权变化后必须对**同一条**重算结论（`reverifySelectedOfficeRecovery`）。
@@ -4648,7 +4680,7 @@ export default function App() {
      * 索引在时由挂载效应独占这条记录（同一个 GET 不查第二次）；这里只在"挂载效应
      * 没有接手"的情况下才读索引 —— 那是"索引存在但这一轮没跑挂载效应"的兜底。
      */
-    const pending = officeIndexAttachRef.current ? null : loadPendingOfficeExecution();
+    const pending = scanOnly || officeIndexAttachRef.current ? null : loadPendingOfficeExecution();
     let actionable = false;
     if (pending && identity !== null && pending.workbookIdentity === identity) {
       const adopted = await adoptOfficeRecoveryCandidate({ operationId: pending.operationId }, isCurrent, "auto");
@@ -4666,18 +4698,19 @@ export default function App() {
       return;
     }
     const outcome = await discoverOfficePendingExecutions({ identity: () => identity });
-    if (!isCurrent()) return;
+    if (!isCurrent() || currentOfficeRecoveryIdentity() !== identity) return;
     if (outcome.kind === "no_identity") return;
     if (outcome.kind === "unavailable") {
       // 已经摆着一条卡时，只把"暂时读不到"挂出去；清卡等于把入口弄丢。
-      setOfficeDiscoveryFailure(outcome.reason ? `${outcome.detail}（${outcome.reason}）` : outcome.detail);
+      officeLookup.failed(identity, null, outcome.reason || outcome.detail);
       return;
     }
     const selection = outcome.selection;
     if (selection.kind === "mismatch") {
-      setOfficeDiscoveryFailure(selection.detail);
+      officeLookup.failed(identity, null, selection.detail);
       return;
     }
+    officeLookup.resolved(identity, null);
     if (selection.kind === "none") {
       // "这个工作簿没有未完成执行"不等于"把已有结论清掉"：只在确实没有卡片时收尾。
       if (!pending) {
@@ -4694,6 +4727,17 @@ export default function App() {
     if (officeSelectedRecoveryRef.current?.operationId === selection.candidate.operationId) return;
     await adoptOfficeRecoveryCandidate(selection.candidate, isCurrent, "auto");
   };
+
+  function recheckOfficeExecutionLookup(operationId: string | null) {
+    const identity = currentOfficeRecoveryIdentity();
+    if (busy || officeRecoveryActionLock.current || sourceMode !== "workbook" || !identity || identity !== officeRecoveryIdentityKey) return;
+    return officeLookup.recheck(operationId, async () => {
+      const generation = ++officeDiscoveryGenerationRef.current;
+      const isCurrent = () => generation === officeDiscoveryGenerationRef.current && currentOfficeRecoveryIdentity() === identity;
+      if (operationId === null) await discoverOfficeRecovery(identity, isCurrent, true);
+      else await adoptOfficeRecoveryCandidate({ operationId }, isCurrent, "auto");
+    });
+  }
 
   /** 用户显式点选一条候选：只有这一步会把"发现结果"变成"这张卡"。 */
   const selectOfficeRecoveryCandidate = async (candidate: PendingExecutionCandidate): Promise<void> => {
@@ -5217,6 +5261,7 @@ export default function App() {
   ): Promise<void> {
     const resume = message.planningResume;
     if (!resume || planningResumeInFlightRef.current || (busy && !inspectOnly)) return;
+    await sampleFormatPhase('before-planning-resume');
     let inspectAfterPause: ChatMessage | null = null;
     const requestId = resume.requestId ?? messageId();
     const turnController = new AbortController();
@@ -5751,6 +5796,7 @@ export default function App() {
       if (planningResumeInFlightRef.current === turnController) {
         planningResumeInFlightRef.current = null;
       }
+      await sampleFormatPhase('after-planning-resume');
       // 本次继续到此为止：桥收尾（保留绑定给结果卡按引用取值），并让在途的
       // drain 作废 —— 迟到的事件不能落进下一轮。
       if (ownsTurn) sdkBridge.end();
@@ -6381,6 +6427,7 @@ export default function App() {
   }
 
   async function confirmSheetSelection(isCurrent: () => boolean): Promise<boolean> {
+    await sampleFormatPhase('before-sheet-confirmation');
     scopeCommitLock.current = true;
     setScopeCheckingCommit(true);
     setScopeConfirmationError("");
@@ -6564,6 +6611,7 @@ export default function App() {
     } finally {
       scopeCommitLock.current = false;
       setScopeCheckingCommit(false);
+      await sampleFormatPhase('after-sheet-confirmation');
     }
   }
 
@@ -6862,6 +6910,8 @@ export default function App() {
     if (!workbook) return "skipped";
     if (!(await targetGuard.checkForAnalysis())) return "skipped";
     let activityOutcome: TurnPlanningOutcome = "planned";
+    const planningTurnId = turnId?.trim() || `turn-${messageId()}`;
+    const planningOrigin = taskMessageOrigin((preparedWorkbook ?? workbook).name, planningTurnId);
     const planningController = turnAbortRef.current;
     planningReadPolicy = planningReadPolicyForModel(effectiveModelId, planningReadPolicy);
     setStatus("planning");
@@ -7047,7 +7097,6 @@ export default function App() {
         detail: "已核对本轮授权范围并整理请求；尚未生成预览或写入工作表。"
       });
       // 任务 ID 必须由本端确定：缺省时服务端会自己生成，客户端就再也对不上桥。
-      const planningTurnId = turnId?.trim() || `turn-${messageId()}`;
       const bridgeReady = await sdkBridge.begin({
         taskId: planningTurnId,
         workbookName: plannedWorkbook.name,
@@ -7420,6 +7469,7 @@ export default function App() {
       } else {
         appendMessage({
           role: "system",
+          taskOriginLabel: planningOrigin,
           text:
             reason instanceof Error
               ? reason.message
@@ -8736,6 +8786,8 @@ export default function App() {
       setPrompt(enteredText);
       return;
     }
+    beginFormatPhaseTrace();
+    await sampleFormatPhase('send-entry-before-analysis');
     // /function 短链：绕开 planner（checkIntent/streamAssistantResponse），
     // 命中式单发生成原生公式 + 首格真实试算 + 预览卡。
     if (enteredText.startsWith("/function ") && inputImages.length === 0) {
@@ -8771,17 +8823,21 @@ export default function App() {
           message.clarification?.status === "pending" && !message.clarification.localMapping
       );
     const answeringClarification = !options?.messageOnlyContinuation && Boolean(enteredText) && Boolean(pendingClarification);
+    let inputMessageId: string | undefined;
     if (!answeringClarification && options?.targetConfirmedRetry !== true && !options?.restartingAnalysis) {
-      scopeNoticeTaskRef.current = appendMessage({
+      inputMessageId = appendMessage({
         role: "user",
         text: enteredText || "请结合附件图片分析当前工作簿。",
         attachmentNames: inputImages.map((image) => image.name)
       });
+      scopeNoticeTaskRef.current = inputMessageId;
       setPrompt("");
     }
     // 转向重跑：把被打断那句的意图并进这句，让 checkIntent 收到完整承接式需求。
     // 仅影响送模型与缓存的意图文本（intentText），气泡仍只显示用户实际输入（text）。
     const steerBasePrompt = steerBasePromptRef.current;
+    const inputOrigin = taskMessageOrigin(originalTarget?.name ?? workbook?.name,
+      inputMessageId ?? options?.activityMessageId ?? pendingClarification?.id, inputMessageId);
     steerBasePromptRef.current = null;
     const standaloneStructuralIntent =
       sourceMode === "workbook"
@@ -8886,7 +8942,7 @@ export default function App() {
       else {
         setPrompt(text);
         if (isLocalServiceConnectionError(reason)) markServerOffline();
-        appendMessage({ role: "system", text: reason instanceof Error ? reason.message : "消息理解失败，尚未读取工作表。" });
+        appendMessage({ role: "system", taskOriginLabel: inputOrigin, text: reason instanceof Error ? reason.message : "消息理解失败，尚未读取工作表。" });
         finishActivity("failed", "消息理解未完成；未读取工作表");
       }
       return;
@@ -9043,6 +9099,7 @@ export default function App() {
         }
         appendMessage({
           role: "system",
+          taskOriginLabel: inputOrigin,
           text:
             reason instanceof Error
               ? `读取工作表结构失败：${reason.message}`
@@ -9259,6 +9316,7 @@ export default function App() {
       }
       appendMessage({
         role: "system",
+        taskOriginLabel: inputOrigin,
         text:
           reason instanceof Error
             ? reason.message
@@ -9477,7 +9535,9 @@ export default function App() {
        * 而把"未执行 / 正在执行 / 需要核对"这些纯状态也算进来，就会让一条状态行
        * 把真正要点的恢复卡挤成 chip。
        */
-      review: !resultReviewState.conflict && resultReviewNeedsDecision(resultReviewState),
+      review: !resultReviewState.conflict && resultReviewNeedsDecision(resultReviewState) &&
+        !(reviewMarkerOwner.current?.executionId === resultReviewState.executionId &&
+          reviewMarkerOwner.current?.identity !== officeRecoveryIdentityKey),
       /*
        * 终态（撤销 / 放弃 / 收尾）**不占固定区域**：它已经没有下一步可做，
        * 留在主视图或 chip 行里就成了"还有一件待办"的假象（2026-11-01）。
@@ -9742,7 +9802,7 @@ export default function App() {
      * 执行"，否则「本次执行需要核对」状态卡会和恢复操作区叠在一起。它不参与任何
      * 执行 / 撤销 / 授权判据。
      */
-    onOfficeOperationId?: (operationId: string) => void
+    onOfficeOperationId?: (operationId: string) => void | Promise<void>
   ): Promise<boolean> {
     const deletionState = () => JSON.stringify({ identity: resultLive.current.workbookIdentity,
       authorization: resultLive.current.authorization, conversation: resultLive.current.conversationId,
@@ -9956,7 +10016,8 @@ export default function App() {
     }
 
     const operationId = `execution-${messageId()}`;
-    onOfficeOperationId?.(operationId);
+    const executionOrigin = taskMessageOrigin(workbook?.name, operationId);
+    await onOfficeOperationId?.(operationId);
     const authorizedSheetNames = forceLocal
       ? [workbook!.activeWorksheet]
       : selectedNamesFor(workbook!);
@@ -10223,7 +10284,7 @@ export default function App() {
       if (reason instanceof RecoveryProbeCancelledError || reason instanceof ReviewNotStartedError) {
         workbookActivityStatus = "failed";
         workbookActivitySummary = reason.message;
-        appendMessage({ role: "system", text: reason.message });
+        appendMessage({ role: "system", taskOriginLabel: executionOrigin, text: reason.message });
         if (onResultReview) throw new ReviewNotStartedError(reason.message);
         return false;
       }
@@ -10231,7 +10292,7 @@ export default function App() {
         workbookActivityStatus = "warning";
         workbookActivitySummary = reason.message;
         if (nativeReview) {
-          appendMessage({ role: "system", text: `${reason.message}原生审阅已失效，请关闭副本并重新生成预览；不能跳过并排审阅直接写入旧结果。` });
+          appendMessage({ role: "system", taskOriginLabel: executionOrigin, text: `${reason.message}原生审阅已失效，请关闭副本并重新生成预览；不能跳过并排审阅直接写入旧结果。` });
           return false;
         }
         if (directRecheck) {
@@ -10284,6 +10345,7 @@ export default function App() {
         pushUndoSnapshot(reason.undoSnapshot);
         appendMessage({
           role: "system",
+          taskOriginLabel: executionOrigin,
           text: `${reason.message}。${
             succeeded > 0
               ? `已有 ${succeeded} 步成功写入当前工作簿；`
@@ -10320,6 +10382,7 @@ export default function App() {
       appendMessage({
         role: "system",
         text: reason instanceof Error ? reason.message : "执行计划失败",
+        taskOriginLabel: executionOrigin,
         officeExecutionId: officeState ? operationId : undefined,
         officeResume:
           officeState &&
@@ -11422,18 +11485,54 @@ export default function App() {
   const reviewHistoryExecutionIds=messages.map(m=>m.executedExecutionId??(m.executedPlanId?m.officeExecutionId:undefined));
   const reviewHistoryStatus = useReviewHistoryStatus('office', officeRecoveryIdentityKey,
     [...reviewHistoryExecutionIds,...officeLedgerStates.current.keys()], resultReviewState,officeLedgerStates.current);
-  const reviewComposerMode = !resultReviewState.conflict && resultReviewComposerActive(resultReviewState, answeringClarification, composerComposing);
+  const reviewMarkIdentity = sourceMode === "workbook" ? officeRecoveryIdentityKey : null;
+  const reviewMarks = useReviewMarkRecovery<ExcelResultMarks>({
+    host: "office", identity: reviewMarkIdentity, readIdentity: currentOfficeRecoveryIdentity,
+    live: resultReviewState, store: excelReviewMarkRecords, load: getOfficeExecutionStatus,
+    canClear: record => record.ready === true && record.entries.every(entry => Boolean(entry.sheetId)),
+    clear: clearExcelResultMarks,
+    openLive: id => {
+      const owner = reviewMarkerOwner.current;
+      const current = resultReview.getSnapshot();
+      if (owner?.identity !== reviewMarkIdentity || owner?.executionId !== id ||
+          current.executionId !== id || current.phase !== 'reviewing') return false;
+      setDockPinned('review');
+      return true;
+    },
+    openPending: async (execution, isCurrent) => {
+      if (running || !isCurrent()) return;
+      const current = resultReview.getSnapshot();
+      if (current.phase === 'reviewing' && current.executionId !== execution.operationId) return;
+      const fresh = await getOfficeExecutionStatus(execution.operationId).catch(() => null);
+      if (!fresh || !isCurrent() || fresh.operationId !== execution.operationId ||
+          fresh.workbookIdentity !== execution.workbookIdentity || fresh.status !== 'completed' ||
+          !reviewNeedsAttention(fresh.review?.state ?? null)) return;
+      const opened = await restoreOfficeResultReview(fresh, isCurrent);
+      if (isCurrent() && opened.kind === 'adopted') setDockPinned('review');
+    }
+  });
+  const liveMarkFailure = useLiveReviewMarkFailure('office', reviewMarkIdentity, reviewMarkerOwner.current,
+    resultReviewState, currentOfficeRecoveryIdentity, () => resultReview.retryMarkerCleanup(resultReviewState.key ?? ''));
+  const reviewMarkOnAnotherBook = reviewMarkerOwner.current?.executionId === resultReviewState.executionId &&
+    reviewMarkerOwner.current?.identity !== reviewMarkIdentity && sourceMode === 'workbook';
+  const visibleReviewState = reviewMarkOnAnotherBook
+    ? { ...resultReviewState, phase: 'idle' as const, markerPending: false, notice: null, conflict: null }
+    : resultReviewState.markerPending && reviewMarkerOwner.current?.executionId === resultReviewState.executionId
+      ? { ...resultReviewState, markerPending: false, notice: resultReviewState.decisionPending ? resultReviewState.notice : null }
+      : resultReviewState;
+  const reviewComposerMode = !visibleReviewState.conflict && resultReviewComposerActive(visibleReviewState, answeringClarification, composerComposing);
   const reviewBarNode = (
-    <ResultReviewBar updateOnly={reviewUpdateOnly} inComposer={reviewComposerMode} paneNeedsResize={comparisonPaneNeedsResize} state={resultReviewState} title={resumedReviewTitle || resultCandidate?.plan.title || ''}
+      <ResultReviewBar stripIssue={compactComparison.stripIssue} updateOnly={reviewUpdateOnly} inComposer={reviewComposerMode} paneNeedsResize={comparisonPaneNeedsResize} state={visibleReviewState} title={resumedReviewTitle || resultCandidate?.plan.title || ''}
       compareUnavailable={reviewCompareUnavailable(resultCandidate, resultReviewState.key)}
-      onComparisonSheet={sheet => void resultReview.compare(resultReviewState.key ?? '', sheet)}
-      onCompare={() => void resultReview.compare(resultReviewState.key ?? '')}
-      onExitComparison={() => void ResultReview.prototype.exitComparison.call(resultReview, resultReviewState.key ?? '')}
+      onComparisonSheet={sheet => void compactComparison.compare(sheet)}
+      onCompare={() => void compactComparison.compare()}
+      onExitComparison={() => void compactComparison.exit()}
       onConfirm={() => void resultReview.confirm(resultReviewState.key ?? '')}
       onDiscard={() => void resultReview.discard(resultReviewState.key ?? '')}
       onRetryCopy={() => void resultReview.retryCopyCleanup(resultReviewState.key ?? '')}
       onRetryDecision={() => void resultReview.retryDecision(resultReviewState.key ?? '')}
-      onRetryMarker={() => void resultReview.retryMarkerCleanup(resultReviewState.key ?? '')} />
+      onRetryMarker={reviewMarkerOwner.current?.executionId !== resultReviewState.executionId
+        ? () => void resultReview.retryMarkerCleanup(resultReviewState.key ?? '') : undefined} />
   );
 
   /*
@@ -11449,7 +11548,8 @@ export default function App() {
    * 照旧单独渲染，不同执行身份绝不因为挨得近就合并。
    */
   const feedbackGrouping = groupOperationFeedback(messages);
-  const messageRowChrome = messageRowPresentation(messages.map((message) => ({
+  const displayedMessages = messages.filter(message => !isLegacyReviewMarkNotice(message));
+  const messageRowChrome = messageRowPresentation(displayedMessages.map((message) => ({
     role: message.role,
     text: message.text,
     segmentId: message.replySegment?.id ?? null,
@@ -11562,8 +11662,8 @@ export default function App() {
     { id: "history-storage", label: "对话历史存储", kind: "notice" },
     isHistoryStorageNoticeVisible(historyStorageStatus) && <HistoryStorageNotice status={historyStorageStatus} />
   );
-  const reviewStatusBarVisible = !resultReviewState.conflict && resultReviewState.phase !== 'retained' && !reviewComposerMode && resultReviewVisible(resultReviewState)
-    && !resultReviewNeedsDecision(resultReviewState)
+  const reviewStatusBarVisible = !reviewMarkOnAnotherBook && !visibleReviewState.conflict && resultReviewState.phase !== 'retained' && !reviewComposerMode && resultReviewVisible(visibleReviewState)
+    && !resultReviewNeedsDecision(visibleReviewState)
     && !reviewStatusBarSuppressedByRecovery({
       recoveryComposerActive: recoveryComposerMode && resultReviewState.phase === "failed" && !resultReviewState.markerPending,
       reviewExecutionId: resultReviewState.executionId,
@@ -11573,7 +11673,7 @@ export default function App() {
     });
   pushPending(
     {id:`review-conflict:${resultReviewState.executionId}`,label:'目标内容已变化，等待处理',kind:'decision',attentionKey:`${resultReviewState.executionId}:target_content_changed`},
-    Boolean(resultReviewState.conflict) && <ReviewConflictNotice key={resultReviewState.executionId} state={resultReviewState} onRetain={()=>void resultReview.retainCurrent(resultReviewState.key ?? '')} />
+    !reviewMarkOnAnotherBook && Boolean(resultReviewState.conflict) && <ReviewConflictNotice key={resultReviewState.executionId} state={resultReviewState} onRetain={()=>void resultReview.retainCurrent(resultReviewState.key ?? '')} />
   );
   pushPending(
     { id: "review-status", label: "本次执行状态", kind: resultReviewState.phase === "reviewing" ? "decision" : "status" },
@@ -11629,13 +11729,14 @@ export default function App() {
   );
   pushPending(
     { id: "task-status", label: "任务状态", kind: "status" },
-    !recoveryComposerMode && !reviewComposerMode && Boolean(taskExecutionNoticeText(composerPrimary, resultReviewState.phase === "reviewing", resultReviewState.conflict)) && <TaskExecutionNotice
-      action={composerPrimary} reviewing={resultReviewState.phase === "reviewing"} reviewConflict={resultReviewState.conflict} />
+    !recoveryComposerMode && !reviewComposerMode && Boolean(taskExecutionNoticeText(composerPrimary, visibleReviewState.phase === "reviewing", visibleReviewState.conflict)) && <TaskExecutionNotice
+      action={composerPrimary} reviewing={visibleReviewState.phase === "reviewing"} reviewConflict={visibleReviewState.conflict} />
   );
   const composerPendingItems = pendingNodes.map(({ item }) => item);
 
   return (
     <main className="chat-shell chat-shell-headerless">
+      <FormatTraceCheckpoint />
 
 
       {showWidenGuide && (
@@ -12743,6 +12844,8 @@ export default function App() {
             </button>
           </div>
           <div className="history-list">
+            <ExecutionLookupHistory history={officeLookup.history} detail={officeLookup.detail}
+              busy={busy || officeLookup.checking !== null} onRecheck={operationId => void recheckOfficeExecutionLookup(operationId)} />
             {[...chatHistory.conversations]
               .sort((left, right) =>
                 right.updatedAt.localeCompare(left.updatedAt)
@@ -12833,9 +12936,12 @@ export default function App() {
         aria-live="polite"
         onScroll={handleMessageStreamScroll}
       >
-        {messages.map((message, messageIndex) => (
+        {displayedMessages.map((message, messageIndex) => (
           feedbackGrouping.suppressed.has(message.id) ? null :
           <ConversationMessage key={message.id} id={message.id} role={message.role}
+            origin={message.role === "system" ? message.taskOriginLabel : undefined}
+            workbookName={workbook?.name}
+            requestText={originRequestText(message.taskOriginLabel, messages)}
             actions={message.text && !message.staleSourceConfirm && !message.feedback ? <MessageCopyButton
               copied={copiedMessageId === message.id}
               onClick={() => void copyMessageText(message.id, message.text?.trim() ?? "")}
@@ -13157,7 +13263,7 @@ export default function App() {
                   phase: processOutcomePhaseFrom({
                     currentExecutionPhase:reviewHistoryStatus.executionPhase(processMessageExecutionId(message,outcomeExecutionIds)),
                     undone: message.executionUndone,
-                    reviewPhase: message.id === lastExecutionMessageId ? resultReviewState.phase : null,
+                    reviewPhase: message.id === lastExecutionMessageId && !reviewMarkOnAnotherBook ? resultReviewState.phase : null,
                     recoveryKind: message.officeResume?.verdict.kind ?? null
                   }),
                   reviews: message.executedExecutionId
@@ -13301,6 +13407,10 @@ export default function App() {
                       )}
                     </ul>
                   )}
+              {message.executedExecutionId && (
+                <ReviewMarkHistoryAction disabled={running} hint={reviewMarks.historyHint(message.id)}
+                  onOpen={() => void reviewMarks.inspectHistory(message.id, message.executedExecutionId!)} />
+              )}
               {!message.executionUndone && message.executedExecutionId &&
                 changeReviewsRef.current.has(message.executedExecutionId) && (
                   <ChangeReviewSummaryCard
@@ -14559,6 +14669,16 @@ export default function App() {
         <ComposerPendingBar items={composerPendingItems}>
           {pendingNodes.map(({ item, node }) => <Fragment key={item.id}>{node}</Fragment>)}
         </ComposerPendingBar>
+        <ReviewMarkRecoveryNotice failure={liveMarkFailure.visible || Boolean(reviewMarks.failure)}
+          pending={reviewMarks.pending.filter(item => item.operationId !== visibleReviewState.executionId || visibleReviewState.phase !== 'reviewing')}
+          busy={running || reviewMarks.checking}
+          onClear={liveMarkFailure.visible ? liveMarkFailure.retry : reviewMarks.retry}
+          onDismiss={liveMarkFailure.visible ? liveMarkFailure.dismiss : reviewMarks.dismiss}
+          onOpen={reviewMarks.openPending} />
+        {officeLookup.notice && <ExecutionLookupNotice key={`${officeRecoveryIdentityKey}:${officeLookup.notice.operationId}`}
+          detail={officeLookup.detail(officeLookup.notice.operationId)} busy={busy || officeLookup.checking !== null}
+          onDismiss={() => officeLookup.dismiss(officeLookup.notice!.operationId)}
+          onRecheck={() => void recheckOfficeExecutionLookup(officeLookup.notice!.operationId)} />}
         {/* 固定底部容器：工具栏与输入框是它仅有的两个子节点，紧贴、间距统一。 */}
         <div className="composer-dock">
         <div className="scope-entry-row scope-entry-row-with-new-chat">
@@ -14990,7 +15110,7 @@ export default function App() {
           cancel={cancelResultRefFault}
         />
       </footer>
-      {petVisible && <PetCompanion busy={busy} onHide={() => setPetVisible(false)} />}
+      {petVisible && !(historyOpen && officeLookup.history.length) && <PetCompanion busy={busy} onHide={() => setPetVisible(false)} />}
       <ThemePanel
         open={themePanelOpen}
         onClose={() => setThemePanelOpen(false)}

@@ -30,17 +30,21 @@ def test_final_viewport_is_observed_after_selection_and_activation(focus, origin
             if variant=='wrong-visible': row+=1
             return SimpleNamespace(Row=row,Column=column,Rows=SimpleNamespace(Count=20),Columns=SimpleNamespace(Count=focus[1]-column+1 if variant=='edge-only' else 8))
     original,copy=Window(10),Window(20)
-    collection=SimpleNamespace(SyncScrollingSideBySide=True)
+    collection=SimpleNamespace(SyncScrollingSideBySide=True, Count=2,
+        Item=lambda i: (original,copy)[i-1])
     original.Application=SimpleNamespace(Windows=collection)
     source=WindowInfo(WindowKey(10,1),'book','sheet','结果3',False)
     before=WindowInfo(WindowKey(20,1),'','sheet','结果3',variant!='saved-copy','EB_'+'a'*20)
     backend=WindowsExcelWindows.__new__(WindowsExcelWindows)
     backend._is_excel=lambda hwnd:{10:source.key,20:before.key}[hwnd]
     backend._window_metadata=lambda window,key:None if variant=='replaced' else {10:source,20:before}[window.Hwnd]
-    backend._only_review_windows=lambda *_:True
     view=ExcelReviewViewport(focusRow=focus[0],focusColumn=focus[1],topRow=origin[0],leftColumn=origin[1])
     if variant!='ok':
-        with pytest.raises(WindowLayoutError): backend._align_verified_viewports(original,copy,source,before,view)
+        with pytest.raises(WindowLayoutError) as failure:
+            backend._align_verified_viewports(original,copy,source,before,view)
+        assert failure.value.layout_stage == (
+            'viewport-topology' if variant == 'split' else
+            'viewport-identity' if variant in ('replaced', 'saved-copy') else 'viewport-readback')
     else:
         result=backend._align_verified_viewports(original,copy,source,before,view)
         assert result['original']==result['copy']==dict(topRow=origin[0],leftColumn=origin[1],bottomRow=origin[0]+19,rightColumn=origin[1]+7)

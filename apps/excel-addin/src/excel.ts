@@ -1,3 +1,4 @@
+import {queueFormatPhase, sampleFormatPhase} from './excelFormatPhaseTrace';
 import { ReviewTargetConflictError } from '@excel-bro/core/resultReview';
 import {assertOfficeTargetWorksheets, captureOfficeTargetWorksheets, officeRecoveryTargetEvidence} from "./officeTargetWorksheetIdentity";
 import { CALCULATED_TARGET_AMBIGUOUS, calculatedEvidenceIssue, calculatedInputFingerprint, verifyCalculatedSources, CALCULATED_EVIDENCE_MISSING } from "@excel-bro/core/calculatedResultEvidence";
@@ -801,7 +802,9 @@ export async function captureWorkbook(
     worksheets.load("items/name");
     activeWorksheet.load("name");
     selectedRange.load("address");
+    const record_workbook_catalog_read = queueFormatPhase(context, 'workbook-catalog-read');
     await context.sync();
+    record_workbook_catalog_read();
 
     const pending = worksheets.items
       .filter((worksheet) => !isEBSystemSheet(worksheet.name))
@@ -810,7 +813,9 @@ export async function captureWorkbook(
         usedRange.load("address,rowCount,columnCount,rowIndex,columnIndex,isNullObject");
         return { worksheet, usedRange };
       });
+    const record_workbook_used_range_read = queueFormatPhase(context, 'workbook-used-range-read');
     await context.sync();
+    record_workbook_used_range_read();
 
     const sheetsToRead = new Set(
       dataSheetNames?.length ? dataSheetNames : [activeWorksheet.name]
@@ -830,7 +835,9 @@ export async function captureWorkbook(
       range.load("values,text,numberFormat");
       return range;
     });
+    const record_workbook_selected_values_read = queueFormatPhase(context, 'workbook-selected-values-read');
     await context.sync();
+    record_workbook_selected_values_read();
 
     const snapshots: WorksheetSnapshot[] = pending.map(
       ({ worksheet, usedRange }, index) => {
@@ -7033,6 +7040,7 @@ export async function executePlan(
           currentOfficeWorkbookIdentity() ?? "", plan.actions.map(a=>a.sheet), options.authorizedSheetNames);
         // 窗口起点：撤销快照的读取刷新不算本动作的写入。
         flushesBeforeAction = hostFlushes;
+        if (index === 0) await sampleFormatPhase('immediately-before-first-action-write');
         const actionCriteria = await executeAction(
           context,
           action,

@@ -60,10 +60,13 @@ describe('输入框结果审阅', () => {
     expect(submit).not.toHaveBeenCalled();
     expect(container.querySelector('.result-review-actions')?.parentElement).toBe(container.querySelector('.result-review-composer'));
   });
-  it('不支持对比时不画假入口，忙碌时禁止重复处理', () => {
+  it('缺少执行前副本时禁用对比，忙碌时禁止重复处理', () => {
     const actions = callbacks();
     render(<ResultReviewBar inComposer state={{ ...state, pending: true }} title="公式" compareUnavailable="没有执行前副本" {...actions} />);
-    expect(screen.queryByRole('button', { name: '双视图对比' })).toBeNull();
+    const compare = screen.getByRole('button', { name: '双视图对比' });
+    expect(compare.hasAttribute('disabled')).toBe(true);
+    fireEvent.click(compare);
+    expect(actions.onCompare).not.toHaveBeenCalled();
     expect(screen.getByText('没有执行前副本').closest('details')).toBeNull();
     expect(screen.getByText('处理中，请稍候…').closest('.result-review-composer-scroll')).toBeNull();
     fireEvent.click(screen.getByRole('button', { name: '放弃全部变更' }));

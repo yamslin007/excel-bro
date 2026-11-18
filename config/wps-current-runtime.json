@@ -1,0 +1,5 @@
+{
+  "candidateRoot": "outputs/wps-binding-trace-20261116/candidate",
+  "manifest": "outputs/wps-binding-trace-20261116/freeze/manifest.json",
+  "stateRecord": "outputs/a1-native-run-20261113-dualview-equal/run.json"
+}

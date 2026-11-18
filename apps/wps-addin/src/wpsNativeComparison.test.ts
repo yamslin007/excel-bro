@@ -778,6 +778,7 @@ describe("WPS 审阅「重新排列」的能力边界", () => {
     expect(rearrangeWpsComparison(host.application, staged)).toBe("arranged");
     expect(host.compare).toHaveBeenCalledWith("Book1");
     expect(host.application.Windows!.SyncScrollingSideBySide).toBe(true);
+    expect(staged.comparisonLayoutHelp).toBeUndefined();
     // 重排只是几何操作：原表未写、副本未改、没有新的撤销记录。
     expect(host.originalCell.value).toBe("原值");
     expect(latestWpsUndo(host.application)).toBe(before);
@@ -789,7 +790,16 @@ describe("WPS 审阅「重新排列」的能力边界", () => {
       configurable: true, set() { throw new Error("不支持同步滚动"); }
     });
     expect(rearrangeWpsComparison(host.application, staged)).toBe("arranged");
+    expect(staged.comparisonLayoutHelp).toContain("未确认同步滚动");
     expect(host.originalCell.value).toBe("原值");
+  });
+  it("reports a host that accepts the sync setter but reads back false", () => {
+    const {host, staged} = stagedReview();
+    Object.defineProperty(host.application.Windows!, "SyncScrollingSideBySide", {
+      configurable: true, set() {}, get() { return false; }
+    });
+    expect(rearrangeWpsComparison(host.application, staged)).toBe("arranged");
+    expect(staged.comparisonLayoutHelp).toContain("未确认同步滚动");
   });
   it("also issues the reset when the host offers it", () => {
     const { host, staged } = stagedReview();

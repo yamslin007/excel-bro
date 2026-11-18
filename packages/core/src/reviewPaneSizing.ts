@@ -46,7 +46,7 @@ export function reviewPaneTargetWidth(workAreaWidth: number): number {
   return Math.min(half, Math.max(REVIEW_PANE_LIMITS.reviewTaskPaneMinWidthCssPx, wanted));
 }
 
-/** 三栏初始布局（副本 / 原表+AI / AI 内部占比）按工作区宽度一次算清。 */
+/** 外侧两窗默认等宽；窗格无法收起时，单独计算仍可见的 AI 占宽及降级状态。 */
 export function reviewLayoutPlan(workAreaWidth: number): ReviewLayoutPlan {
   assertWorkArea(workAreaWidth);
   const copyWidth = Math.round(workAreaWidth * REVIEW_PANE_LIMITS.reviewCopyWidthFraction);

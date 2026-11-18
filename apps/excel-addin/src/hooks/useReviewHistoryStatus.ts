@@ -42,8 +42,8 @@ export function useReviewHistoryStatus(host:'office'|'wps',book:string|null,ids:
   },[host,book,key,knownKey,live.executionId,live.phase]);
   const reviewStatus=(id:string|null|undefined):ReviewHistoryStatus=>{
     if(!id)return null;
-    if(live.executionId===id&&live.conflict)return 'conflict';
-    if(live.executionId===id&&live.phase==='retained')return 'retained';
+    if(bound&&live.executionId===id&&live.conflict)return 'conflict';
+    if(bound&&live.executionId===id&&live.phase==='retained')return 'retained';
     return stored.book===book&&stored.states[id]?.review==='retained'?'retained':null;
   };
   return Object.assign(reviewStatus,{executionPhase:(id:string|null|undefined):ProcessOutcomePhase|undefined=>{

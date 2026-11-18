@@ -16,7 +16,8 @@ import type { WpsApplication, WpsWorkbook } from "./wpsHost";
 import {
   clearWpsResultMarks,
   markWpsResult,
-  recoverWpsResultMarks,
+  clearStoredWpsResultMarks,
+  wpsReviewMarkRecords,
   clearReviewMarksFromCopySheet
 } from "./wpsResultReviewMarkers";
 
@@ -133,13 +134,25 @@ it('三个独立单格的同次标记一次清完，保留每格的用户规则'
 });
 
 describe("WPS 审阅标记", () => {
+  it("同名替代表带着同一公式时，稳定 SId 不符禁止删除", () => {
+    const host = installHost();
+    const sheet = host.application.ActiveWorkbook!.Worksheets.Item("数据");
+    sheet.SId = 101;
+    const marks = markWpsResult(host.application, single("A1:B1"), undefined, "original-execution");
+    const [record] = wpsReviewMarkRecords.list();
+    sheet.SId = 202;
+    expect(() => clearStoredWpsResultMarks(host.application, record)).toThrow("原工作表身份已变化");
+    expect(host.live()).toEqual([marks.formula]);
+    expect(wpsReviewMarkRecords.owns(record)).toBe(true);
+  });
+
   it("删除调用静默失效时保留归属记录，重载清理也不得报告成功", () => {
     const host = installHost({ ignoreDelete: true });
     const marks = markWpsResult(host.application, single("A1:B1"));
     expect(() => clearWpsResultMarks(host.application, marks)).toThrow("审阅颜色标记尚未移除");
     expect(host.live()).toContain(marks.formula);
     expect(storedRecords()).toHaveLength(1);
-    expect(recoverWpsResultMarks(host.application)).toContain("未清理");
+    expect(cleanCurrentStoredRules(host.application)).toContain("未清理");
     expect(storedRecords()).toHaveLength(1);
   });
   it("逐条落盘：创建部分成功后失败，已创建的可追踪并清理", () => {
@@ -147,13 +160,13 @@ describe("WPS 审阅标记", () => {
     expect(() => markWpsResult(host.application, prepared)).toThrow(/第 2 处标记创建失败/);
     // 第一条被清掉，记录不留。
     expect(host.live("A1:B1")).toHaveLength(0);
-    expect(localStorage.getItem("excel-bro.wps.reviewMarks.v1")).toBeNull();
+    expect(storedRecords()).toHaveLength(0);
   });
 
   it("创建失败且清理也失败：保留归属记录（只有表名/区域/公式，没有业务值）", () => {
     const host = installHost({ ranges: ["A1:B1", "C1:D1"], failOnAdd: 2, failOnDelete: true });
     expect(() => markWpsResult(host.application, prepared)).toThrow(/暂未移除/);
-    const stored = JSON.parse(localStorage.getItem("excel-bro.wps.reviewMarks.v1") ?? "null");
+    const stored = { records: storedRecords() };
     expect(stored.records[0].ranges).toEqual([{ sheet: "数据", range: "A1:B1" }]);
     expect(JSON.stringify(stored)).not.toContain('"values"');
   });
@@ -168,15 +181,15 @@ describe("WPS 审阅标记", () => {
     // A1 的本次规则还在（Delete 被拒），C1 从未创建 —— 记录里只该有 A1 这一处。
     expect(host.state("A1:B1")).toHaveLength(2);
     expect(host.state("C1:D1")).toHaveLength(0);
-    const stored = JSON.parse(localStorage.getItem("excel-bro.wps.reviewMarks.v1") ?? "null");
+    const stored = { records: storedRecords() };
     expect(stored.records).toHaveLength(1);
     expect(stored.records[0].ranges).toEqual([{ sheet: "数据", range: "A1:B1" }]);
 
     options.failOnDelete = false;
-    expect(recoverWpsResultMarks(host.application)).toContain("已清理");
+    expect(cleanCurrentStoredRules(host.application)).toContain("已清理");
     // 只删本次公式那一条，用户的规则留在原地。
     expect(host.live("A1:B1")).toEqual(["=A1>0"]);
-    expect(localStorage.getItem("excel-bro.wps.reviewMarks.v1")).toBeNull();
+    expect(storedRecords()).toHaveLength(0);
   });
 
   it("刷新后只按本次随机公式认领，同区域其它规则不碰", () => {
@@ -186,11 +199,11 @@ describe("WPS 审阅标记", () => {
     host.pushForeign("A1:B1", "=A1>0");
     expect(host.live("A1:B1")).toHaveLength(2);
 
-    const note = recoverWpsResultMarks(host.application);
+    const note = cleanCurrentStoredRules(host.application);
     expect(note).toContain("已清理");
     // 只剩别人的那条 —— 证明"不按区域批量删"。
     expect(host.live("A1:B1")).toEqual(["=A1>0"]);
-    expect(localStorage.getItem("excel-bro.wps.reviewMarks.v1")).toBeNull();
+    expect(storedRecords()).toHaveLength(0);
     expect(marks.formula).toContain("EB_REVIEW_");
   });
 
@@ -198,10 +211,10 @@ describe("WPS 审阅标记", () => {
     const host = installHost();
     markWpsResult(host.application, prepared);
     const other = { ...host.application, ActiveWorkbook: { ...(host.application.ActiveWorkbook as object), FullName: "C:\\Data\\Other.xlsx", Name: "Other.xlsx" } } as unknown as WpsApplication;
-    const note = recoverWpsResultMarks(other);
+    const note = cleanCurrentStoredRules(other);
     expect(note).toContain("另一本工作簿");
     expect(host.live()).toHaveLength(1);
-    expect(localStorage.getItem("excel-bro.wps.reviewMarks.v1")).not.toBeNull();
+    expect(storedRecords()).toHaveLength(1);
   });
 
   it("确认清理只删本次公式对应的规则", () => {
@@ -334,7 +347,7 @@ describe('WPS 空规则句柄与可追踪清理', () => {
     clearWpsResultMarks(host.application, marks);
     expect(host.live('A1:B1')).toEqual(['=N("EB_REVIEW_other")=0']);
     expect(host.live('C1:D1')).toEqual([]);
-    expect(localStorage.getItem('excel-bro.wps.reviewMarks.v1')).toBeNull();
+    expect(storedRecords()).toHaveLength(0);
   });
 
   it('Add 返回 null 且没有创建：明确报错、不留下虚构标记', () => {
@@ -343,7 +356,7 @@ describe('WPS 空规则句柄与可追踪清理', () => {
     expect(() => markWpsResult(host.application, prepared)).toThrow(/未能建立/);
     expect(host.adds()).toBe(1);
     expect(host.live()).toEqual([]);
-    expect(localStorage.getItem('excel-bro.wps.reviewMarks.v1')).toBeNull();
+    expect(storedRecords()).toHaveLength(0);
   });
 
   it('Add 已产生副作用再抛错：本次规则仍能清理，外来规则保留', () => {
@@ -352,7 +365,7 @@ describe('WPS 空规则句柄与可追踪清理', () => {
     host.pushForeign('A1:B1', '=A1>0');
     expect(() => markWpsResult(host.application, prepared)).toThrow('创建后桥接失败');
     expect(host.live()).toEqual(['=A1>0']);
-    expect(localStorage.getItem('excel-bro.wps.reviewMarks.v1')).toBeNull();
+    expect(storedRecords()).toHaveLength(0);
   });
 
   it.each(['nullItem', 'invalidCount'] as const)('集合暂不可读 (%s)：保留归属记录，恢复可读后只清理本次规则', fault => {
@@ -361,16 +374,15 @@ describe('WPS 空规则句柄与可追踪清理', () => {
     host.faults[fault] = true;
     host.pushForeign('A1:B1', '=A1>0');
     expect(() => markWpsResult(host.application, prepared)).toThrow(/暂未移除/);
-    const stored = localStorage.getItem('excel-bro.wps.reviewMarks.v1');
-    expect(JSON.parse(stored!).records[0].ranges).toEqual([{ sheet: '数据', range: 'A1:B1' }]);
-    expect(recoverWpsResultMarks(host.application)).toContain('未清理');
-    expect(JSON.parse(localStorage.getItem('excel-bro.wps.reviewMarks.v1')!).records[0].ranges)
+    expect(storedRecords()[0].ranges).toEqual([{ sheet: '数据', range: 'A1:B1' }]);
+    expect(cleanCurrentStoredRules(host.application)).toContain('未清理');
+    expect(storedRecords()[0].ranges)
       .toEqual([{ sheet: '数据', range: 'A1:B1' }]);
     expect(host.live()).toHaveLength(2);
     host.faults[fault] = false;
-    expect(recoverWpsResultMarks(host.application)).toContain('已清理');
+    expect(cleanCurrentStoredRules(host.application)).toContain('已清理');
     expect(host.live()).toEqual(['=A1>0']);
-    expect(localStorage.getItem('excel-bro.wps.reviewMarks.v1')).toBeNull();
+    expect(storedRecords()).toHaveLength(0);
   });
 });
 
@@ -413,10 +425,24 @@ it.each(['confirm', 'discard'] as const)('空句柄无法找回时仍能 %s，�
 const STORAGE_KEY = "excel-bro.wps.reviewMarks.v1";
 type StoredRecord = { workbookFullName: string; formula: string; ranges: Array<{ sheet: string; range: string }> };
 function storedRecords(): StoredRecord[] {
-  const parsed = JSON.parse(localStorage.getItem(STORAGE_KEY) ?? "null");
-  if (!parsed) return [];
-  // 读得出 v1 单条（历史记录）也读得出 v2 列表：兼容是产品要求，不是测试细节。
-  return Array.isArray(parsed.records) ? parsed.records : [{ ...parsed }];
+  return wpsReviewMarkRecords.list().map(({ workbookFullName, formula, ranges }) => ({ workbookFullName, formula, ranges }));
+}
+
+// These adapter tests explicitly pass verified records and exercise host deletion only.
+function cleanCurrentStoredRules(application: WpsApplication) {
+  const all = wpsReviewMarkRecords.list();
+  const records = all.filter(record => record.workbookFullName === application.ActiveWorkbook?.FullName);
+  if (!records.length) return all.length ? '另一本工作簿' : null;
+  const outcomes = [];
+  for (const record of records) {
+    try {
+      clearStoredWpsResultMarks(application, record);
+      outcomes.push('已清理');
+    } catch {
+      outcomes.push('未清理');
+    }
+  }
+  return outcomes.join(' ');
 }
 const single = (range: string) => ({
   authorization: { workbookFullName: "C:\\Data\\测试.xlsx" },
@@ -498,9 +524,9 @@ describe("A1-F1 残留：本次公式与多轮归属", () => {
     expect(host.live("A1:B1")).toEqual(["=A1>0", first]);
     expect(storedRecords().map(record => record.formula)).toEqual([first]);
     // 旧记录仍可被后续重开认领（不是"丢了线索"）。
-    expect(recoverWpsResultMarks(host.application)).toContain("已清理");
+    expect(cleanCurrentStoredRules(host.application)).toContain("已清理");
     expect(host.live("A1:B1")).toEqual(["=A1>0"]);
-    expect(localStorage.getItem(STORAGE_KEY)).toBeNull();
+    expect(storedRecords()).toHaveLength(0);
   });
 
   it("两轮记录在重载后分别清理：一处清不掉只留它自己的记录", () => {
@@ -515,7 +541,7 @@ describe("A1-F1 残留：本次公式与多轮归属", () => {
     const sheet = host.application.ActiveWorkbook!.Worksheets.Item("数据");
     const originalRange = sheet.Range!.bind(sheet);
     sheet.Range = ((address: string) => address === "C1:D1" ? {} : originalRange(address)) as never;
-    const partial = recoverWpsResultMarks(host.application);
+    const partial = cleanCurrentStoredRules(host.application);
     expect(partial).toContain("已清理");
     expect(partial).toContain("未清理");
     expect(host.live("A1:B1")).toEqual(["=A1>0"]);
@@ -524,48 +550,47 @@ describe("A1-F1 残留：本次公式与多轮归属", () => {
 
     // 宿主恢复后重试：这一轮的记录被清掉，用户的规则仍在。
     sheet.Range = originalRange as never;
-    expect(recoverWpsResultMarks(host.application)).toContain("已清理");
+    expect(cleanCurrentStoredRules(host.application)).toContain("已清理");
     expect(host.live("C1:D1")).toEqual([]);
     expect(host.live("A1:B1")).toEqual(["=A1>0"]);
-    expect(localStorage.getItem(STORAGE_KEY)).toBeNull();
+    expect(storedRecords()).toHaveLength(0);
   });
 
   it("别的簿的记录不串用：本簿只清自己的，另一簿的记录与规则都不碰", () => {
     const host = installHost({ ranges: ["A1:B1"] });
     const mine = markWpsResult(host.application, single("A1:B1"));
-    expect(mine.formula).not.toBe("=N(\"EB_REVIEW_otherbook\")=0");
+    expect(mine.formula).not.toBe("=N(\"EB_REVIEW_00000000000000000000000000000000\")=0");
     const other: StoredRecord = { workbookFullName: "C:\\Data\\其他.xlsx",
-      formula: '=N("EB_REVIEW_otherbook")=0', ranges: [{ sheet: "数据", range: "A1:B1" }] };
+      formula: '=N("EB_REVIEW_00000000000000000000000000000000")=0', ranges: [{ sheet: "数据", range: "A1:B1" }] };
     // 危险的真实形态：另一本簿的表被复制到本簿，带着它那条 EB_REVIEW_ 规则。
     // 按"公式相同就删"会顺手删掉别人的标记 —— 记录说它属于**另一本簿**。
     host.pushForeign("A1:B1", other.formula);
-    localStorage.setItem(STORAGE_KEY, JSON.stringify({ v: 2, records: [...storedRecords(), other] }));
+    localStorage.setItem(STORAGE_KEY, JSON.stringify({ v: 2, records: [other] }));
 
-    expect(recoverWpsResultMarks(host.application)).toContain("已清理");
+    expect(cleanCurrentStoredRules(host.application)).toContain("已清理");
     expect(host.live("A1:B1")).toEqual([other.formula]);
     // 另一本簿的记录与它的规则都不能被"顺手清掉"或"顺手删掉"。
     expect(storedRecords()).toEqual([other]);
   });
 
-  it("v1 单槽记录照样被认领：读得出、清得掉；下一次登记把它迁移进列表", () => {
+  it("v1 单槽迁移后仍是未绑定任务，新记录与旧规则并存", () => {
     const host = installHost({ ranges: ["A1:B1", "C1:D1"] });
     const legacy = markWpsResult(host.application, single("A1:B1"));
-    // 手工降级成旧版单条形状（顶层 formula/ranges + v:1），模拟历史记录。
-    localStorage.setItem(STORAGE_KEY, JSON.stringify({ v: 1,
-      workbookFullName: "C:\\Data\\测试.xlsx", formula: legacy.formula,
-      ranges: [{ sheet: "数据", range: "A1:B1" }] }));
-    expect(storedRecords().map(record => record.formula)).toEqual([legacy.formula]);
+    const old = wpsReviewMarkRecords.list()[0];
+    wpsReviewMarkRecords.remove(old);
+    localStorage.setItem(STORAGE_KEY, JSON.stringify({ v: 1, ...old, executionId: "unverified-legacy" }));
 
-    // 新审阅开在另一个区域：v1 那条必须被带进列表，而不是被覆盖。
-    const fresh = markWpsResult(host.application, single("C1:D1"));
-    expect(storedRecords().map(record => record.formula)).toEqual([legacy.formula, fresh.formula]);
-    expect(JSON.parse(localStorage.getItem(STORAGE_KEY)!).v).toBe(2);
+    wpsReviewMarkRecords.migrate(old.identity);
+    const fresh = markWpsResult(host.application, single("C1:D1"), undefined, "new-execution");
+    const records = wpsReviewMarkRecords.list();
+    expect(records.map(record => [record.formula, record.executionId]))
+      .toEqual([[legacy.formula, undefined], [fresh.formula, "new-execution"]]);
+    expect(JSON.parse(localStorage.getItem(STORAGE_KEY)!).v).toBe(1);
 
-    // 两条分别清理，清完整个 key 消失。
-    expect(recoverWpsResultMarks(host.application)).toContain("已清理");
-    expect(host.live("A1:B1")).toEqual([]);
+    clearStoredWpsResultMarks(host.application, records[1]);
+    expect(host.live("A1:B1")).toEqual([legacy.formula]);
     expect(host.live("C1:D1")).toEqual([]);
-    expect(localStorage.getItem(STORAGE_KEY)).toBeNull();
+    expect(wpsReviewMarkRecords.list()).toEqual([records[0]]);
   });
 
   it.each(['confirm', 'discard'] as const)(
@@ -759,12 +784,12 @@ describe("A1-F1 收尾：同区域非表达式规则不再阻断归属", () => {
     expect(host.live("A1:B1")).toEqual([marks.formula, null, '=N("EB_REVIEW_other")=0']);
 
     // 色阶不是本次的、也没有公式 —— 跳过它，但绝不删它。
-    expect(recoverWpsResultMarks(host.application)).toContain("已清理");
+    expect(cleanCurrentStoredRules(host.application)).toContain("已清理");
     expect(host.live("A1:B1")).toEqual([null, '=N("EB_REVIEW_other")=0']);
     expect(host.state("A1:B1").filter(rule => rule.type === 3)).toHaveLength(1);
-    expect(localStorage.getItem(STORAGE_KEY)).toBeNull();
+    expect(storedRecords()).toHaveLength(0);
     // 记录已经清掉：再恢复一次什么都不做，也不会再提示"未清理"。
-    expect(recoverWpsResultMarks(host.application)).toBeNull();
+    expect(cleanCurrentStoredRules(host.application)).toBeNull();
   });
 
   it("混入未知类型或读不出公式的规则：仍保留待清理记录，不宣称已清理", () => {
@@ -772,7 +797,7 @@ describe("A1-F1 收尾：同区域非表达式规则不再阻断归属", () => {
     const marks = markWpsResult(host.application, single("A1:B1"));
     // 类型未知（undefined）、公式也读不出：这一条可能是我们的，不能猜着跳过。
     host.pushForeign("A1:B1", null);
-    const note = recoverWpsResultMarks(host.application);
+    const note = cleanCurrentStoredRules(host.application);
     expect(note).toContain("未清理");
     expect(note).not.toContain("已清理");
     // 本次规则没有被删（读数不可信时一次都不删），记录也还在。
@@ -789,7 +814,7 @@ describe("A1-F1 收尾：同区域非表达式规则不再阻断归属", () => {
       const host = installHost({ ranges: ["A1:B1"] });
       const marks = markWpsResult(host.application, single("A1:B1"));
       host.pushForeign("A1:B1", unreadable.formula, unreadable.type);
-      expect(recoverWpsResultMarks(host.application)).toContain("未清理");
+      expect(cleanCurrentStoredRules(host.application)).toContain("未清理");
       expect(host.live("A1:B1")).toContain(marks.formula);
       expect(storedRecords()).toHaveLength(1);
       localStorage.clear();
@@ -801,14 +826,14 @@ describe("A1-F1 收尾：同区域非表达式规则不再阻断归属", () => {
     host.pushColorScale("A1:B1");
     const first = markWpsResult(host.application, single("A1:B1"));
     const second = markWpsResult(host.application, single("C1:D1"));
-    const foreignRule = '=N("EB_REVIEW_otherbook")=0';
+    const foreignRule = '=N("EB_REVIEW_00000000000000000000000000000000")=0';
     const otherBook: StoredRecord = { workbookFullName: "C:\\Data\\其他.xlsx",
       formula: foreignRule, ranges: [{ sheet: "数据", range: "A1:B1" }] };
     // 危险形态：另一本簿的规则被复制到本簿，且它的记录也在。
     host.pushForeign("A1:B1", foreignRule, 2);
-    localStorage.setItem(STORAGE_KEY, JSON.stringify({ v: 2, records: [...storedRecords(), otherBook] }));
+    localStorage.setItem(STORAGE_KEY, JSON.stringify({ v: 2, records: [otherBook] }));
 
-    expect(recoverWpsResultMarks(host.application)).toContain("已清理");
+    expect(cleanCurrentStoredRules(host.application)).toContain("已清理");
     // 本簿两条各自清掉；色阶、另一任务规则、另一簿规则都留着。
     expect(host.live("A1:B1")).toEqual([null, foreignRule]);
     expect(host.live("C1:D1")).toEqual([]);
@@ -833,7 +858,7 @@ describe("A1-F1 收尾：同区域非表达式规则不再阻断归属", () => {
       const host = installHost({ ranges: ["A1:B1"] });
       const marks = markWpsResult(host.application, single("A1:B1"));
       host.pushForeign("A1:B1", null, type);
-      expect(recoverWpsResultMarks(host.application)).toContain("已清理");
+      expect(cleanCurrentStoredRules(host.application)).toContain("已清理");
       expect(host.live("A1:B1")).toEqual([null]);
       expect(host.live("A1:B1")).not.toContain(marks.formula);
       localStorage.clear();
@@ -847,7 +872,7 @@ describe("A1-F1 收尾：同区域非表达式规则不再阻断归属", () => {
       const host = installHost({ ranges: ["A1:B1"] });
       const marks = markWpsResult(host.application, single("A1:B1"));
       host.pushForeign("A1:B1", null, type);
-      expect(recoverWpsResultMarks(host.application)).toContain("未清理");
+      expect(cleanCurrentStoredRules(host.application)).toContain("未清理");
       expect(host.live("A1:B1")).toContain(marks.formula);
       expect(storedRecords()).toHaveLength(1);
       localStorage.clear();

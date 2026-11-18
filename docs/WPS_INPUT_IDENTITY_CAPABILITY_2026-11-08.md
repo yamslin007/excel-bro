@@ -1,5 +1,7 @@
 # 来源身份能力拒绝的分类与规划停止（2026-11-08）
 
+2026-11-14 原生补证：新独立 xlsx 的 COM ActiveSheet、Worksheets.Item(index/name) 也未识别 SId（DISP_E_UNKNOWNNAME），CodeName 返回空字符串；当前安装类型库未列出 SId。没有证明可以通过原生桥补传一个已存在的持久标识，身份能力仍未修复，生产保护不变。[新证据与修复所需条件](../outputs/wps-stable-identity-20261114/RESULT.md)。
+
 ## 当前范围
 
 原生证据：WPS 独立 L1 的来源 B2:B4 矩阵可读、形状3×1且边界一致，但 Worksheet.SId 为 undefined。证据保存在 `outputs/a1-native-run-20261107-clarification-composer/evidence/20261108-wps-source-sid-unavailable.json`。这只说明该表/当前桌面入口，不说明目标表身份或全部 WPS 版本均不可用。

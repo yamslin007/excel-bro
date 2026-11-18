@@ -45,10 +45,51 @@ export type { PythonDataSource, PythonDataScope, PythonDataScopeRequest,
   PythonDataSnapshotRequest, PythonDataRevokeRequest, PythonDatasetReceipt } from "@excel-bro/core/contracts";
 
 // Local Windows layout bridge. No workbook paths, cell data, plans or HWNDs.
+// leftColumn requests the preferred context. Both observed origins may advance
+// together as far as focusColumn to keep the target fully visible.
 export interface ExcelReviewViewport {focusRow:number;focusColumn:number;topRow:number;leftColumn:number}
 export interface ExcelReviewViewportReceipt {
   original:{topRow:number;leftColumn:number;bottomRow:number;rightColumn:number};
   copy:{topRow:number;leftColumn:number;bottomRow:number;rightColumn:number};
+}
+/** Local metadata only; paths, values and formulas are never returned. */
+export interface ExcelSavedReviewFormatRequest {
+  workbookPathHash:string; worksheetNameHash:string;
+  startRow:number; startColumn:number; rowCount:number; columnCount:number;
+}
+export interface ExcelSavedReviewFormat {
+  version:1;
+  rows:Array<{height:number;customHeight:boolean;hidden:boolean}>;
+  fills:Array<Array<{pattern:'None'|'Solid'|'Unsupported'}>>;
+}
+export interface ExcelReviewLayoutDiagnostic {
+  requestId:string;
+  stage:'native-initialize'|'owner-selection'|'owner-recheck'|'sheet-selection'|
+    'copy-document-binding'|'original-document-binding'|'sheet-activation'|
+    'original-activation'|'selected-sheet-recheck'|'viewport-binding'|
+    'viewport-identity'|'viewport-topology'|'viewport-sync-disable'|
+    'viewport-selection'|'viewport-zoom'|'viewport-scroll'|
+    'viewport-sync-restore'|'viewport-readback'|'viewport-final-recheck'|'unknown'|
+    'suspend-document-binding'|'suspend-link-check'|'suspend-break'|'suspend-window-restore';
+  exceptionType:string;
+  errorCode:number|null;
+  hresult:number|null;
+}
+export interface ExcelReviewLayoutFailure {
+  code:string;
+  diagnostic:ExcelReviewLayoutDiagnostic|null;
+}
+export interface ExcelSavedReviewFormatDiagnostic {
+  requestId:string;
+  stage:'native-initialize'|'owner-selection'|'owner-recheck'|'document-binding'|
+    'saved-state-before'|'worksheet-binding'|'saved-file-read'|'saved-state-after'|'unknown';
+  exceptionType:string;
+  errorCode:number|null;
+  hresult:number|null;
+}
+export interface ExcelSavedReviewFormatFailure {
+  code:string;
+  diagnostic:ExcelSavedReviewFormatDiagnostic|null;
 }
 export interface ExcelReviewLayoutPrepareRequest {
   workbookPathHash: string;
@@ -58,9 +99,16 @@ export interface ExcelReviewLayoutPrepareRequest {
   copyIdentityVersion?: 1 | 2;
   viewport?: ExcelReviewViewport;
 }
+/** UI-only native lease, never an execution or authorization receipt. */
+export interface NativeReviewStripSession {
+  protocolVersion: 1;
+  session: string;
+  state: 'ready' | 'exit_requested' | 'closed' | 'expired' | 'unavailable';
+}
 export interface ExcelReviewCopySuspendResult {
   status: 'suspended';
   copyRetained: true;
+  restoration?: 'already_parked' | 'kept_current_placement';
 }
 export interface ExcelReviewCopySelectResult { status: 'selected'; viewport?: ExcelReviewViewportReceipt }
 export interface ExcelReviewLayoutTicket { token: string; layoutVersion: 3 }
@@ -4257,3 +4305,21 @@ export interface HostWritesSummaryResponse {
   totals: HostWriteSummary;
   observation: HostWriteObservation;
 }
+/** Volatile WPS connection protocol. Never a persistent worksheet identity. */
+export type WpsNativeSessionScope = {
+  workbookPathHash: string;
+  sheets: Array<{index: number; name: string}>;
+};
+export type WpsNativeSessionOperation = 'authorize' | 'prepare' | 'commit' | 'inspect' | 'discard' | 'mark' | 'clearMarks' |
+  'showComparison' | 'readComparison' | 'hideComparison' | 'componentInfo' |
+  'showPanelComparison' | 'readPanelComparison' | 'hidePanelComparison' | 'configureComparison';
+export type WpsNativeSessionCommand = {requestId:string;operation:WpsNativeSessionOperation;
+  scope?:WpsNativeSessionScope;plan?:AnalysisPlan;trustedLiteral?:boolean;sheet?:string};
+export type WpsNativeSessionReply = {
+  requestId: string; ok: boolean; code?: string;
+  result?: {state: string; persistence?: 'session'; beforeValue?: CellValue; beforeFormula?: CellValue;
+    snapshotFingerprint?: string; value?: CellValue; formula?: CellValue; writeCalls?: number; restoreCalls?: number;
+    markerCount?: number; componentVersion?: string; copyName?: string; copySheet?: string; copyRetained?: boolean; genuineBeforeCopy?: boolean;
+    comparisonSheet?:string; targets?:{sheet:string;range:string;beforeValue?:CellValue;beforeFormula?:CellValue;
+      snapshotFingerprint:string;value?:CellValue;formula?:CellValue}[]};
+};

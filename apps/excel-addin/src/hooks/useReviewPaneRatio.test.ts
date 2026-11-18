@@ -5,16 +5,17 @@ import { act, cleanup, renderHook } from '@testing-library/react';
 import { afterEach, beforeEach, expect, it, vi } from 'vitest';
 import { useReviewPaneRatio, reviewPaneTargetWidth, reviewLayoutPlan } from './useReviewPaneRatio';
 import { useUIState, TASK_PANE_WIDTH_STORAGE_KEY } from './useUIState';
-import { measureLocalExcelWindow } from '../excelWindowLayout';
+import { measureLocalExcelWindow, selectLocalExcelCopySheet } from '../excelWindowLayout';
 import capabilities from '../../../../config/capabilities.json';
-vi.mock('../excelWindowLayout', () => ({ measureLocalExcelWindow: vi.fn() }));
-const scope = {workbookIdentity:'url:E:/Original.xlsx', original:{name:'Ledger'}, copySheetName:'EB_'+'a'.repeat(20)};
+vi.mock('../excelWindowLayout', () => ({ measureLocalExcelWindow: vi.fn(), selectLocalExcelCopySheet:vi.fn() }));
+const scope = {workbookIdentity:'url:E:/Original.xlsx', original:{name:'Ledger',focusAddress:'M40'}, copySheetName:'EB_'+'a'.repeat(20)};
 const interval = capabilities.reviewPaneSizing.reviewPaneMeasureIntervalMs;
 /** 工作区宽度（AI 比例的唯一参照）。 */
 let host: number, setWidth: ReturnType<typeof vi.fn>;
 const measured = () => ({clientWidthCssPx: host - 400, workAreaWidthCssPx: host});
 beforeEach(() => {
   vi.useFakeTimers(); localStorage.clear(); host = 1200;
+  vi.mocked(selectLocalExcelCopySheet).mockReset().mockResolvedValue({status:'selected'});
   Object.defineProperty(window, 'innerWidth', {value:800,writable:true,configurable:true});
   setWidth = vi.fn();
   vi.mocked(measureLocalExcelWindow).mockReset().mockImplementation(async () => measured());
@@ -25,6 +26,36 @@ afterEach(() => {cleanup();vi.useRealTimers();vi.unstubAllGlobals();});
 const tick = async (ms = interval) => act(async () => {await vi.advanceTimersByTimeAsync(ms);});
 const resize = (width: number) => act(() => { window.innerWidth = width; window.dispatchEvent(new Event('resize')); });
 
+it('realigns once after host accepts our resize; never before acceptance or after user scrolling', async () => {
+  let origin = 'K37';
+  setWidth.mockImplementation(()=>{origin='D4';});
+  vi.mocked(selectLocalExcelCopySheet).mockImplementation(async (_book,_sheet,_nonce,viewport)=>{
+    expect(window.innerWidth).toBe(360); expect(origin).toBe('D4');
+    expect(viewport).toMatchObject({focusRow:40,focusColumn:13,topRow:37,leftColumn:11});
+    origin='K37'; return {status:'selected'};
+  });
+  renderHook(()=>useReviewPaneRatio(scope)); await tick(0);
+  expect(origin).toBe('D4'); expect(selectLocalExcelCopySheet).not.toHaveBeenCalled();
+  resize(360); await tick(); expect(origin).toBe('K37');
+  origin='L45'; await tick(interval*3);
+  expect(origin).toBe('L45'); expect(selectLocalExcelCopySheet).toHaveBeenCalledTimes(1);
+});
+it('does not realign an unacknowledged width or a disposed copy',async()=>{
+  const {unmount}=renderHook(()=>useReviewPaneRatio(scope));await tick(0);await tick(interval*2);
+  expect(selectLocalExcelCopySheet).not.toHaveBeenCalled();
+  unmount();resize(360);await tick(interval*2);
+  expect(selectLocalExcelCopySheet).not.toHaveBeenCalled();
+});
+it('aligns the latest sheet after resize and exposes failed visible-area verification',async()=>{
+  const {rerender,result}=renderHook(({value})=>useReviewPaneRatio(value),{initialProps:{value:scope}});
+  await tick(0);rerender({value:{...scope,original:{name:'Third',focusAddress:'B2'}}});
+  vi.mocked(selectLocalExcelCopySheet).mockRejectedValue(new Error('viewport mismatch'));
+  resize(360);await tick();
+  expect(selectLocalExcelCopySheet).toHaveBeenCalledWith(scope.workbookIdentity,'Third',scope.copySheetName,
+    {focusRow:2,focusColumn:2,topRow:1,leftColumn:1});
+  expect(result.current).toBe(true);
+  await tick(interval*2);expect(selectLocalExcelCopySheet).toHaveBeenCalledTimes(1);
+});
 it('derives the ratio from the whole monitor work area, never the original window or the iframe', async () => {
   const {result} = renderHook(()=>useReviewPaneRatio(scope)); await tick(0);
   // 工作区 1200 ⇒ 30% = 360。若误用原表窗口内容区(800) 会得到 240，误用 iframe(800) 也是 240。
@@ -39,7 +70,7 @@ it('changing tabs in the same copy preserves the pane sizing session', async () 
   const {rerender} = renderHook(({value}) => useReviewPaneRatio(value), {initialProps:{value:scope}});
   await tick(0); resize(360); await tick();
   const count = setWidth.mock.calls.length;
-  rerender({value:{...scope, original:{name:'结果3'}}});
+  rerender({value:{...scope, original:{...scope.original,name:'结果3'}}});
   await tick();
   expect(setWidth).toHaveBeenCalledTimes(count);
   expect(measureLocalExcelWindow).toHaveBeenLastCalledWith(scope.workbookIdentity, '结果3', scope.copySheetName);
@@ -135,13 +166,12 @@ it('clamps the readable minimum to the Office half-window bound', () => {
   expect(reviewPaneTargetWidth(500)).toBe(250); // cannot force 320 past Office maximum
   expect(reviewPaneTargetWidth(501)).toBe(250); // rounding must not exceed half
 });
-it('keeps 35/35/30 of the whole work area and never 30% of the right window', () => {
+it('keeps equal outer windows with a separately bounded fallback pane', () => {
   const plan = reviewLayoutPlan(2000);
-  expect(plan.copyWidth).toBe(700);
-  expect(plan.originalWidth).toBe(1300);
-  expect(plan.aiPaneWidth).toBe(600);
-  expect(plan.originalSheetWidth).toBe(700);
-  expect(plan.aiPaneWidth).not.toBe(Math.round(plan.originalWidth * 0.3)); // 390 would squeeze the original to 910
+  expect(plan.copyWidth).toBe(1000);
+  expect(plan.originalWidth).toBe(1000);
+  expect(plan.aiPaneWidth).toBe(500);
+  expect(plan.originalSheetWidth).toBe(500);
   expect(plan.degraded).toBe(false);
 });
 

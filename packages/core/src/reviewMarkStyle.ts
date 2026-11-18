@@ -19,6 +19,7 @@
  */
 
 import { parseExplicitA1Rect } from "./planCore";
+import capabilities from '../../../config/capabilities.json';
 
 /** 一个动作会改单元格填充（底色）时为 true。 */
 export function actionTouchesFill(action: { type: string }): boolean {
@@ -121,9 +122,9 @@ export function reviewMarkStyleForPlan(
  */
 export const REVIEW_MARK_COLORS = {
   /** 浅黄临时底色（fill+border / fill-only 用）。 */
-  fill: "#FFF3B0",
+  fill: capabilities.reviewMarkColors.fill,
   /** 醒目边框（fill+border / border-only 用）。 */
-  border: "#B8860B"
+  border: capabilities.reviewMarkColors.border
 } as const;
 
 /** 图例文本：与 `ResultReviewBar`/结果卡里"彩色边框/黄色底色"的口径一致。 */

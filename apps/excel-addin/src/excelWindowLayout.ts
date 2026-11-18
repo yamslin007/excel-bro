@@ -1,7 +1,12 @@
-import { prepareExcelReviewLayout, arrangeExcelReviewLayout, measureExcelReviewPane, closeExcelReviewCopy, setExcelReviewCopyViewing, selectExcelReviewCopySheet } from './api';
+import { getExcelSavedReviewFormat, prepareExcelReviewLayout, arrangeExcelReviewLayout, measureExcelReviewPane, closeExcelReviewCopy, setExcelReviewCopyViewing, selectExcelReviewCopySheet } from './api';
 import type { ExcelReviewLayoutTicket, ExcelReviewCopyCloseResult, ExcelReviewViewport } from './contracts';
 
 const sha256 = async (text: string) => [...new Uint8Array(await crypto.subtle.digest('SHA-256', new TextEncoder().encode(text)))].map(x => x.toString(16).padStart(2, '0')).join('');
+
+export async function captureLocalExcelSavedFormat(identity: string, sheet: string, startRow: number, startColumn: number, rowCount: number, columnCount: number) {
+  return getExcelSavedReviewFormat({workbookPathHash:await sha256(localWindowsPath(identity)), worksheetNameHash:await sha256(sheet),
+    startRow,startColumn,rowCount,columnCount});
+}
 
 // This normalization is for the transient layout bridge ONLY. It does not change
 // officeIdentityFromUrl or any persisted execution/authorization identity.

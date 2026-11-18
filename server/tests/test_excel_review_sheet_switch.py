@@ -89,8 +89,8 @@ def test_native_selector_activates_only_the_matching_sheet_and_refocuses_origina
     bridge.describe = native.describe
     bridge.gui = SimpleNamespace(EnumChildWindows=lambda hwnd, callback, arg: callback(hwnd+100, arg), GetClassName=lambda _: 'EXCEL7')
     bridge.com = SimpleNamespace(CoInitialize=lambda: None, CoUninitialize=lambda: None)
-    bridge._document_workbook = lambda child, key: book
-    bridge._document_window = lambda child, callback: callback(SimpleNamespace(Activate=lambda: activated.append('original')))
+    bridge._document_window = lambda child, callback, **kwargs: callback(SimpleNamespace(
+        ActiveSheet=SimpleNamespace(Parent=book), Activate=lambda: activated.append('original')))
     bridge._window_metadata = lambda window, key: original
     bridge._review_pairs = {}
     bridge.select_pair_sheet(original, copy)

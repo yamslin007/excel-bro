@@ -181,7 +181,7 @@ from .rule_generator import (
 )
 from .turn_state import TurnStateError, turn_registry
 from .excel_window_layout import excel_window_layout, WindowLayoutError
-from .models import ExcelReviewLayoutPrepareRequest, ExcelReviewLayoutTicket, ExcelReviewLayoutResult, ExcelReviewLayoutArrangeRequest, ExcelReviewPaneMeasurement, ExcelReviewCopyCloseRequest, ExcelReviewCopyCloseResult, ExcelReviewCopySuspendResult, ExcelReviewCopySelectResult
+from .models import ExcelSavedReviewFormatRequest, ExcelSavedReviewFormat, ExcelReviewLayoutPrepareRequest, ExcelReviewLayoutTicket, ExcelReviewLayoutResult, ExcelReviewLayoutArrangeRequest, ExcelReviewPaneMeasurement, ExcelReviewCopyCloseRequest, ExcelReviewCopyCloseResult, ExcelReviewCopySuspendResult, ExcelReviewCopySelectResult
 from .models import (
     BridgeBindingRequest,
     BridgePollResponse,
@@ -292,6 +292,9 @@ app.include_router(create_python_data_router(ALLOWED_ORIGINS))
 from .worksheet_checkpoint_api import create_worksheet_checkpoint_router
 app.include_router(create_worksheet_checkpoint_router(ALLOWED_ORIGINS))
 
+from .wps_native_session_api import create_wps_native_session_router
+app.include_router(create_wps_native_session_router(WPS_DEV_ORIGINS))
+
 
 
 def _review_layout_origin(request: Request) -> str:
@@ -304,6 +307,10 @@ def _review_layout_origin(request: Request) -> str:
         or request.headers.get("content-type", "").split(";", 1)[0].strip().lower() != "application/json"):
         raise HTTPException(403, detail={"code": "LAYOUT_FORBIDDEN", "message": "仅允许本机 Excel 任务窗格请求窗口排列。", "retryable": False})
     return origin
+
+
+from .excel_review_strip_api import create_review_strip_router
+app.include_router(create_review_strip_router(excel_window_layout, _review_layout_origin))
 
 
 @app.post("/api/office/review-layout/prepare", response_model=ExcelReviewLayoutTicket)
@@ -327,6 +334,22 @@ async def measure_excel_review_pane(payload: ExcelReviewLayoutPrepareRequest, re
         raise HTTPException(409, detail={"code": code, "message": "无法确认本次审阅窗口宽度，请手动调整 AI 分隔线。", "retryable": False}) from None
 
 
+@app.post('/api/office/review-layout/source-format', response_model=ExcelSavedReviewFormat)
+async def saved_excel_review_format(payload: ExcelSavedReviewFormatRequest, request: Request):
+    _review_layout_origin(request)
+    try:
+        return await run_in_threadpool(excel_window_layout.saved_review_format, payload)
+    except Exception as exc:
+        code = exc.code if isinstance(exc, WindowLayoutError) else 'FORMAT_UNAVAILABLE'
+        from .excel_review_format_diagnostic import safe_format_diagnostic
+        diagnostic = safe_format_diagnostic(exc, str(uuid.uuid4())).model_dump()
+        # Do not use logger.exception: COM/OSError strings can contain paths/data.
+        logger.warning('excel_saved_format_refused code=%s diagnostic=%s', code,
+                       json.dumps(diagnostic, ensure_ascii=True, separators=(',', ':')))
+        raise HTTPException(409, detail={'code': code, 'message': '执行前保存格式未核实。',
+                                        'retryable': False, 'diagnostic': diagnostic}) from None
+
+
 @app.post("/api/office/review-layout/arrange", response_model=ExcelReviewLayoutResult)
 async def arrange_excel_review_layout(payload: ExcelReviewLayoutArrangeRequest, request: Request):
     origin = _review_layout_origin(request)
@@ -339,13 +362,18 @@ async def arrange_excel_review_layout(payload: ExcelReviewLayoutArrangeRequest, 
 
 
 
-@app.post("/api/office/review-layout/suspend", response_model=ExcelReviewCopySuspendResult)
+@app.post("/api/office/review-layout/suspend", response_model=ExcelReviewCopySuspendResult, response_model_exclude_none=True)
 async def suspend_excel_review_copy(payload: ExcelReviewLayoutPrepareRequest, request: Request):
     _review_layout_origin(request)
     try:
         return await run_in_threadpool(excel_window_layout.view_copy, payload, "suspend")
-    except Exception:
-        raise HTTPException(409, detail={"code": "LAYOUT_SUSPEND_UNAVAILABLE", "message": "未能收起比对窗口，副本仍保留。"}) from None
+    except Exception as exc:
+        from .excel_review_layout_diagnostic import SUSPEND_CODES, safe_layout_diagnostic
+        code = exc.code if isinstance(exc, WindowLayoutError) and exc.code in SUSPEND_CODES else 'LAYOUT_SUSPEND_UNAVAILABLE'
+        diagnostic = safe_layout_diagnostic(exc, str(uuid.uuid4())).model_dump()
+        logger.warning('excel_review_suspend_refused code=%s diagnostic=%s', code, json.dumps(diagnostic))
+        raise HTTPException(409, detail={'code': code, 'message': '未能收起比对窗口，副本仍保留。',
+                                        'diagnostic': diagnostic}) from None
 
 
 @app.post("/api/office/review-layout/select-sheet", response_model=ExcelReviewCopySelectResult, response_model_exclude_none=True)
@@ -353,8 +381,14 @@ async def select_excel_review_copy_sheet(payload: ExcelReviewLayoutPrepareReques
     _review_layout_origin(request)
     try:
         return await run_in_threadpool(excel_window_layout.select_copy_sheet, payload)
-    except Exception:
-        raise HTTPException(409, detail={"code": "LAYOUT_SELECT_UNAVAILABLE", "message": "未能核实对应子表，副本仍保留。"}) from None
+    except Exception as exc:
+        from .excel_review_layout_diagnostic import CODES, safe_layout_diagnostic
+        code = exc.code if isinstance(exc, WindowLayoutError) and exc.code in CODES else 'LAYOUT_SELECT_UNAVAILABLE'
+        diagnostic = safe_layout_diagnostic(exc, str(uuid.uuid4())).model_dump()
+        logger.warning('excel_review_select_refused code=%s diagnostic=%s', code,
+                       json.dumps(diagnostic, ensure_ascii=True, separators=(',', ':')))
+        raise HTTPException(409, detail={'code': code, 'message': '未能核实对应子表或视野，副本仍保留。',
+                                        'diagnostic': diagnostic}) from None
 
 
 @app.post("/api/office/review-layout/resume", response_model=ExcelReviewLayoutResult)

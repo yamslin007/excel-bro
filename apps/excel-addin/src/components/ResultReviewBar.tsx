@@ -4,6 +4,8 @@ import type { ResultReviewState } from '@excel-bro/core/resultReview';
 import { isCopyCleanupNotice } from '@excel-bro/core/operationFeedback';
 import './resultReviewComposer.css';
 
+const compareHint = '对比时，点「退出双视图」即可返回本次审阅。';
+
 /**
  * 展示副本没清理掉的**独立**面板。
  *
@@ -98,8 +100,9 @@ export function reviewStatusBarSuppressedByRecovery(args: {
 }
 
 /** Kept outside the scrolling conversation so the decision stays reachable. */
-export function ResultReviewBar({ state, title, compareUnavailable, onCompare, onExitComparison, onConfirm, onDiscard, onRetryMarker, onRetryCopy, onRetryDecision, onComparisonSheet, paneNeedsResize = false, inComposer = false, updateOnly = false }: {
+export function ResultReviewBar({ state, title, compareUnavailable, stripIssue, onCompare, onExitComparison, onConfirm, onDiscard, onRetryMarker, onRetryCopy, onRetryDecision, onComparisonSheet, paneNeedsResize = false, inComposer = false, updateOnly = false }: {
   state: ResultReviewState; title: string;
+  stripIssue?: string;
   inComposer?: boolean;
   updateOnly?: boolean;
   paneNeedsResize?: boolean;
@@ -108,8 +111,7 @@ export function ResultReviewBar({ state, title, compareUnavailable, onCompare, o
   /**
    * 本次**没有**执行前副本可对比时的原因（多张写入目标表、跨表公式、区域超限…）。
    *
-   * 有它就说明"比对做不了"，于是不画「双视图对比」——画一个点下去只会报错的按钮
-   * 等于骗人。执行与确认/放弃都不受影响：比对是审阅的辅助，不是执行许可。
+   * 保留禁用的对比按钮并显示原因。确认和放弃沿用各自的可用条件。
    */
   compareUnavailable?: string;
   onCompare(): void; onConfirm(): void; onDiscard(): void;
@@ -118,6 +120,7 @@ export function ResultReviewBar({ state, title, compareUnavailable, onCompare, o
   onRetryCopy?(): void;
   onRetryDecision?(): void;
 }) {
+  compareUnavailable = state.comparisonUnavailable || compareUnavailable;
   const [hiddenPickerKey, setHiddenPickerKey] = useState<string | null>(null);
   const multipleSheets = (state.comparisonSheets?.length ?? 0) > 1 && Boolean(onComparisonSheet);
   const pickerVisible = state.comparing && multipleSheets && hiddenPickerKey !== state.key;
@@ -147,7 +150,9 @@ export function ResultReviewBar({ state, title, compareUnavailable, onCompare, o
         {!compareUnavailable && state.phase === 'reviewing' && state.comparing && multipleSheets && <button type="button" className="result-review-picker-toggle" disabled={state.pending} aria-expanded={pickerVisible} onClick={() => setHiddenPickerKey(pickerVisible ? state.key : null)}>{pickerVisible ? '收起选表' : '展开选表'}</button>}
       </div>
       <div className="result-review-composer-scroll">
+        {stripIssue && state.comparing && <p role="status">{stripIssue}</p>}
         {compareUnavailable && <p role="status">{compareUnavailable}</p>}
+        {!compareUnavailable && state.phase === 'reviewing' && !state.comparing && <small>{compareHint}</small>}
         {state.phase === 'reviewing' && pickerVisible && onComparisonSheet && <ReviewSheetPicker
           key={`sheets:${state.key}`} sheets={state.comparisonSheets!} selected={state.comparisonSheet} pending={state.pending} onSelect={onComparisonSheet} />}
         <details key={state.key}>
@@ -173,7 +178,7 @@ export function ResultReviewBar({ state, title, compareUnavailable, onCompare, o
       {state.pending && <p className="result-review-feedback" role="status">处理中，请稍候…</p>}
       <div className="result-review-actions">
         {state.phase === 'reviewing' && <>
-          {!compareUnavailable && !state.comparing && <button type="button" className="secondary-button" disabled={state.pending} onClick={() => { setHiddenPickerKey(null); onCompare(); }}>双视图对比</button>}
+          {!state.comparing && <button type="button" title={compareUnavailable || compareHint} className="secondary-button" disabled={state.pending || Boolean(compareUnavailable)} onClick={() => { setHiddenPickerKey(null); onCompare(); }}>双视图对比</button>}
           {state.comparing && onExitComparison && <button type="button" className="secondary-button" disabled={state.pending} onClick={onExitComparison}>退出双视图</button>}
           <button type="button" className="secondary-button" disabled={state.pending} onClick={onDiscard}>{updateOnly?"撤销本次更新":"放弃全部变更"}</button>
           <button type="button" className="primary-button" disabled={state.pending} onClick={onConfirm}>{updateOnly?"确认本次更新":"确认全部变更"}</button>
@@ -197,6 +202,7 @@ export function ResultReviewBar({ state, title, compareUnavailable, onCompare, o
     <strong>{state.phase === 'executing' ? '正在执行并准备结果' : state.phase === 'reviewing' ? '请查看主表中的执行结果'
       : state.phase === 'confirmed' ? '已确认变更' : state.phase === 'discarded' ? '已放弃并恢复' : state.phase === 'not_started' ? '未执行' : '本次执行需要核对'}</strong>
     <span>{title}</span>
+    {stripIssue && state.comparing && <p role="status">{stripIssue}</p>}
     {updateOnly && <p>撤销本次更新仅恢复更新前态，不撤回旧执行的其他写入。</p>}
     {state.phase === 'reviewing' && <>
       <details>
@@ -212,8 +218,9 @@ export function ResultReviewBar({ state, title, compareUnavailable, onCompare, o
         </details>}
       </details>
       {compareUnavailable && <p role="status">{compareUnavailable}</p>}
+      {!compareUnavailable && !state.comparing && <small>{compareHint}</small>}
       <div className="result-review-actions">
-        {!compareUnavailable && <button type="button" className="secondary-button" disabled={state.pending || state.comparing} onClick={onCompare}>双视图对比</button>}
+        {<button type="button" title={compareUnavailable || compareHint} className="secondary-button" disabled={state.pending || state.comparing || Boolean(compareUnavailable)} onClick={onCompare}>双视图对比</button>}
         {state.comparing && onExitComparison && <button type="button" className="secondary-button" disabled={state.pending} onClick={onExitComparison}>退出双视图</button>}
         <button type="button" className="secondary-button" disabled={state.pending} onClick={onDiscard}>{updateOnly?"撤销本次更新":"放弃全部变更"}</button>
         <button type="button" className="primary-button" disabled={state.pending} onClick={onConfirm}>{updateOnly?"确认本次更新":"确认全部变更"}</button>

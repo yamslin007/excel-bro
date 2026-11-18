@@ -1,3 +1,5 @@
+import { useCompactComparison } from '../../excel-addin/src/hooks/useCompactComparison';
+import { compactWpsReviewPane } from './compactReviewPane';
 import { ReviewTargetConflictError } from '@excel-bro/core/resultReview';
 import { ReviewConflictNotice } from '../../excel-addin/src/components/ReviewConflictNotice';
 import { useReviewHistoryStatus } from '../../excel-addin/src/hooks/useReviewHistoryStatus';
@@ -14,13 +16,19 @@ import {claimCellCopyRestore} from "../../excel-addin/src/api";
 import {getWpsExecutionContinuation} from "../../excel-addin/src/api";
 import {prepareWpsLatestCopy} from "./wpsCellCopyLatest";
 import {prepareWpsExecutionRecord} from "./wpsPlanExecutor";
+import {authorizeNativeSession, prepareNativeSessionPlan, nativeSessionContext, nativeBeforeResult,
+  commitNativePlan, discardNativePlan, markNativePlan, clearNativePlanMarks, showNativeComparison, suspendNativeComparison,
+  activateNativeComparison, nativeComparisonContext, nativeRecordPrepared} from './wpsNativeSession';
 import {buildWpsRecoveryPackage} from "./wpsRecoveryPackage";
 import {wpsRecoveryDescriptor} from "./wpsExecutionLedger";
 import {continueWpsCellCopy} from "../../excel-addin/src/api";
 import {assertWpsTargetWorksheets} from "./wpsTargetWorksheetIdentity";
 import { attestCalculatedResult } from "@excel-bro/core/calculatedResultEvidence";
 import { ConversationMessage } from "../../excel-addin/src/components/ConversationMessage";
+import { originRequestText, restoredMessageOrigin, taskMessageOrigin, type TaskMessageOrigin } from "@excel-bro/core/taskMessageOrigin";
 import { ComposerPendingBar } from "../../excel-addin/src/components/ComposerPendingBar";
+import {ExecutionLookupHistory, ExecutionLookupNotice} from "../../excel-addin/src/components/ExecutionLookupNotice";
+import {executionLookupDetail, useExecutionLookupNotices} from "@excel-bro/core/useExecutionLookupNotices";
 import { ExecutionFeedbackSummary } from "../../excel-addin/src/components/ExecutionFeedbackSummary";
 import {
   groupOperationFeedback,
@@ -35,11 +43,10 @@ import { ConversationUtilityButtons } from "../../excel-addin/src/components/Con
 import { ComposerAppMenu } from "../../excel-addin/src/components/ComposerAppMenu";
 import { removeHistoryConversation } from "@excel-bro/core/conversationHistory";
 import { HistoryDeleteDialog } from "../../excel-addin/src/components/HistoryDeleteDialog";
-import { stampLiteralPlanOrigin } from "@excel-bro/core/literalPlanOrigin";
+import { stampLiteralPlanOrigin, isTrustedLiteralPlan } from "@excel-bro/core/literalPlanOrigin";
 import {
   PENDING_DISCOVERY_CHOOSE_DETAIL,
   PENDING_DISCOVERY_TRUNCATED_DETAIL,
-  PENDING_DISCOVERY_UNAVAILABLE_DETAIL,
   pendingExecutionCandidateLabel,
   type PendingExecutionCandidate
 } from "@excel-bro/core/pendingExecutionDiscovery";
@@ -102,7 +109,10 @@ import { Fragment, type ReactNode, useCallback, useEffect, useMemo, useRef, useS
 import { ResultReview, ReviewNotStartedError } from '@excel-bro/core/resultReview';
 import { ResultReviewBar, resultReviewComposerActive, resultReviewNeedsDecision, resultReviewVisible, reviewStatusBarSuppressedByRecovery } from '../../excel-addin/src/components/ResultReviewBar';
 import { ControlledScriptEditor } from '../../excel-addin/src/components/ControlledScriptEditor';
-import { markWpsResult, clearWpsResultMarks, recoverWpsResultMarks, type WpsResultMarks } from './wpsResultReviewMarkers';
+import { markWpsResult, clearWpsResultMarks, clearStoredWpsResultMarks, wpsReviewMarkRecords, type WpsResultMarks, type StoredWpsReviewMark } from './wpsResultReviewMarkers';
+import { isLegacyReviewMarkNotice } from '@excel-bro/core/reviewMarkRecords';
+import { useReviewMarkRecovery, useLiveReviewMarkFailure } from '@excel-bro/core/useReviewMarkRecovery';
+import { ReviewMarkRecoveryNotice, ReviewMarkHistoryAction } from '../../excel-addin/src/components/ReviewMarkRecoveryNotice';
 import {
   bindWpsReviewTarget,
   identityOf,
@@ -457,6 +467,7 @@ import {
 import { wpsWorkbookBridgeIdentity } from "./wpsWorkbookReader";
 
 type ChatMessage = {
+  taskOriginLabel?: TaskMessageOrigin | null;
   sourceAuthorizationTaskId?: string;
   id: string;
   role: "user" | "assistant" | "system";
@@ -1295,6 +1306,7 @@ function loadWpsChatHistory(): WpsChatHistory {
             )
             .map((message) => ({
               ...message,
+              taskOriginLabel: restoredMessageOrigin(message),
               activityLog: restoreActivityLog(message.activityLog),
               /*
                * 恢复记录必须**结构化地**过一遍白名单，而不是原样信任本地存储：
@@ -1505,21 +1517,11 @@ export default function WpsAgentPanel({
   >(null);
   const [pendingPlan, setPendingPlan] = useState<WpsPreparedPlan | null>(null);
   type ResultReceipt = { executionId: string; verified: boolean; undoable: boolean; record: WpsUndoRecord | null; persistence?: 'session' | 'ledger' };
+  const nativeAuthorizationRef = useRef<{taskId:string;context:Awaited<ReturnType<typeof authorizeNativeSession>>}|null>(null);
   const [resultReview] = useState(() => new ResultReview<WpsBeforeResult, ResultReceipt, WpsResultMarks, WpsNativeComparison>());
-  /*
-   * 刷新/重载后认领上一次遗留的审阅标记：只按持久记录里的随机公式匹配，
-   * 同区域里其它规则（别的任务、用户自建）一律不碰。
-   */
-  const recoveredMarks = useRef(false);
-  useEffect(() => {
-    if (recoveredMarks.current) return;
-    recoveredMarks.current = true;
-    try {
-      const note = recoverWpsResultMarks(getWpsApplication());
-      if (note) append({ role: "system", text: note });
-    } catch { /* 认领失败不能影响面板启动 */ }
-  }, []);
+  const reviewMarkerOwner = useRef<{ identity: string; executionId: string } | null>(null);
   const resultReviewState = useSyncExternalStore(resultReview.subscribe, resultReview.getSnapshot, resultReview.getSnapshot);
+  const compactComparison = useCompactComparison(resultReview, resultReviewState, compactWpsReviewPane);
   const [resultTitle, setResultTitle] = useState('');
   const [reviewUpdateOnly,setReviewUpdateOnly]=useState(false);
   /**
@@ -1615,7 +1617,7 @@ export default function WpsAgentPanel({
   const stagedCopyKey = stagedReview ? stagedReview.copy.Name ?? null : null;
   useEffect(() => { setReviewAcknowledged(false); }, [stagedCopyKey]);
   // 首次生成副本时调整窗格；消息更新不会主动重新排列。
-  const reviewPaneNeedsResize = useWpsReviewPaneRatio(resultReview.getComparisonCopy() ?? stagedReview);
+  const reviewPaneNeedsResize = useWpsReviewPaneRatio(resultReviewState.comparing ? null : resultReview.getComparisonCopy() ?? stagedReview);
   const [pendingPlanMessageId, setPendingPlanMessageId] = useState<string | null>(null);
   /**
    * 这份待执行计划**属于哪一次执行**。
@@ -1693,12 +1695,7 @@ export default function WpsAgentPanel({
     candidates: PendingExecutionCandidate[];
     truncated: boolean;
   } | null>(null);
-  /**
-   * 发现失败的原因（服务不可达 / 身份被拒 / 响应不合规）。
-   *
-   * **不是**"没有未完成任务"：这两种结论的后果完全不同，界面必须分开说。所以这里存的是
-   * 一句"暂时读不到"，而不是把卡片直接清空。
-   */
+  /** 已找到执行且审阅有阻断或限制时的说明。查询异常由 wpsLookup 单独展示。 */
   const [wpsDiscoveryFailure, setWpsDiscoveryFailure] = useState<string | null>(null);
   /**
    * 当前活动工作簿身份（`wps-path:` 字符串，未保存/不可读时为 `null`）。
@@ -1709,6 +1706,7 @@ export default function WpsAgentPanel({
   const [workbookIdentityKey, setWorkbookIdentityKey] = useState<string | null>(() =>
     currentWpsWorkbookIdentity(getWpsApplication())
   );
+  const wpsLookup = useExecutionLookupNotices("wps", scopeSource === "workbook" ? workbookIdentityKey : null);
   /** 代数闸：身份/范围变化后，旧查询的迟到响应不得覆盖新现场。 */
   const discoveryGenerationRef = useRef(0);
   /**
@@ -2030,6 +2028,12 @@ export default function WpsAgentPanel({
    */
   const [authorizationRevision, setAuthorizationRevision] = useState(1);
   const authorizationRevisionBaseRef = useRef(authorizationKeyOf(selectedSheetIndexes));
+  const nativeScopeRevisionRef=useRef(authorizationRevision);
+  nativeScopeRevisionRef.current=authorizationRevision;
+  useEffect(()=>{
+    nativeAuthorizationRef.current?.context.client.close();
+    nativeAuthorizationRef.current=null;
+  },[authorizationRevision]);
   /** 正在继续的任务所属消息：用于禁用重复点击。 */
   const [resumingTaskMessageId, setResumingTaskMessageId] = useState<string | null>(null);
   /**
@@ -2830,7 +2834,11 @@ export default function WpsAgentPanel({
     state: WpsExecutionState,
     isCurrent: () => boolean
   ): Promise<"restorable" | "blocked" | "abandoned"> => {
-    if (resultReview.getSnapshot().executionId===state.operationId && resultReview.getSnapshot().phase==='retained') return 'abandoned';
+    const reviewing = resultReview.getSnapshot();
+    if (reviewing.executionId === state.operationId) {
+      if (reviewing.phase === "retained") return "abandoned";
+      if (reviewing.phase === "reviewing") return "restorable";
+    }
     const application = getWpsApplication();
     const recorded = state.authorizedSheetNames;
     let currentSheets: string[] = [];
@@ -2903,7 +2911,9 @@ export default function WpsAgentPanel({
      * `showBefore` 永远不会被调用（双视图需要执行前快照，重开后就没了）。
      */
     const savedBefore = await loadReviewBefore<WpsBeforeResult>('wps', state.workbookIdentity, state.operationId, recorded);
+    if (!isCurrent()) return "abandoned";
     const placeholderBefore = { comparisonUnavailable: "重开后没有执行前快照，双视图不可用。" } as unknown as WpsBeforeResult;
+    reviewMarkerOwner.current = { identity: state.workbookIdentity, executionId: state.operationId };
     setReviewUpdateOnly(Boolean(state.parentOperationId));
     const adopted = await resultReview.adoptCompleted(
       `restored-review:${state.operationId}`,
@@ -2916,18 +2926,8 @@ export default function WpsAgentPanel({
       },
       {
         isCurrent,
-        /*
-         * 重开后**不重建**颜色标记：本次标记公式只活在上一次窗格的内存里，遗留规则由
-         * 挂载时的"认领"机制按持久记录处理（见 `claimWpsReviewMarks`）。
-         * 这不是"标记等于审阅"：审阅仍在，只是它不需要（也不能）重新上色。
-         * 给一个 `rules: []` 的空标记，`clearMarker` 因此什么也不碰。
-         */
-        mark: () => Promise.resolve({
-          workbook: wpsReadWorkbook(getWpsApplication()),
-          workbookFullName: String(wpsReadWorkbook(getWpsApplication())?.FullName ?? ""),
-          formula: "",
-          rules: []
-        } as unknown as WpsResultMarks),
+        // 恢复审阅不重建标记。持久规则需等待同簿同任务的账本终态。
+        mark: async () => { throw new Error('恢复审阅不创建新高亮。'); },
         clearMarker: () => Promise.resolve(),
         comparisonSheets: () => savedBefore ? [...new Set(savedBefore.prepared.actions.map(action => action.sheetName))] : [],
         showBefore: (before, _receipt, sheet) => {
@@ -2938,7 +2938,7 @@ export default function WpsAgentPanel({
         switchComparison: async (copy, sheet) => switchWpsBeforeComparison(getWpsApplication(), copy, sheet),
         loadComparisons: receipt => loadWpsComparisonCopies(getWpsApplication(), state.workbookIdentity, receipt.executionId),
         saveComparisons: (receipt, copies) => saveWpsComparisonCopies(state.workbookIdentity, receipt.executionId, copies),
-        comparisonHelp: copy => ({ scope: copy.snapshotScope }),
+        comparisonHelp: copy => ({ scope: copy.snapshotScope, layout: copy.comparisonLayoutHelp }),
       comparisonNotice: copy => copy.snapshotNotice ?? null,
         activateComparison: async copy => {
           activateWpsBeforeComparison(getWpsApplication(), copy);
@@ -2985,7 +2985,7 @@ export default function WpsAgentPanel({
          */
         accepted: () => undefined
       },
-      { restored: true }
+      { restored: true, skipMarker: true }
     );
     if (!isCurrent()) return "abandoned";
     if (!adopted) {
@@ -3004,15 +3004,18 @@ export default function WpsAgentPanel({
   };
 
   const adoptWpsRecoveryCandidate = async (
-    candidate: { operationId: string; taskId: string },
+    candidate: { operationId: string; taskId?: string },
     isCurrent: () => boolean,
-    source: "selected" | "auto"
+    source: "selected" | "auto",
+    readOnlyRecheck = false
   ): Promise<
     | { kind: "adopted"; verdictKind: WpsReconcileVerdict["kind"] }
     | { kind: "unavailable" }
     | { kind: "abandoned" }
   > => {
-    setWpsRecovery({
+    const identityBefore = currentWpsWorkbookIdentity(getWpsApplication());
+    if (!identityBefore) return { kind: "abandoned" };
+    if (!readOnlyRecheck && candidate.taskId) setWpsRecovery({
       operationId: candidate.operationId,
       taskId: candidate.taskId,
       state: null,
@@ -3022,20 +3025,24 @@ export default function WpsAgentPanel({
       acting: false,
       source
     });
-    setWpsRecoveryChoices(null);
+    if (!readOnlyRecheck) setWpsRecoveryChoices(null);
     let state: WpsExecutionState | null = null;
+    let failure: unknown;
     try {
       state = await getWpsExecutionStatus(candidate.operationId);
-    } catch {
-      state = null;
+    } catch (error) {
+      failure = error;
     }
-    if (!isCurrent()) return { kind: "abandoned" };
-    if (!state) {
+    if (!isCurrent() || currentWpsWorkbookIdentity(getWpsApplication()) !== identityBefore) return { kind: "abandoned" };
+    if (!state || (readOnlyRecheck && state.workbookIdentity !== identityBefore) || state.operationId !== candidate.operationId ||
+        (candidate.taskId && candidate.taskId !== state.taskId)) {
       // 发现说"有"、状态却读不出：不许退化成"没有未完成任务"。
-      setWpsRecovery(null);
-      setWpsDiscoveryFailure(PENDING_DISCOVERY_UNAVAILABLE_DETAIL);
+      setWpsRecovery(current => current?.operationId === candidate.operationId && !current.state ? null : current);
+      wpsLookup.failed(identityBefore, candidate.operationId, state ? "执行记录与当前工作簿或任务不匹配。" : executionLookupDetail(failure));
       return { kind: "unavailable" };
     }
+    if (state.workbookIdentity === identityBefore) wpsLookup.resolved(identityBefore, candidate.operationId);
+    setWpsRecoveryChoices(null);
     /*
      * 已完成**不是**"待续写"，但它可能是**待审阅**。
      *
@@ -3053,7 +3060,7 @@ export default function WpsAgentPanel({
     if (!isCurrent()) return { kind: "abandoned" };
     setWpsRecovery({
       operationId: candidate.operationId,
-      taskId: candidate.taskId,
+      taskId: state.taskId,
       state,
       identity,
       verdict,
@@ -3090,17 +3097,21 @@ export default function WpsAgentPanel({
     if (recoveryActionLock.current) return;
     const operationId = current.operationId;
     const taskId = current.taskId;
+    const workbookIdentity = currentWpsWorkbookIdentity(getWpsApplication());
+    if (!workbookIdentity) return;
     let latest: WpsExecutionState | null = null;
+    let failure: unknown;
     try {
       latest = await getWpsExecutionStatus(operationId);
-    } catch {
-      latest = null;
+    } catch (error) {
+      failure = error;
     }
-    if (!isCurrent()) return;
-    if (!latest) {
-      setWpsDiscoveryFailure(PENDING_DISCOVERY_UNAVAILABLE_DETAIL);
+    if (!isCurrent() || currentWpsWorkbookIdentity(getWpsApplication()) !== workbookIdentity) return;
+    if (!latest || latest.workbookIdentity !== workbookIdentity || latest.operationId !== operationId || latest.taskId !== taskId) {
+      wpsLookup.failed(workbookIdentity, operationId, latest ? "执行记录与当前工作簿或任务不匹配。" : executionLookupDetail(failure));
       return;
     }
+    wpsLookup.resolved(workbookIdentity, operationId);
     const { identity: nextIdentity, verdict } = await wpsRecoveryVerdictFor(latest, "reverify");
     if (!isCurrent()) return;
     // 读结论期间用户可能已经点了核对/续跑，或者卡被换成另一条：两种情况都不写回。
@@ -3125,7 +3136,7 @@ export default function WpsAgentPanel({
    *
    * 全程只读：不 claim、不补记、不推进 revision、不写单元格。
    */
-  const discoverWpsRecovery = async (identity: string | null, isCurrent: () => boolean): Promise<void> => {
+  const discoverWpsRecovery = async (identity: string | null, isCurrent: () => boolean, scanOnly = false): Promise<void> => {
     if (scopeSource !== "workbook" || recoveryActionLock.current) return;
     /*
      * 用户已经点选过一条：那张卡就是用户的决定，自动发现只能"补"，不能改判或退回候选列表。
@@ -3140,7 +3151,7 @@ export default function WpsAgentPanel({
      * 边界：身份**读不出来**（`null`）时既不拦也不重算（读不到 ≠ 换簿，也没有可比的现场）；
      * 身份读得出来且明显是另一个工作簿时才继续往下走（那时卡本身已经过期）。
      */
-    const current = wpsRecoveryRef.current;
+    const current = scanOnly ? null : wpsRecoveryRef.current;
     if (current?.source === "selected" && identity !== null) {
       const recordedIdentity = current.state?.workbookIdentity ?? null;
       if (recordedIdentity === null || recordedIdentity === identity) {
@@ -3150,7 +3161,7 @@ export default function WpsAgentPanel({
     } else if (current?.source === "selected") {
       return;
     }
-    const pending = loadPendingWpsExecution();
+    const pending = scanOnly ? null : loadPendingWpsExecution();
     /**
      * 缓存路径是否已经摆出一张**还能做事**的卡。
      *
@@ -3185,25 +3196,24 @@ export default function WpsAgentPanel({
       return;
     }
     const outcome = await discoverWpsPendingExecutions(getWpsApplication());
-    if (!isCurrent()) return;
+    if (!isCurrent() || currentWpsWorkbookIdentity(getWpsApplication()) !== identity) return;
     if (outcome.kind === "no_identity") return;
     const keepCurrentCard = () => {
       // 后端这条路没给出更好答案时，已经摆出来的卡**不许**被顺手清掉。
-      if (pending) return;
+      if (pending || scanOnly) return;
       setWpsRecovery(null);
       setWpsRecoveryChoices(null);
     };
     if (outcome.kind === "unavailable") {
-      keepCurrentCard();
-      setWpsDiscoveryFailure(outcome.reason ? `${outcome.detail}（${outcome.reason}）` : outcome.detail);
+      wpsLookup.failed(identity, null, outcome.reason || outcome.detail);
       return;
     }
     const selection = outcome.selection;
     if (selection.kind === "mismatch") {
-      keepCurrentCard();
-      setWpsDiscoveryFailure(selection.detail);
+      wpsLookup.failed(identity, null, selection.detail);
       return;
     }
+    wpsLookup.resolved(identity, null);
     if (selection.kind === "none") {
       keepCurrentCard();
       setWpsDiscoveryFailure(null);
@@ -3219,8 +3229,20 @@ export default function WpsAgentPanel({
       // 已经摆着同一条（缓存给的，判定已完成）：不重复查询。
       return;
     }
-    await adoptWpsRecoveryCandidate(selection.candidate, isCurrent, "auto");
+    await adoptWpsRecoveryCandidate(selection.candidate, isCurrent, "auto", scanOnly);
   };
+
+  function recheckWpsExecutionLookup(operationId: string | null) {
+    const identity = currentWpsWorkbookIdentity(getWpsApplication());
+    if (busy || scopeSource !== "workbook" || recoveryActionLock.current || !identity || identity !== workbookIdentityKey) return;
+    return wpsLookup.recheck(operationId, async () => {
+      const generation = ++discoveryGenerationRef.current;
+      const isCurrent = () => generation === discoveryGenerationRef.current &&
+        currentWpsWorkbookIdentity(getWpsApplication()) === identity;
+      if (operationId === null) await discoverWpsRecovery(identity, isCurrent, true);
+      else await adoptWpsRecoveryCandidate({ operationId }, isCurrent, "auto", true);
+    });
+  }
 
   useEffect(() => {
     /*
@@ -3238,7 +3260,7 @@ export default function WpsAgentPanel({
     void discoverWpsRecovery(workbookIdentityKey, isCurrent);
     return () => {
       // 依赖变化（身份/范围）即作废旧代数，迟到的响应不会再落到界面上。
-      if (discoveryGenerationRef.current === generation) discoveryGenerationRef.current += 1;
+      discoveryGenerationRef.current += 1;
     };
     // Scope/identity changes only repeat GET + local inspection, never claim/reconcile/write.
     // eslint-disable-next-line react-hooks/exhaustive-deps
@@ -3725,10 +3747,22 @@ export default function WpsAgentPanel({
             return {record, executionId: record.executionId, verified: true, undoable: true};
           },
           // 公式在第一次 Add 之前就到手：标记部分失败时双视图仍能按它清本次残留。
-          mark: async () => { const marks = markWpsResult(application, prepared, value => { formula = value; }); return marks; },
+          mark: async receipt => {
+            const identity = wpsWorkbookIdentity(prepared.authorization.workbookFullName);
+            if (identity) reviewMarkerOwner.current = { identity, executionId: receipt.executionId };
+            return markWpsResult(application, prepared, value => { formula = value; }, receipt.executionId);
+          },
           clearMarker: async marks => { clearWpsResultMarks(application, marks); },
           comparisonSheets: before => [...new Set(before.prepared.actions.map(action => action.sheetName))],
       showBefore: async (before, _receipt, sheet) => {
+        if (nativeSessionContext(prepared)) {
+          const staged=await showNativeComparison(getWpsApplication(),before);
+          bindWpsReviewTarget({original:staged.original,
+            originalIdentity:identityOf(staged.original)!,
+            copyIdentity:{name:staged.copyIdentity.name,fullName:String(staged.copyIdentity.fullName??''),path:staged.copyIdentity.path},
+            writeSheet:staged.writeSheet,copySheets:prepared.actions.map(action=>({index:action.sheetIndex,name:action.sheetName}))});
+          return staged;
+        }
             const staged = stageWpsBeforeComparison(application, before, formula ?? undefined, sheet);
             bindWpsReviewTarget({original: staged.original,
               originalIdentity: identityOf(staged.original) ?? {name: staged.plan.authorization.workbookName,
@@ -3743,7 +3777,7 @@ export default function WpsAgentPanel({
           activateComparison: async copy => {
         activateWpsBeforeComparison(getWpsApplication(), copy);
       },
-      comparisonHelp: copy => ({ scope: copy.snapshotScope }),
+      comparisonHelp: copy => ({ scope: copy.snapshotScope, layout: copy.comparisonLayoutHelp }),
       comparisonNotice: copy => {
             const marks = copy.reviewMarks;
             if (!marks || marks.unconfirmed === 0) return copy.snapshotNotice ?? null;
@@ -4062,20 +4096,22 @@ export default function WpsAgentPanel({
   const updateMessages = useCallback(
     (
       updater: (current: ChatMessage[]) => ChatMessage[],
-      clearLegacyMark = false
+      clearLegacyMark = false,
+      conversationId?: string
     ) => {
       setChatHistory((current) => {
         const now = new Date().toISOString();
         const legacyIds = (current as WpsChatHistory).legacyCredentialConversationIds;
+        const targetId = conversationId ?? current.activeConversationId;
         return {
           ...current,
           legacyCredentialConversationIds: clearLegacyMark
             ? (legacyIds ?? []).filter(
-                (id) => id !== current.activeConversationId
+                (id) => id !== targetId
               )
             : legacyIds,
           conversations: current.conversations.map((conversation) => {
-            if (conversation.id !== current.activeConversationId) return conversation;
+            if (conversation.id !== targetId) return conversation;
             const nextMessages = updater(conversation.messages);
             return {
               ...conversation,
@@ -4097,7 +4133,7 @@ export default function WpsAgentPanel({
       { id, createdAt: new Date().toISOString(), ...message,
         hasImageAttachments: message.hasImageAttachments ||
           Boolean(message.taskResume && taskImagesRef.current.get(message.taskResume.taskId)?.length) }
-    ]);
+    ], false, message.taskOriginLabel ? chatHistory.activeConversationId : undefined);
     return id;
   };
 
@@ -4803,9 +4839,12 @@ export default function WpsAgentPanel({
       message.planningPause && !message.planningPause.resolved &&
       (message.planningPause.awaitingStatus !== false || message.planningPause.canContinue)
         ? message.planningPause.turnId : earlyTasks.find((entry) => entry.messageId === message.id)?.id));
+    let requestMessageId: string | undefined;
     if (options.showUser !== false && !options.targetConfirmedRetry && !options.restartingAnalysis) {
+      const id = messageId();
+      requestMessageId = id;
       updateMessages((current) => [...current, {
-        id: messageId(), role: "user", text: options.displayText ?? text,
+        id, role: "user", text: options.displayText ?? text,
         attachmentNames: sentImages.map((image) => image.name),
         hasImageAttachments: sentImages.length > 0, createdAt: new Date().toISOString()
       }], true);
@@ -4852,6 +4891,8 @@ export default function WpsAgentPanel({
      * 桥三样资源的归属都按它算（`planExecutionTeardown`），不按"ref 还指着我吗"。
      */
     const executionOwner = newExecutionId("send");
+    // Snapshot the origin in the sending closure; a later workbook or task is independent.
+    let errorOrigin = taskMessageOrigin(originalTarget?.name, activity.id, requestMessageId);
     tagControllerOwner(messageController, executionOwner);
     activePromptRef.current = text;
     activeImagesRef.current = sentImages;
@@ -4918,7 +4959,7 @@ export default function WpsAgentPanel({
         rememberEarlyPause();
         pauseRequestedRef.current = null;
       } else restorePromptUnlessEdited(text);
-      if (!(error instanceof DOMException && error.name === "AbortError")) append({ role: "system", text: turnErrorMessage(error) });
+      if (!(error instanceof DOMException && error.name === "AbortError")) append({ role: "system", text: turnErrorMessage(error), taskOriginLabel: errorOrigin });
       return;
     } finally {
       if (!needsContext) {
@@ -5008,8 +5049,24 @@ export default function WpsAgentPanel({
     setProgress({ stage: "reading", message: "消息需要工作簿上下文，正在读取授权表结构…" });
     lastTurnFailedRef.current = false;
     let preparedBridgeTurnId: string | null = null;
+    errorOrigin = taskMessageOrigin(originalTarget?.name, taskIdRef.current, requestMessageId);
     try {
       planningTargetRef.current = captureWpsObjectIdentity(getWpsApplication(), turnSheetIndexes);
+      errorOrigin = taskMessageOrigin(planningTargetRef.current.workbookName, errorOrigin.taskId, requestMessageId);
+      if (checkpointCapabilities.wpsNativeSession.enabled && (!checkpointCapabilities.wpsNativeSession.developmentOnly || import.meta.env.DEV)) {
+        nativeAuthorizationRef.current?.context.client.close();
+        nativeAuthorizationRef.current=null;
+        try {
+          const issuedRevision=authorizationRevision,issuedTask=taskIdRef.current;
+          const context=await authorizeNativeSession(getWpsApplication(),turnSheetIndexes);
+          if(nativeScopeRevisionRef.current!==issuedRevision || taskIdRef.current!==issuedTask || controller.signal.aborted) {
+            context.client.close();
+          } else {
+            nativeAuthorizationRef.current = { taskId: issuedTask, context };
+            errorOrigin = taskMessageOrigin(context.authorization.workbookName ?? errorOrigin.workbookName, issuedTask, requestMessageId);
+          }
+        } catch { /* Read-only/strong persistent paths remain available; no write fallback is created. */ }
+      }
       if (!options.intentOverride) {
         const target = await inspectWpsAuthorizedTarget(turnSheetIndexes);
         sourceRequestCatalog.current = { prompt: text, conversationId: chatHistory.activeConversationId, target,
@@ -5068,6 +5125,7 @@ export default function WpsAgentPanel({
         }
       }), controller.signal);
       controller.signal.throwIfAborted();
+      if ("turnId" in result && result.turnId) errorOrigin = taskMessageOrigin(errorOrigin.workbookName, result.turnId, requestMessageId);
       headerFingerprint = await applyTurnResult(result, {
         activity,
         text,
@@ -5103,10 +5161,7 @@ export default function WpsAgentPanel({
         endActivity(activity, "failed");
         lastTurnFailedRef.current = true;
         if (apiErrorCategory(error) === "local_service" && options.showUser !== false) restorePromptUnlessEdited(text);
-        append({
-          role: "system",
-          text: turnErrorMessage(error)
-        });
+        append({ role: "system", text: turnErrorMessage(error), taskOriginLabel: errorOrigin });
         /*
          * **断线恢复（CAP-02 第 4 条）。**
          *
@@ -5172,7 +5227,8 @@ export default function WpsAgentPanel({
       canContinue: false, action: "none", actionLabel: "核对任务状态", detail: "只查询原任务，不重发需求。",
       awaitingStatus: true, clientLastSequence: receivedSequence(turnId)
     };
-    const id = sourceMessageId ?? append({ role: "assistant", text: "", planningPause: metadata });
+    const id = sourceMessageId ?? append({ role: "assistant", text: "", planningPause: metadata,
+      taskOriginLabel: taskMessageOrigin(planningTargetRef.current?.workbookName, turnId) });
     if (sourceMessageId) updateMessages((items) => items.map((item) => item.id === id ? { ...item, planningPause: metadata } : item));
     pendingInspectionMessageRef.current = id;
     setPlanningPause(null);
@@ -5480,7 +5536,9 @@ export default function WpsAgentPanel({
        * `review` = 审阅栏**在等你决定**（与组件读同一份判据）：纯状态行（未执行 /
        * 正在执行 / 需要核对）不参与主视图竞争，否则它会把要点的恢复卡挤成 chip。
        */
-      review: !resultReviewState.conflict && resultReviewNeedsDecision(resultReviewState),
+      review: !resultReviewState.conflict && resultReviewNeedsDecision(resultReviewState) &&
+        !(reviewMarkerOwner.current?.executionId === resultReviewState.executionId &&
+          reviewMarkerOwner.current?.identity !== workbookIdentityKey),
       /*
        * 恢复：写入恢复卡 / 多候选 / 读不到 / 规划暂停卡 —— 都用**已经算好的事实**，
        * 不按"有没有某张卡"猜。终态（撤销/放弃/收尾）**一律不进固定区域**：摘要已经
@@ -6097,7 +6155,9 @@ export default function WpsAgentPanel({
             return;
           }
           endActivity(activity, applyError instanceof TargetConfirmationRequiredError ? "awaiting_input" : "failed");
-          append({ role: "system", text: turnErrorMessage(applyError) });
+          const source = messages.find(item => item.id === sourceMessageId && item.planningPause?.turnId === turnId);
+          append({ role: "system", text: turnErrorMessage(applyError),
+            taskOriginLabel: taskMessageOrigin(source?.taskOriginLabel?.workbookName, turnId) });
           settleInspection("未能接回结果；请核对原任务的数据范围后重试。", true);
         }
         return;
@@ -6479,7 +6539,11 @@ export default function WpsAgentPanel({
           endActivity(activity, outcome);
           return;
         }
-        const prepared = prepareWpsPlan(application, turnSheetIndexes, anchoredPlan, result.sourceSnapshots, { requireSourceAnchor: !result.computedLocally });
+        const nativeAuthorization=nativeAuthorizationRef.current;
+        const prepared = nativeAuthorization && nativeAuthorization.taskId===taskIdRef.current &&
+          isTrustedLiteralPlan(anchoredPlan) && anchoredPlan.actions.length>0 && anchoredPlan.actions.every(action=>action.type==='writeValues')
+          ? await prepareNativeSessionPlan(nativeAuthorization.context,anchoredPlan)
+          : prepareWpsPlan(application, turnSheetIndexes, anchoredPlan, result.sourceSnapshots, { requireSourceAnchor: !result.computedLocally });
         updateActivity(activity, { id: "preflight-plan", label: "写入计划与授权已校验", phase: "preflight", status: "completed" });
         endActivity(activity, "awaiting_input");
         setPendingPlan(prepared);
@@ -6531,6 +6595,7 @@ export default function WpsAgentPanel({
           sourceMessageId: append({
             role: "assistant",
             text: "",
+            taskOriginLabel: taskMessageOrigin(planningTargetRef.current?.workbookName, result.pause.turnId),
             planningPause: {
               turnId: result.pause.turnId,
               pauseType: result.pause.pauseType,
@@ -6603,6 +6668,8 @@ export default function WpsAgentPanel({
     if (busy || invalidPlanningTurnsRef.current.has(pause.turnId) ||
         messages.some((message) => message.planningPause?.turnId === pause.turnId && message.planningPause.resolved)) return;
     activePromptRef.current = pause.originalPrompt;
+    const source = messages.find(item => item.id === pause.sourceMessageId && item.planningPause?.turnId === pause.turnId);
+    const resumeOrigin = taskMessageOrigin(source?.taskOriginLabel?.workbookName, pause.turnId);
     activeImagesRef.current = taskImagesRef.current.get(taskIdRef.current) ?? [];
     /*
      * 幂等键：**一次点击 = 一个 requestId**。
@@ -6815,6 +6882,7 @@ export default function WpsAgentPanel({
           sourceMessageId: append({
             role: "assistant",
             text: "",
+            taskOriginLabel: resumeOrigin,
             planningPause: {
               turnId: outcome.turnId,
               pauseType: outcome.pauseType,
@@ -6898,7 +6966,7 @@ export default function WpsAgentPanel({
           await reconcileInterruptedTurn(pause.turnId, text, indexes, cardId, false);
         } else append({ role: "system", text: "已停止继续；未确认的计划不会修改工作表。" });
       } else {
-        append({ role: "system", text: turnErrorMessage(error) });
+        append({ role: "system", text: turnErrorMessage(error), taskOriginLabel: resumeOrigin });
       }
     } finally {
       /*
@@ -7149,6 +7217,7 @@ const confirmPendingPlan = async (direct = false, afterExecutionReview = false, 
     if (writeBackInFlight.current) return;
     writeBackInFlight.current = true;
     const plan = now.plan;
+    const writeTaskId = taskIdRef.current;
     // 直接执行没有副本会话：`review` 为 null，后续所有副本专属步骤都据此跳过。
     const review = direct ? null : now.review!;
     const activity = beginActivity({
@@ -7706,6 +7775,7 @@ const confirmPendingPlan = async (direct = false, afterExecutionReview = false, 
       append({
         role: "system",
         text: `${error instanceof Error ? error.message : "WPS 写入失败。"}${zeroWriteProven ? notExecutedNote : evidenceSuffix(evidence)}`,
+        taskOriginLabel: taskMessageOrigin(plan.authorization.workbookName, operationId ?? writeTaskId),
         ...(reviewId && changeReviewsRef.current.has(reviewId)
           ? { changeReviewExecutionId: reviewId }
           : {}),
@@ -7792,6 +7862,15 @@ const confirmPendingPlan = async (direct = false, afterExecutionReview = false, 
     origin: "undo" | "discard" = "undo"
   ): Promise<boolean> => {
     if (fromResultReview ? baseBusy : busy) return false;
+    const nativePrepared=nativeRecordPrepared(executionId);
+    if(nativePrepared) {
+      await discardNativePlan(nativePrepared);
+      setUndoRecord(null);
+      updateMessages(items=>items.map(message=>message.verification?.executionId===executionId
+        ? {...message,verification:{...message.verification,status:'undone'}}:message));
+      if(!fromResultReview) await resultReview.settleExternally(executionId);
+      return true;
+    }
     // 审阅重开会从持久恢复包水合宿主记录，React 的旧会话状态不代表当前栈顶。
     const record = latestWpsUndo(getWpsApplication());
     if (!record) throw new Error("本次执行缺少可用恢复材料，未撤销任何任务。");
@@ -8027,10 +8106,20 @@ const confirmPendingPlan = async (direct = false, afterExecutionReview = false, 
        */
       prepare: async () => {
         if (!isCurrent()) throw new Error('当前计划或授权已变化，未执行。');
+        if (nativeSessionContext(prepared)) return nativeBeforeResult(prepared);
         assertWpsPlanSourceCurrent(getWpsApplication(), prepared);
         return captureWpsBeforeResult(getWpsApplication(), prepared);
       },
       execute: async before => {
+        if (nativeSessionContext(prepared)) {
+          const record=await commitNativePlan(prepared);
+          setUndoRecord(record);
+          setPendingPlan(null);
+          append({role:'assistant',text:'已在当前原生会话执行一次并回读；放弃仅在本会话有效。',verification:{
+            executionId:record.executionId,actionCount:prepared.actions.length,cellCount:prepared.totalCells,status:'recorded',outcome:'readback_passed',
+            targets:prepared.actions.map(action=>({type:action.type,sheetName:action.sheetName,range:action.range}))}});
+          return {record,executionId:record.executionId,persistence:'session',verified:true,undoable:true};
+        }
         let persistence: 'session' | 'ledger' = 'ledger';
         const record = await confirmPendingPlan(true, true, registered => { persistence = registered ? 'ledger' : 'session'; });
         if (!record) {
@@ -8053,13 +8142,16 @@ const confirmPendingPlan = async (direct = false, afterExecutionReview = false, 
           append({ role: 'system', text: '执行前快照保留在当前窗格；本机持久存储不可用，刷新后可能无法重新打开完整比对。' });
         return { record, executionId: record.executionId, persistence, verified: true, undoable: true };
       },
-      mark: () => {
+      mark: receipt => {
+        const identity = wpsWorkbookIdentity(prepared.authorization.workbookFullName);
+        if (identity) reviewMarkerOwner.current = { identity, executionId: receipt.executionId };
+        if (nativeSessionContext(prepared)) return markNativePlan(prepared);
         // 公式在**第一次 Add 之前**就交给这里：标记建到一半失败时双视图仍能按它
         // 精确清掉本次残留（`markWpsResult` 会先回调公式、再抛错）。
-        const marks = markWpsResult(getWpsApplication(), prepared, formula => { currentMarkFormula = formula; });
+        const marks = markWpsResult(getWpsApplication(), prepared, formula => { currentMarkFormula = formula; }, receipt.executionId);
         return Promise.resolve(marks);
       },
-      clearMarker: marks => Promise.resolve(clearWpsResultMarks(getWpsApplication(), marks)),
+      clearMarker: marks => nativeSessionContext(prepared) ? clearNativePlanMarks(prepared) : Promise.resolve(clearWpsResultMarks(getWpsApplication(), marks)),
       comparisonSheets: before => [...new Set(before.prepared.actions.map(action => action.sheetName))],
       showBefore: async (before, _receipt, sheet) => {
         /*
@@ -8069,7 +8161,15 @@ const confirmPendingPlan = async (direct = false, afterExecutionReview = false, 
          * 对比就失去意义；拿预览快照去比对已经变过的原表还会直接抛错。所以走
          * `stageWpsBeforeComparison`。
          */
-        const staged = stageWpsBeforeComparison(getWpsApplication(), before, currentMarkFormula ?? undefined, sheet);
+        const staged = nativeSessionContext(prepared)
+          ? await showNativeComparison(getWpsApplication(),before)
+          : stageWpsBeforeComparison(getWpsApplication(), before, currentMarkFormula ?? undefined, sheet);
+        const native=nativeComparisonContext(staged);
+        if(native)native.onComparisonSheet=name=>{
+          const current=resultReview.getSnapshot();
+          if(resultReview.getComparisonCopy()===staged&&current.key&&current.comparing&&!current.pending&&current.comparisonSheet!==name)
+            resultReview.acknowledgeComparisonSheet(current.key,staged,name);
+        };
         /*
          * 副本一建立就登记"本次审阅的目标绑定"：之后 WPS 把副本激活成活动簿时，
          * 确认/放弃与范围核对仍按**原表**进行，而不是把副本当成新授权目标。
@@ -8087,7 +8187,8 @@ const confirmPendingPlan = async (direct = false, afterExecutionReview = false, 
             fullName: String(staged.copyIdentity.fullName ?? ""),
             path: staged.copyIdentity.path ?? null
           },
-          writeSheet: { index: staged.writeSheet.index, name: staged.writeSheet.name }
+          writeSheet: { index: staged.writeSheet.index, name: staged.writeSheet.name },
+          ...(native?{copySheets:prepared.actions.map(action=>({index:action.sheetIndex,name:action.sheetName}))}:{})
         });
         return staged;
       },
@@ -8095,13 +8196,24 @@ const confirmPendingPlan = async (direct = false, afterExecutionReview = false, 
        * 副本侧"本次标记没清干净"**必须说出来**：那种情况下两张表可能显示同样的
        * 高亮，用户会把执行前状态看成执行后状态。清掉了就返回 null，保留原有提示。
        */
-      suspendComparison: async copy => suspendWpsComparison(getWpsApplication(), copy),
-      switchComparison: async (copy, sheet) => switchWpsBeforeComparison(getWpsApplication(), copy, sheet),
-      saveComparisons: (receipt, copies) => saveWpsComparisonCopies(currentWpsWorkbookIdentity(getWpsApplication()) ?? '', receipt.executionId, copies),
+      suspendComparison: async copy => {
+        if(nativeComparisonContext(copy)) {await suspendNativeComparison(copy);return null;}
+        return suspendWpsComparison(getWpsApplication(),copy);
+      },
+      switchComparison: async (copy, sheet) => {
+        if (nativeComparisonContext(copy)) {
+          if (!copy.plan.actions.some(action=>action.sheetName===sheet)) throw new Error('工作表不属于本次待审阅任务。');
+          await activateNativeComparison(copy,sheet);
+          return true;
+        }
+        return switchWpsBeforeComparison(getWpsApplication(), copy, sheet);
+      },
+      saveComparisons: (receipt, copies) => nativeSessionContext(prepared) ? Promise.resolve() : saveWpsComparisonCopies(currentWpsWorkbookIdentity(getWpsApplication()) ?? '', receipt.executionId, copies),
       activateComparison: async copy => {
+        if (nativeComparisonContext(copy)) {await activateNativeComparison(copy);return;}
         activateWpsBeforeComparison(getWpsApplication(), copy);
       },
-      comparisonHelp: copy => ({ scope: copy.snapshotScope }),
+      comparisonHelp: copy => ({ scope: copy.snapshotScope, layout: copy.comparisonLayoutHelp }),
       comparisonNotice: copy => {
         const marks = copy.reviewMarks;
         if (!marks || marks.unconfirmed === 0) return copy.snapshotNotice ?? null;
@@ -8109,6 +8221,11 @@ const confirmPendingPlan = async (direct = false, afterExecutionReview = false, 
       },
       copyIdentity: copy => `${copy.copyIdentity.fullName ?? ""}:${copy.copyIdentity.name}`,
       closeBefore: async before => {
+        if (nativeComparisonContext(before)) {
+          await suspendNativeComparison(before);
+          releaseWpsReviewTarget();
+          return null;
+        }
         const outcome = discardWpsNativeComparison(before);
         const settled = outcome === 'closed' || outcome === 'already_closed';
         // 副本确实收尾了才解除绑定；没关掉就继续认它，否则它会被当成"另一本工作簿"。
@@ -8116,9 +8233,22 @@ const confirmPendingPlan = async (direct = false, afterExecutionReview = false, 
         return settled ? null : `执行前副本仍保留（${outcome}），可重试清理。`;
       },
       restore: async receipt => {
+        if (nativeSessionContext(prepared)) {
+          await discardNativePlan(prepared);
+          setUndoRecord(null);
+          updateMessages(items=>items.map(message=>message.verification?.executionId===receipt.executionId
+            ? {...message,verification:{...message.verification,status:'undone'}}:message));
+          return;
+        }
         if (!(await resultUndoRef.current(receipt.executionId, "discard"))) throw new Error('本次结果未恢复，未声明已放弃。');
       },
       validateResult: async receipt => {
+        const native=nativeSessionContext(prepared);
+        if (native) {
+          const result=await native.client.call('inspect');
+          if (result.state!=='verified') throw new Error('原生会话结果未核实，未接受。');
+          return;
+        }
         const inspection = inspectWpsConfirmedResult(getWpsApplication(), receipt.executionId);
         if (inspection.kind !== 'completed') throw new Error(inspection.kind === 'not_started'
           ? '核对到目标区域仍是执行前状态，未接受本次结果。'
@@ -9685,19 +9815,55 @@ const confirmPendingPlan = async (direct = false, afterExecutionReview = false, 
    * 审阅栏节点只构造一次：有决定要做时它是固定区域的主视图；只是**状态**
    * （未执行 / 正在执行 / 需要核对）时单独排在容器上方，不参与主视图竞争。
    */
-  const reviewComposerMode = !resultReviewState.conflict && resultReviewComposerActive(resultReviewState, answeringClarification, composerComposing) && !taskResumeComposerMode;
+  const reviewMarkIdentity = scopeSource === "workbook" ? workbookIdentityKey : null;
+  const readReviewMarkIdentity = () => currentWpsWorkbookIdentity(getWpsApplication());
+  const reviewMarks = useReviewMarkRecovery<StoredWpsReviewMark>({
+    host: 'wps', identity: reviewMarkIdentity, readIdentity: readReviewMarkIdentity,
+    live: resultReviewState, store: wpsReviewMarkRecords, load: getWpsExecutionStatus,
+    canClear: record => record.ready === true && record.ranges.every(range => Boolean(range.sheetId)),
+    clear: (record, isCurrent) => clearStoredWpsResultMarks(getWpsApplication(), record, isCurrent),
+    openLive: id => {
+      const owner = reviewMarkerOwner.current;
+      const current = resultReview.getSnapshot();
+      if (owner?.identity !== reviewMarkIdentity || owner?.executionId !== id ||
+          current.executionId !== id || current.phase !== 'reviewing') return false;
+      setDockPinned('review');
+      return true;
+    },
+    openPending: async (execution, isCurrent) => {
+      if (running || !isCurrent()) return;
+      const current = resultReview.getSnapshot();
+      if (current.phase === 'reviewing' && current.executionId !== execution.operationId) return;
+      const fresh = await getWpsExecutionStatus(execution.operationId).catch(() => null);
+      if (!fresh || !isCurrent() || fresh.operationId !== execution.operationId ||
+          fresh.workbookIdentity !== execution.workbookIdentity || fresh.status !== 'completed' ||
+          !reviewNeedsAttention(fresh.review?.state ?? null)) return;
+      const opened = await restoreWpsResultReview(fresh, isCurrent);
+      if (isCurrent() && opened === 'restorable') setDockPinned('review');
+    }
+  });
+  const liveMarkFailure = useLiveReviewMarkFailure('wps', reviewMarkIdentity, reviewMarkerOwner.current,
+    resultReviewState, readReviewMarkIdentity, () => resultReview.retryMarkerCleanup(resultReviewState.key ?? ''));
+  const ownReview = reviewMarkerOwner.current?.executionId === resultReviewState.executionId;
+  const reviewMarkOnAnotherBook = ownReview && reviewMarkerOwner.current?.identity !== reviewMarkIdentity && scopeSource === 'workbook';
+  const visibleReviewState = reviewMarkOnAnotherBook
+    ? { ...resultReviewState, phase: 'idle' as const, markerPending: false, notice: null, conflict: null }
+    : resultReviewState.markerPending && ownReview
+      ? { ...resultReviewState, markerPending: false, notice: resultReviewState.decisionPending ? resultReviewState.notice : null }
+      : resultReviewState;
+  const reviewComposerMode = !visibleReviewState.conflict && resultReviewComposerActive(visibleReviewState, answeringClarification, composerComposing) && !taskResumeComposerMode;
   const outcomeExecutionIds=messages.map(m=>m.changeReviewExecutionId);
   const reviewHistoryStatus = useReviewHistoryStatus('wps', workbookIdentityKey, outcomeExecutionIds, resultReviewState);
   const wpsReviewBarNode = (
-    <ResultReviewBar updateOnly={reviewUpdateOnly} inComposer={reviewComposerMode} paneNeedsResize={reviewPaneNeedsResize} state={resultReviewState} title={resultTitle}
-      onComparisonSheet={sheet => void resultReview.compare(resultReviewState.key ?? '', sheet)}
-      onCompare={() => void resultReview.compare(resultReviewState.key ?? '')}
-      onExitComparison={() => void ResultReview.prototype.exitComparison.call(resultReview, resultReviewState.key ?? '')}
+      <ResultReviewBar stripIssue={compactComparison.stripIssue} updateOnly={reviewUpdateOnly} inComposer={reviewComposerMode} paneNeedsResize={reviewPaneNeedsResize} state={visibleReviewState} title={resultTitle}
+      onComparisonSheet={sheet => void compactComparison.compare(sheet)}
+      onCompare={() => void compactComparison.compare()}
+      onExitComparison={() => void compactComparison.exit()}
       onConfirm={() => void resultReview.confirm(resultReviewState.key ?? '')}
       onDiscard={() => void resultReview.discard(resultReviewState.key ?? '')}
       onRetryCopy={() => void resultReview.retryCopyCleanup(resultReviewState.key ?? '')}
       onRetryDecision={() => void resultReview.retryDecision(resultReviewState.key ?? '')}
-      onRetryMarker={() => void resultReview.retryMarkerCleanup(resultReviewState.key ?? '')} />
+      onRetryMarker={!ownReview ? () => void resultReview.retryMarkerCleanup(resultReviewState.key ?? '') : undefined} />
   );
 
   /**
@@ -9881,7 +10047,8 @@ const confirmPendingPlan = async (direct = false, afterExecutionReview = false, 
    * `groupOperationFeedback`。找不到执行身份的消息照旧单独渲染，绝不瞎挂。
    */
   const feedbackGrouping = groupOperationFeedback(messages);
-  const messageRowChrome = messageRowPresentation(messages.map((message) => ({
+  const displayedMessages = messages.filter(message => !isLegacyReviewMarkNotice(message));
+  const messageRowChrome = messageRowPresentation(displayedMessages.map((message) => ({
     role: message.role,
     text: message.text,
     segmentId: message.replySegment?.id ?? null,
@@ -9948,8 +10115,8 @@ const confirmPendingPlan = async (direct = false, afterExecutionReview = false, 
     if (node === null || node === false || node === undefined) return;
     pendingNodes.push({ item, node });
   };
-  const wpsReviewStatusBarVisible = !resultReviewState.conflict && resultReviewState.phase !== 'retained' && !reviewComposerMode && resultReviewVisible(resultReviewState)
-    && !resultReviewNeedsDecision(resultReviewState)
+  const wpsReviewStatusBarVisible = !reviewMarkOnAnotherBook && !visibleReviewState.conflict && resultReviewState.phase !== 'retained' && !reviewComposerMode && resultReviewVisible(visibleReviewState)
+    && !resultReviewNeedsDecision(visibleReviewState)
     && !reviewStatusBarSuppressedByRecovery({
       recoveryComposerActive: wpsRecoveryComposerMode && resultReviewState.phase === "failed" && !resultReviewState.markerPending,
       reviewExecutionId: resultReviewState.executionId,
@@ -9959,7 +10126,7 @@ const confirmPendingPlan = async (direct = false, afterExecutionReview = false, 
     });
   pushPending(
     {id:`review-conflict:${resultReviewState.executionId}`,label:'目标内容已变化，等待处理',kind:'decision',attentionKey:`${resultReviewState.executionId}:target_content_changed`},
-    Boolean(resultReviewState.conflict) && <ReviewConflictNotice key={resultReviewState.executionId} state={resultReviewState} onRetain={()=>void resultReview.retainCurrent(resultReviewState.key ?? '')} />
+    !reviewMarkOnAnotherBook && Boolean(resultReviewState.conflict) && <ReviewConflictNotice key={resultReviewState.executionId} state={resultReviewState} onRetain={()=>void resultReview.retainCurrent(resultReviewState.key ?? '')} />
   );
   pushPending(
     { id: "review-status", label: "本次执行状态", kind: resultReviewState.phase === "reviewing" ? "decision" : "status" },
@@ -10003,8 +10170,8 @@ const confirmPendingPlan = async (direct = false, afterExecutionReview = false, 
   );
   pushPending(
     { id: "task-status", label: "任务状态", kind: "status" },
-    !wpsRecoveryComposerMode && !reviewComposerMode && Boolean(taskExecutionNoticeText(composerPrimary, resultReviewState.phase === "reviewing", resultReviewState.conflict)) && <TaskExecutionNotice
-      action={composerPrimary} reviewing={resultReviewState.phase === "reviewing"} reviewConflict={resultReviewState.conflict} />
+    !wpsRecoveryComposerMode && !reviewComposerMode && Boolean(taskExecutionNoticeText(composerPrimary, visibleReviewState.phase === "reviewing", visibleReviewState.conflict)) && <TaskExecutionNotice
+      action={composerPrimary} reviewing={visibleReviewState.phase === "reviewing"} reviewConflict={visibleReviewState.conflict} />
   );
   const composerPendingItems = pendingNodes.map(({ item }) => item);
 
@@ -10169,6 +10336,8 @@ const confirmPendingPlan = async (direct = false, afterExecutionReview = false, 
             <button type="button" aria-label="关闭" onClick={() => setHistoryOpen(false)}>×</button>
           </div>
           <div className="history-list">
+            <ExecutionLookupHistory history={wpsLookup.history} detail={wpsLookup.detail}
+              busy={busy || wpsLookup.checking !== null} onRecheck={operationId => void recheckWpsExecutionLookup(operationId)} />
             {[...chatHistory.conversations]
               .sort((left, right) => right.updatedAt.localeCompare(left.updatedAt))
               .map((conversation) => {
@@ -10229,7 +10398,7 @@ const confirmPendingPlan = async (direct = false, afterExecutionReview = false, 
         </div>
       )}
       <main ref={messageStreamRef} className="message-stream" aria-live="polite" onScroll={handleMessageStreamScroll}>
-        {messages.length === 0 && (
+        {displayedMessages.length === 0 && (
           <article className="message-row assistant welcome">
             <div className="message-content">
               <div className="message-author">Excel Bro</div>
@@ -10246,10 +10415,13 @@ const confirmPendingPlan = async (direct = false, afterExecutionReview = false, 
           </article>
         )}
 
-        {messages.map((message, messageIndex) => (
+        {displayedMessages.map((message, messageIndex) => (
           feedbackGrouping.suppressed.has(message.id) ? null :
           <Fragment key={message.id}>
             <ConversationMessage id={message.id} role={message.role}
+              origin={message.role === "system" ? message.taskOriginLabel : undefined}
+              workbookName={targetGuard.binding?.name}
+              requestText={originRequestText(message.taskOriginLabel, messages)}
               actions={message.text.trim() && !message.feedback ? <MessageCopyButton
                 copied={copiedMessageId === message.id}
                 onClick={() => void copyMessage(message)}
@@ -10366,7 +10538,7 @@ const confirmPendingPlan = async (direct = false, afterExecutionReview = false, 
                   phase: processOutcomePhaseFrom({
                     currentExecutionPhase:reviewHistoryStatus.executionPhase(processMessageExecutionId(message,outcomeExecutionIds)),
                     undone: message.verification?.status === "undone",
-                    reviewPhase: message.id === lastExecutionMessageId ? resultReviewState.phase : null
+                    reviewPhase: message.id === lastExecutionMessageId && !reviewMarkOnAnotherBook ? resultReviewState.phase : null
                   }),
                   reviews: message.changeReviewExecutionId
                     ? changeReviewsRef.current.get(message.changeReviewExecutionId) ?? null
@@ -10546,6 +10718,10 @@ const confirmPendingPlan = async (direct = false, afterExecutionReview = false, 
                   </section></PauseDetails>
                 );
               })()}
+              {message.changeReviewExecutionId && (
+                <ReviewMarkHistoryAction disabled={running} hint={reviewMarks.historyHint(message.id)}
+                  onOpen={() => void reviewMarks.inspectHistory(message.id, message.changeReviewExecutionId!)} />
+              )}
               {message.verification && (
                 <ExecutionResultCard reviewStatus={reviewHistoryStatus(message.changeReviewExecutionId)}
                   className="wps-verification-card"
@@ -10742,6 +10918,16 @@ const confirmPendingPlan = async (direct = false, afterExecutionReview = false, 
         <ComposerPendingBar items={composerPendingItems}>
           {pendingNodes.map(({ item, node }) => <Fragment key={item.id}>{node}</Fragment>)}
         </ComposerPendingBar>
+        <ReviewMarkRecoveryNotice failure={liveMarkFailure.visible || Boolean(reviewMarks.failure)}
+          pending={reviewMarks.pending.filter(item => item.operationId !== visibleReviewState.executionId || visibleReviewState.phase !== 'reviewing')}
+          busy={running || reviewMarks.checking}
+          onClear={liveMarkFailure.visible ? liveMarkFailure.retry : reviewMarks.retry}
+          onDismiss={liveMarkFailure.visible ? liveMarkFailure.dismiss : reviewMarks.dismiss}
+          onOpen={reviewMarks.openPending} />
+        {wpsLookup.notice && <ExecutionLookupNotice key={`${workbookIdentityKey}:${wpsLookup.notice.operationId}`}
+          detail={wpsLookup.detail(wpsLookup.notice.operationId)} busy={busy || wpsLookup.checking !== null}
+          onDismiss={() => wpsLookup.dismiss(wpsLookup.notice!.operationId)}
+          onRecheck={() => void recheckWpsExecutionLookup(wpsLookup.notice!.operationId)} />}
         {/* 固定底部容器：工具栏与输入框是它仅有的两个子节点，紧贴、间距统一。 */}
         <div className="composer-dock">
         <div className="scope-entry-row scope-entry-row-with-new-chat">
@@ -11120,7 +11306,7 @@ const confirmPendingPlan = async (direct = false, afterExecutionReview = false, 
         />
       )}
 
-      {petVisible && <PetCompanion busy={busy} onHide={() => setPetVisible(false)} />}
+      {petVisible && !(historyOpen && wpsLookup.history.length) && <PetCompanion busy={busy} onHide={() => setPetVisible(false)} />}
       <WpsModelSettingsPanel
         open={modelSettingsOpen}
         models={models}

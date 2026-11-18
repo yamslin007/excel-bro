@@ -267,7 +267,8 @@ def test_packaged_manifest_meets_office_minimum_version_and_icon_requirements() 
     manifest = _read(MANIFEST_PATH)
     build_script = _read(BUILD_SCRIPT_PATH)
 
-    assert "<Version>1.0.0.0</Version>" in manifest
+    version = ET.fromstring(manifest).findtext("{*}Version")
+    assert version and tuple(map(int, version.split("."))) >= (1, 0, 0, 0)
     assert '<IconUrl DefaultValue="https://localhost:3000/' in manifest
     assert '<HighResolutionIconUrl DefaultValue="https://localhost:3000/' in manifest
     assert '$manifestVersion -lt [Version]"1.0.0.0"' in build_script

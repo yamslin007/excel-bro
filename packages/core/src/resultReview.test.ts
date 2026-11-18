@@ -1,5 +1,5 @@
 import { describe, expect, it, vi } from 'vitest';
-import { ResultReview, ReviewNotStartedError, type ResultReviewOperations, type ResultReviewReceipt } from './resultReview';
+import { ResultReview, PartialReviewMarkerError, ReviewNotStartedError, type ResultReviewOperations, type ResultReviewReceipt } from './resultReview';
 
 function setup() {
   const receipt = { executionId: 'execution-1', verified: true, undoable: true };
@@ -17,6 +17,79 @@ function setup() {
   };
   return { review: new ResultReview<string, ResultReviewReceipt, string, string>(), operations, clearMarker, receipt };
 }
+it('missing whole before-image blocks every compare entry while validated local discard still works',async()=>{
+ const {review,operations,receipt}=setup();
+ await review.adoptCompleted('recovered:op',{comparisonUnavailable:'完整执行前快照不可用'} as any,receipt,operations);
+ expect(review.getSnapshot().comparisonUnavailable).toBe('完整执行前快照不可用');
+ expect(await review.compare('recovered:op')).toBe(false);
+ expect(operations.showBefore).not.toHaveBeenCalled();expect(operations.execute).not.toHaveBeenCalled();
+ expect(await review.discard('recovered:op')).toBe(true);expect(operations.restore).toHaveBeenCalledTimes(1);
+});
+it('keeps the same pending review and copy after a successful limited exit',async()=>{
+  const {review,operations}=setup();
+  operations.suspendComparison=vi.fn(async()=>null);
+  operations.exitNotice=()=> '已保留当前窗口位置';
+  await review.start('original-task',operations);
+  await review.compare('original-task');
+  expect(await review.exitComparison('original-task')).toBe(true);
+  expect(review.getSnapshot()).toMatchObject({key:'original-task',phase:'reviewing',comparing:false,
+    notice:'已保留当前窗口位置'});
+  expect(operations.suspendComparison).toHaveBeenCalledWith('copy');
+  expect(operations.closeBefore).not.toHaveBeenCalled();
+  expect(operations.suspendComparison).toHaveBeenCalledTimes(1);
+  expect(operations.execute).toHaveBeenCalledTimes(1);
+  expect(operations.accepted).not.toHaveBeenCalled();
+  expect(operations.restore).not.toHaveBeenCalled();
+});
+
+it('opens the normal restored review from a read-only lookup without marking the sheet',async()=>{
+  const {review,operations,receipt}=setup();
+  expect(await review.adoptCompleted('restored', 'before', receipt, operations,
+    {restored:true,skipMarker:true})).toBe(true);
+  expect(review.getSnapshot()).toMatchObject({phase:'reviewing',marked:false,executionId:receipt.executionId});
+  expect(operations.mark).not.toHaveBeenCalled();
+  expect(operations.execute).not.toHaveBeenCalled();
+});
+it('a failed pre-write snapshot store disables only comparison after execution, not validated review decisions',async()=>{
+ const {operations,receipt}=setup();
+ const before:any={full:'original'};
+ const local={...operations,prepare:async()=>before,execute:vi.fn(async()=>{before.comparisonUnavailable='本机快照不可用';return receipt;})};
+ const review=new ResultReview<any,ResultReviewReceipt,string,string>();
+ expect(await review.start('new',local)).toBe(true);
+ expect(review.getSnapshot().comparisonUnavailable).toBe('本机快照不可用');
+ expect(await review.compare('new')).toBe(false);
+ expect(await review.confirm('new')).toBe(true);expect(local.execute).toHaveBeenCalledTimes(1);
+});
+it('cleans a partial marker on settlement without re-executing the successful result',async()=>{
+  for(const decision of ['confirm','discard'] as const){
+    const {review,operations,clearMarker}=setup();
+    vi.mocked(operations.mark).mockRejectedValueOnce(new PartialReviewMarkerError('partial','owned-partial'));
+    expect(await review.start('r',operations)).toBe(true);
+    expect(review.getSnapshot().marked).toBe(false);
+    expect(review.getSnapshot().notice).toContain('partial');
+    expect(await review[decision]('r')).toBe(true);
+    expect(clearMarker).toHaveBeenCalledWith('owned-partial');
+    expect(operations.execute).toHaveBeenCalledTimes(1);
+    expect(operations.restore).toHaveBeenCalledTimes(decision==='discard'?1:0);
+  }
+});
+it('acknowledges an already verified host sheet switch without replaying layout or execution',async()=>{
+  const {review,operations}=setup();operations.comparisonSheets=()=>['A','B','C'];
+  operations.switchComparison=vi.fn(async()=>true);operations.activateComparison=vi.fn(async()=>{});
+  await review.start('r',operations);await review.compare('r','A');
+  const activated=vi.mocked(operations.activateComparison).mock.calls.length;
+  expect(review.acknowledgeComparisonSheet('other','copy','C')).toBe(false);
+  expect(review.acknowledgeComparisonSheet('r','foreign-copy','C')).toBe(false);
+  expect(review.acknowledgeComparisonSheet('r','copy','outside')).toBe(false);
+  for(const sheet of ['C','B','C'])expect(review.acknowledgeComparisonSheet('r','copy',sheet)).toBe(true);
+  expect(review.getSnapshot().comparisonSheet).toBe('C');
+  expect(operations.switchComparison).not.toHaveBeenCalled();
+  expect(operations.activateComparison).toHaveBeenCalledTimes(activated);
+  expect(operations.execute).toHaveBeenCalledTimes(1);
+  vi.mocked(operations.isCurrent).mockReturnValue(false);
+  expect(()=>review.acknowledgeComparisonSheet('r','copy','B')).toThrow();
+  expect(review.getSnapshot().comparisonSheet).toBe('C');
+});
 it('accepts a positive host no-start proof, while an ordinary execution error remains uncertain',async()=>{
   for(const proved of [false,true]) {
     const {review,operations}=setup();

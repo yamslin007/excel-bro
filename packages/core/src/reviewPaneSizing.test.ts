@@ -4,28 +4,25 @@ import { ReviewPaneSizing, reviewLayoutPlan, reviewPaneTargetWidth } from './rev
 
 const limits = capabilities.reviewPaneSizing;
 
-it('computes the 35/35/30 split from the whole usable work area', () => {
+it('splits the outer windows equally and bounds a visible fallback pane separately', () => {
   const plan = reviewLayoutPlan(2000);
-  // 副本 35% / 原表 35% / AI 30%，全部相对**整个工作区**。
-  expect(plan.copyWidth).toBe(700);
-  expect(plan.originalWidth).toBe(1300);
-  expect(plan.originalSheetWidth).toBe(700);
-  expect(plan.aiPaneWidth).toBe(600);
-  expect(plan.aiPaneWidth).toBe(Math.round(2000 * limits.reviewAiWidthFraction));
-  // 反向：AI 绝不是"右侧窗口的 30%"（那会得到 390）。
+  expect(plan.copyWidth).toBe(1000);
+  expect(plan.originalWidth).toBe(1000);
+  // 正常双视图收起聊天；保留窗格的降级路径受半窗口上限约束。
+  expect(plan.originalSheetWidth).toBe(500);
+  expect(plan.aiPaneWidth).toBe(500);
   expect(plan.aiPaneWidth).not.toBe(Math.round(plan.originalWidth * limits.reviewAiWidthFraction));
   expect(plan.degraded).toBe(false);
-  // 两张表的可视宽度接近（副本 == 原表表格宽）。
-  expect(Math.abs(plan.copyWidth - plan.originalSheetWidth)).toBeLessThanOrEqual(1);
+  expect(plan.copyWidth).toBe(plan.originalWidth);
 });
 
-it('scales with the work area and keeps the same three-way proportions', () => {
-  for (const width of [1280, 1920, 2560, 3840]) {
+it('keeps equal outer widths within one pixel for even and odd work areas', () => {
+  for (const width of [1280, 1920, 1921, 2560, 3840]) {
     const plan = reviewLayoutPlan(width);
     expect(plan.copyWidth + plan.originalWidth).toBe(width);
     expect(plan.originalWidth).toBe(width - plan.copyWidth);
     expect(plan.degraded).toBe(false);
-    expect(Math.abs(plan.copyWidth - plan.originalSheetWidth)).toBeLessThanOrEqual(1);
+    expect(Math.abs(plan.copyWidth - plan.originalWidth)).toBeLessThanOrEqual(1);
   }
 });
 
@@ -72,6 +69,7 @@ it('keeps the outer split single-sourced from the copy fraction', () => {
   // 服务端据此推导右侧原表窗口宽度（1 - 副本占宽），两端不得各写一份比例。
   expect(limits.reviewCopyWidthFraction).toBeGreaterThan(0);
   expect(limits.reviewCopyWidthFraction).toBeLessThan(1);
-  expect(1 - limits.reviewCopyWidthFraction).toBeCloseTo(0.65, 10);
+  expect(limits.reviewCopyWidthFraction).toBe(0.5);
+  expect(1 - limits.reviewCopyWidthFraction).toBe(0.5);
   expect(capabilities.excelWindowLayout).not.toHaveProperty('originalWidthFraction');
 });

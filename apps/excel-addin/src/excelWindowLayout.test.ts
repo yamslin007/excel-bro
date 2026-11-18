@@ -27,6 +27,24 @@ it.each(['valid','missing','shifted','not-visible','edge-only','noninteger'])('r
   expect(JSON.parse(String(fetch.mock.calls[0][1]?.body)).viewport).toEqual(view);
 });
 
+it.each([
+  [12, 12, true], [13, 13, true], [11, 12, false],
+  [10, 10, false], [14, 14, false], [12.5, 12.5, false],
+])('checks the narrower grid origin on both windows (%s, %s)', async (originalLeft, copyLeft, accepted) => {
+  const viewport = {focusRow:40, focusColumn:13, topRow:37, leftColumn:11};
+  const bounds = {topRow:37, bottomRow:57, rightColumn:16};
+  const response = {status:'selected', viewport:{
+    original:{...bounds, leftColumn:originalLeft}, copy:{...bounds, leftColumn:copyLeft, rightColumn:21},
+  }};
+  const fetch = vi.fn(async () => ({ok:true, json:async () => response}));
+  vi.stubGlobal('fetch', fetch);
+  const result = selectExcelReviewCopySheet({workbookPathHash:hash('e:/original.xlsx'),
+    worksheetNameHash:hash('Ledger'), copySheetName, viewport});
+  if (accepted) await expect(result).resolves.toEqual(response);
+  else await expect(result).rejects.toThrow();
+  expect(fetch).toHaveBeenCalledTimes(1);
+});
+
 describe('local-only window bridge', () => {
   it('switching a copy tab sends only scoped hashes and ownership nonce', async () => {
     const request = {workbookPathHash:hash('e:/original.xlsx'), worksheetNameHash:hash('结果3'), copySheetName,

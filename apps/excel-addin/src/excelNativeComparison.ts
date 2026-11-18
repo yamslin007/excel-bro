@@ -1,3 +1,4 @@
+import {queueFormatPhase, sampleFormatPhase, formatPhaseMarker, recordFormatPhaseFailure} from './excelFormatPhaseTrace';
 import { valueCopyReviewGeometry } from './excelValueCopyPlan';
 import { saveReviewBefore, loadReviewBefore, deleteReviewBefore } from './utils/reviewBeforeStore';
 import capabilities from "../../../config/capabilities.json";
@@ -10,9 +11,10 @@ import { applyFormatAction, captureWorkbookSourceFingerprint, captureWorkbookStr
 import { excelFormatActionFields, expectedDirectFormat, formatDirectValueMatches } from "./excelFormatCapability";
 import { nativeColumnName, nativeReviewSeed } from "./nativeReviewFile";
 import { buildManualReviewFile, buildBeforeReviewWorkbook } from "./manualReviewFile";
-import { prepareLocalExcelWindows, arrangeLocalExcelWindows, closeLocalExcelWindows, setLocalExcelCopyViewing, selectLocalExcelCopySheet } from "./excelWindowLayout";
+import { captureLocalExcelSavedFormat, prepareLocalExcelWindows, arrangeLocalExcelWindows, closeLocalExcelWindows, setLocalExcelCopyViewing, selectLocalExcelCopySheet } from "./excelWindowLayout";
 import { ExcelReviewLayoutVersionError } from "./api";
 import { reviewViewport } from './reviewViewport';
+import {ExcelSavedFormatError} from './excelSavedFormatFailure';
 import type { ReviewCopyCloseOutcome, ReviewCopyContentVerdict } from "@excel-bro/core/reviewCopyLifecycle";
 import { describeCopyDiscardSafety } from "@excel-bro/core/reviewCopyLifecycle";
 
@@ -52,6 +54,17 @@ export type SheetSnapshot = {
   properties: Excel.CellProperties[][];
   formulaCells: string[];
   rowHeights: number[]; columnWidths: number[];
+  /** Optional on before-images created before worksheet defaults were captured. */
+  layout?: {
+    normalFont?: { name: string; size: number; bold: boolean; italic: boolean };
+    standardHeight: number;
+    standardWidth: number;
+    standardColumnPoints?: number;
+    standardRows: boolean[];
+    standardColumns: boolean[];
+    /** Exact saved OOXML height and automatic/custom state, never inferred from screen pixels. */
+    savedRows?: Array<{height:number;customHeight:boolean;hidden:boolean}>;
+  };
 };
 /** 副本某动作范围的**执行后状态**：值/公式 + 该动作实际修改属性的逐格直接格式。 */
 type ActionSnapshot = {
@@ -73,6 +86,7 @@ export type ExcelNativeComparison = {
   plan: AnalysisPlan; authorization: readonly string[]; workbookIdentity: string;
   original: SheetSnapshot; originalWindowName: string;
   comparisonNotice?: string;
+  exitNotice?: string;
   comparisonScope?: string;
   comparisonLayoutHelp?: string;
   closeFailure?: string;
@@ -90,7 +104,24 @@ const error = (message: string) => new Error(message);
 // Copy fidelity is not write/undo safety. Only this explicit capability failure
 // may degrade optional comparison; authorization and host failures still propagate.
 class ComparisonUnavailableError extends Error {}
-export type ExcelBeforeResult = SheetSnapshot | { sheets: SheetSnapshot[] } | { comparisonUnavailable: string };
+export type ExcelBeforeResult = SheetSnapshot | { sheets: SheetSnapshot[] } | {
+  comparisonUnavailable: string; comparisonFailure?:import('./contracts').ExcelSavedReviewFormatFailure
+};
+export async function loadVerifiedExcelBeforeResult(identity:string, executionId:string, plan:AnalysisPlan, authorization:readonly string[]):Promise<ExcelBeforeResult|null> {
+  const before=await loadReviewBefore<ExcelBeforeResult>('office',identity,executionId,authorization,plan.id);
+  if(!before || 'comparisonUnavailable' in before || currentOfficeWorkbookIdentity()!==identity)return null;
+  const snapshots='sheets' in before?before.sheets:[before];
+  const expected=[...new Set(plan.actions.map(a=>a.sheet))].sort();
+  if(JSON.stringify(snapshots.map(s=>s.name).sort())!==JSON.stringify(expected))return null;
+  try {
+    return await Excel.run(async context=>{
+      const targets=snapshots.map(s=>context.workbook.worksheets.getItemOrNullObject(s.name));
+      targets.forEach(t=>t.load('id,name,isNullObject')); await context.sync();
+      if(currentOfficeWorkbookIdentity()!==identity || targets.some((t,i)=>t.isNullObject||t.id!==snapshots[i].id||t.name!==snapshots[i].name))return null;
+      return before;
+    });
+  }catch{return null;}
+}
 const LIMITS = capabilities.excelNativeComparison;
 
 export function nativeComparisonPlanIssue(plan: AnalysisPlan, authorization: readonly string[]): string | null {
@@ -270,13 +301,16 @@ export async function captureExcelBeforeResult(plan: AnalysisPlan, authorization
     }
     return {sheets};
   }
+  formatPhaseMarker('before-capture', plan.id);
+  await sampleFormatPhase('capture-entry-before-used-range');
   let rects = valueCopyReviewGeometry(plan, authorization).actions.map(action => parseExplicitA1Rect('range' in action ? action.range : '')!);
   const focusAddress = `${nativeColumnName(rects[0].startColumn)}${rects[0].startRow}`;
   return Excel.run(async context => {
     const sheet = context.workbook.worksheets.getItem(plan.actions[0].sheet);
     const used = sheet.getUsedRangeOrNullObject();
     used.load('isNullObject,rowIndex,columnIndex,rowCount,columnCount');
-    await context.sync();
+    const recordUsed = queueFormatPhase(context, 'capture-used-range');
+    await context.sync(); recordUsed();
     if (!used.isNullObject) rects.push(parseExplicitA1Rect(exactAddress(used))!);
   const startRow = Math.min(...rects.map(r => r.startRow)), endRow = Math.max(...rects.map(r => r.endRow));
   const startColumn = Math.min(...rects.map(r => r.startColumn)), endColumn = Math.max(...rects.map(r => r.endColumn));
@@ -284,23 +318,30 @@ export async function captureExcelBeforeResult(plan: AnalysisPlan, authorization
   if (height * width > LIMITS.maxCells) return { comparisonUnavailable: '本次修改区域跨度超过双视图快照限额；请在主表审阅结果。' };
     // Capture the whole authorized target's used canvas before any write, including unchanged context.
     rects = [parseExplicitA1Rect(`${nativeColumnName(startColumn)}${startRow}:${nativeColumnName(endColumn)}${endRow}`)!];
-    sheet.load('id,name'); sheet.protection.load('protected');
+    sheet.load('id,name,standardHeight,standardWidth'); sheet.protection.load('protected');
+    const styles = context.workbook.styles;
+    const normal = styles && Office.context.requirements.isSetSupported('ExcelApi','1.14')
+      ? styles.getItemOrNullObject('Normal') : undefined;
+    normal?.load('font/name,font/size,font/bold,font/italic');
     const reads = rects.map(rect => {
       const range = sheet.getRange(`${nativeColumnName(rect.startColumn)}${rect.startRow}:${nativeColumnName(rect.endColumn)}${rect.endRow}`);
       range.load('values,valueTypes,formulas,numberFormat');
       const properties = range.getCellProperties({ format: DIRECT_FORMAT_LOAD_OPTIONS });
       const rows = Array.from({ length: rect.rows }, (_, i) => range.getRow(i).format);
       const columns = Array.from({ length: rect.columns }, (_, i) => range.getColumn(i).format);
-      rows.forEach(row => row.load('rowHeight')); columns.forEach(column => column.load('columnWidth'));
+      rows.forEach(row => row.load('rowHeight,useStandardHeight'));
+      columns.forEach(column => column.load('columnWidth,useStandardWidth'));
       return { range, properties, rows, columns, rect };
     });
     const merges = reads[0].range.getMergedAreasOrNullObject();
     merges.load('isNullObject');
-    await context.sync();
+    const recordCanvas = queueFormatPhase(context, 'capture-values-direct-format-dimensions-merge-batch');
+    await context.sync(); recordCanvas();
     const mergedAreas: string[] = [];
     if (!merges.isNullObject) {
       merges.areas.load('items/rowIndex,items/columnIndex,items/rowCount,items/columnCount');
-      await context.sync();
+      const recordMerges = queueFormatPhase(context, 'capture-merged-areas');
+      await context.sync(); recordMerges();
       for (const area of merges.areas.items) mergedAreas.push(exactAddress(area));
     }
     if (sheet.protection.protected) throw error('原表已保护，不能执行。');
@@ -331,10 +372,48 @@ export async function captureExcelBeforeResult(plan: AnalysisPlan, authorization
         }
       }
     }
+    const font = normal && !normal.isNullObject ? normal.font : undefined;
+    const standardColumn = reads[0].columns.find(column => column.useStandardWidth && column.columnWidth > 0);
+    const layout: SheetSnapshot['layout'] = {
+      normalFont: font?.name && font.size > 0 ? { name: font.name, size: font.size, bold: font.bold, italic: font.italic } : undefined,
+      standardHeight: sheet.standardHeight, standardWidth: sheet.standardWidth,
+      standardColumnPoints: standardColumn?.columnWidth,
+      standardRows: reads[0].rows.map(row => row.useStandardHeight === true),
+      standardColumns: reads[0].columns.map(column => column.useStandardWidth === true)
+    };
+    if (String(Office.context.platform) === 'PC') {
+      // A saved file is usable only while the native owner verifies Saved=true
+      // around the read. A failed proof disables comparison, not business execution.
+      const identity = currentOfficeWorkbookIdentity(), id = sheet.id, name = sheet.name;
+      try {
+        if (!identity) throw error('工作簿身份未核实。');
+        formatPhaseMarker('native-saved-format-request');
+        await sampleFormatPhase('before-native-first-format-capture');
+        const saved = await captureLocalExcelSavedFormat(identity, name, startRow, startColumn, height, width);
+        formatPhaseMarker('native-saved-format-returned');
+        const current = context.workbook.worksheets.getItemOrNullObject(id);
+        current.load('id,name,isNullObject'); await context.sync();
+        if (current.isNullObject || current.id !== id || current.name !== name || currentOfficeWorkbookIdentity() !== identity)
+          throw error('执行前表身份已变化。');
+        if (saved.fills.some(row => row.some(fill => fill.pattern === 'Unsupported'))) throw error('暂不支持此填充样式。');
+        layout.savedRows = saved.rows;
+        saved.fills.forEach((row,r) => row.forEach((fill,c) => {
+          const format = properties[r][c].format ??= {};
+          format.fill = {...format.fill, pattern:fill.pattern as Excel.FillPattern};
+        }));
+      } catch (reason) {
+        formatPhaseMarker('native-saved-format-failed');
+        if (reason instanceof ExcelSavedFormatError) {
+          recordFormatPhaseFailure(reason.failure);
+          return {comparisonUnavailable:reason.message, comparisonFailure:reason.failure};
+        }
+        return {comparisonUnavailable:'未能核实执行前保存格式（工作簿须已保存且内容未变）；本次不生成可能失真的双视图副本，请在主表审阅结果。'};
+      }
+    }
     // No formulas are exported: cached values cannot acquire new dependencies or recalculate.
     return JSON.parse(JSON.stringify({ id: sheet.id, name: sheet.name,
       address: `${nativeColumnName(startColumn)}${startRow}:${nativeColumnName(endColumn)}${endRow}`, focusAddress,
-      startRow, startColumn, values, valueTypes, capturedFormulas, formulas: values, formulaCells: [], numberFormat, properties, rowHeights, columnWidths, mergedAreas
+      startRow, startColumn, values, valueTypes, capturedFormulas, formulas: values, formulaCells: [], numberFormat, properties, rowHeights, columnWidths, mergedAreas, layout
     })) as SheetSnapshot;
   });
 }
@@ -382,6 +461,15 @@ export function excelRecoveryBeforeResult(plan: AnalysisPlan, undo: ExecutionUnd
     startRow,startColumn,values,formulas:values,formulaCells:[],
     numberFormat:values.map(row=>row.map(()=>'General')),properties:values.map(row=>row.map(()=>({}))),
     rowHeights:Array(height).fill(15),columnWidths:Array(width).fill(8.43)};
+}
+
+// Before hiding chat we need the owned, selected pair. Verify grid dimensions
+// after hide in compactOfficeReviewPane, or immediately if chat must stay open.
+function selectArrangedPair(session: ExcelNativeComparison, sync: ExcelNativeComparison['synchronousScrolling']) {
+  const sheet = session.original;
+  const keepPane = sync !== 'enabled' || !!session.comparisonNotice;
+  return selectLocalExcelCopySheet(session.workbookIdentity, sheet.name, session.copySheetName,
+    keepPane ? reviewViewport(sheet.focusAddress ?? sheet.address.split(':')[0]) : undefined);
 }
 
 /** Open the saved BEFORE image, never re-run the plan to manufacture a comparison. */
@@ -432,7 +520,8 @@ export async function showExcelBeforeResult(original: ExcelBeforeResult, identit
     try {
       const layout = await arrangeLocalExcelWindows(ticket);
       session.windowLayout = 'arranged'; session.synchronousScrolling = layout.synchronousScrolling;
-      await selectLocalExcelCopySheet(identity, original.name, copySheetName, reviewViewport(original.focusAddress ?? original.address.split(':')[0]));
+      await selectArrangedPair(session, layout.synchronousScrolling);
+      if (layout.synchronousScrolling !== 'enabled') session.comparisonLayoutHelp = '两侧已定位，Excel 未确认同步滚动。';
     } catch (reason) { session.comparisonLayoutHelp = layoutFailure(reason); }
   }
   return session;
@@ -801,7 +890,9 @@ export async function compareExcelNativeCommittedResult(session: ExcelNativeComp
 }
 /** v4 bridge archives the retained Workbook before closing it. No WM_CLOSE fallback. */
 export async function suspendExcelBeforeComparison(session: ExcelNativeComparison): Promise<string | null> {
-  await setLocalExcelCopyViewing(session.workbookIdentity, session.original.name, session.copySheetName, false);
+  const result = await setLocalExcelCopyViewing(session.workbookIdentity, session.original.name, session.copySheetName, false);
+  session.exitNotice = 'restoration' in result && result.restoration
+    ? '已返回原审阅，执行前副本已最小化。缺少原窗位置记录，保留当前窗口大小和位置。' : undefined;
   session.suspended = true;
   return null;
 }
@@ -834,8 +925,10 @@ export async function activateExcelBeforeComparison(session: ExcelNativeComparis
   });
   const result = await setLocalExcelCopyViewing(session.workbookIdentity, session.original.name, session.copySheetName, true);
   if (result.status !== 'arranged') throw error('未能重新排列副本。');
-  await selectLocalExcelCopySheet(session.workbookIdentity, session.original.name, session.copySheetName,
-    reviewViewport(session.original.focusAddress ?? session.original.address.split(':')[0]));
+  await selectArrangedPair(session, result.synchronousScrolling);
+  session.windowLayout = 'arranged';
+  session.synchronousScrolling = result.synchronousScrolling;
+  session.comparisonLayoutHelp = result.synchronousScrolling === 'enabled' ? undefined : '两侧已定位，Excel 未确认同步滚动。';
   session.suspended = false;
 }
 /** Navigate the retained workbook, without creating, suspending or arranging windows. */

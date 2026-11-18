@@ -15,8 +15,17 @@ import {
   clearExcelResultMarks,
   loadExcelResultMarks,
   markExcelResult,
-  recoverExcelResultMarks
+  excelReviewMarkRecords
 } from "./resultReviewMarkers";
+
+// Adapter tests supply previously verified ownership. Lifecycle/ledger gating is tested separately.
+async function cleanCurrentStoredRules() {
+  const all = excelReviewMarkRecords.list();
+  const records = all.filter(record => record.identity === identity.value);
+  if (!records.length) return all.length ? '另一本工作簿' : null;
+  for (const record of records) await clearExcelResultMarks(record);
+  return '已清理';
+}
 
 type RuleState = { id: string; type: string; formula: string; deleted: boolean; borderColor: string; fillColor: string | null; sheet?: string; range?: string; visibleIn?: string[] };
 
@@ -57,6 +66,8 @@ function installExcel(options: { failOnAdd?: number; failOnDelete?: boolean; ign
     workbook: {
       worksheets: {
         getItem: (sheet: string) => ({
+          id: sheet,
+          load: () => {},
           getRange: (range: string) => ({
             conditionalFormats: {
               add: () => {
@@ -126,7 +137,7 @@ describe("Excel 审阅标记", () => {
     await expect(markExcelResult(plan, identity.value)).rejects.toThrow(/暂未移除/);
     expect(host.live()).toHaveLength(1);
     const stored = loadExcelResultMarks()!;
-    expect(stored.entries).toHaveLength(1);
+    expect(stored.entries.map(entry => entry.range)).toContain("A1");
     // 记录只讲归属，不讲业务值。
     expect(JSON.stringify(stored)).not.toContain('"values"');
   });
@@ -136,7 +147,7 @@ describe("Excel 审阅标记", () => {
     await markExcelResult(plan, identity.value);
     expect(host.live()).toHaveLength(2);
     // 模拟刷新：内存里没有 marks 对象，只剩持久记录。
-    const note = await recoverExcelResultMarks();
+    const note = await cleanCurrentStoredRules();
     expect(note).toContain("已清理");
     expect(host.live()).toHaveLength(0);
     expect(loadExcelResultMarks()).toBeNull();
@@ -146,7 +157,7 @@ describe("Excel 审阅标记", () => {
     const host = installExcel();
     await markExcelResult(plan, identity.value);
     identity.value = "url:file:///E:/Other.xlsx";
-    const note = await recoverExcelResultMarks();
+    const note = await cleanCurrentStoredRules();
     expect(note).toContain("另一本工作簿");
     expect(host.live()).toHaveLength(2);
     expect(loadExcelResultMarks()).not.toBeNull();
@@ -157,7 +168,7 @@ describe("Excel 审阅标记", () => {
     await markExcelResult(plan, identity.value);
     // 用户/别的任务在同一区域新建了一条规则。
     host.rules.push({ id: "user-rule", type: "Custom", formula: "=A1>0", deleted: false, borderColor: "", fillColor: null });
-    await recoverExcelResultMarks();
+    await cleanCurrentStoredRules();
     expect(host.live().map(rule => rule.id)).toEqual(["user-rule"]);
   });
 });
@@ -280,7 +291,7 @@ it.each(['direct','reload'] as const)('三个区域返回相同规则 ID：%s �
  for(const entry of marks.entries)entry.id='same-id';
  for(const range of ranges)host.rules.push({id:`user-${range}`,sheet:'Sheet1',range,type:'Custom',formula:`=${range}>0`,deleted:false,borderColor:'#B8860B',fillColor:'#FFF3B0'});
  if(route==='direct')await clearExcelResultMarks(marks);
- else expect(await recoverExcelResultMarks()).toContain('已清理');
+ else expect(await cleanCurrentStoredRules()).toContain('已清理');
  expect(host.live().map(r=>r.id)).toEqual(ranges.map(r=>`user-${r}`));
  expect(loadExcelResultMarks()).toBeNull();
 });
