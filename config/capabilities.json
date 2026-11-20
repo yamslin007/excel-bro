@@ -8,6 +8,10 @@
     "maxTargetSheets": 8,
     "maxParkedBooks": 8,
     "maxSessionSeconds": 1800,
+    "recoveryCardSeconds": 120,
+    "recoveryCardMaxWaitSeconds": 600,
+    "recoveryReviewSeconds": 300,
+    "recoverySummarySeconds": 960,
     "maxCommandBytes": 65536,
     "maxPendingCommands": 8,
     "maxCommands": 5000

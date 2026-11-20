@@ -76,6 +76,18 @@ def test_unknown_fields_close_before_native_call():
     assert workers[0].operations==[]
 
 
+@pytest.mark.parametrize('operation,fields', [
+    ('claimFrozenWrite', {}), ('commit', {'generation': 1}),
+])
+def test_internal_native_handoff_is_not_a_public_socket_command(operation, fields):
+    client, workers = client_and_workers()
+    with client.websocket_connect(URL, headers={'Origin': ORIGIN}) as ws:
+        assert send(ws, 'authorize', scope=SCOPE)['ok']
+        with pytest.raises(WebSocketDisconnect):
+            send(ws, operation, **fields)
+    assert workers[0].operations == ['authorize']
+
+
 def test_command_and_hashed_scope_logs_are_correlated_without_logging_sheet_names(caplog):
     import logging
     client,_=client_and_workers();request_id=str(uuid4())

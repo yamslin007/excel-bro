@@ -3,6 +3,8 @@ from __future__ import annotations
 import asyncio
 import json
 import logging
+import os
+import time
 from uuid import uuid4
 from typing import Literal
 from fastapi import APIRouter, WebSocket, WebSocketDisconnect
@@ -11,12 +13,27 @@ from .models import WpsNativeSessionCommand
 from .wps_native_session import NativeSessionError, StaSessionWorker, bind_native_scope
 from .capabilities import capability_int, capabilities
 logger=logging.getLogger(__name__)
+_REVIEW_OPERATIONS = frozenset({'inspect','discard','mark','clearMarks','readPanelComparison','showPanelComparison',
+    'hidePanelComparison','configureComparison','showComparison','readComparison','hideComparison','finishRecoveryReview'})
 
 
 def create_wps_native_session_router(origins: list[str], worker_factory=None):
     router=APIRouter()
     workers={}
-    factory=worker_factory or (lambda:StaSessionWorker(bind_native_scope))
+    retained={}
+    recovery_factory=None
+    if os.name == 'nt' and os.environ.get('EXCEL_BRO_WPS_RECOVERY_CARD') == '1':
+        from .wps_recovery_card import WpsRecoveryCard
+        recovery_factory=WpsRecoveryCard
+    factory=worker_factory or (lambda:StaSessionWorker(bind_native_scope, recovery_factory))
+
+    def release_entry(key, owner):
+        current=retained.get(key)
+        if current and current[0] is owner:
+            retained.pop(key,None)
+            if workers.get(key[0]) is owner:
+                workers.pop(key[0],None)
+            if owner.alive.is_set(): owner.close_review()
 
     @router.websocket("/api/wps/native-session")
     async def native_session(ws:WebSocket):
@@ -25,23 +42,52 @@ def create_wps_native_session_router(origins: list[str], worker_factory=None):
             or ws.url.hostname not in {"127.0.0.1","localhost","::1"}
             or origin not in origins):
             await ws.close(code=1008);return
-        worker=factory();bound_hash=None
+        worker=factory();bound_hash=None;review_owner=None
         diagnostic_id=getattr(worker,'diagnostic_id',None) or str(uuid4())
         await ws.accept()
         tasks=set();seen=set()
         async def run_command(command):
-            nonlocal bound_hash
+            nonlocal bound_hash,review_owner
             logger.info('wps_native_command session=%s request=%s operation=%s',
                         diagnostic_id,command.requestId,command.operation)
             try:
+                if review_owner is not None:
+                    if command.operation not in _REVIEW_OPERATIONS:
+                        raise NativeSessionError('SESSION_RECOVERY_REVIEW_ONLY')
+                    result=await asyncio.wrap_future(review_owner.submit_review(command.operation,command))
+                    await ws.send_json({'requestId':command.requestId,'ok':True,'result':result})
+                    return
                 if command.operation=="authorize":
                     if bound_hash is not None:raise NativeSessionError("SESSION_ALREADY_AUTHORIZED")
-                    bound_hash=command.scope.workbookPathHash
-                    logger.info('wps_native_scope session=%s workbookPathHash=%s',diagnostic_id,bound_hash)
-                    previous=workers.get(bound_hash)
+                    requested_hash=command.scope.workbookPathHash
+                    previous=workers.get(requested_hash)
+                    if previous is not None and previous is not worker and getattr(previous,'owns_recovery',lambda:False)():
+                        raise NativeSessionError('SESSION_RECOVERY_PENDING')
                     if previous is not None and previous is not worker:previous.revoke()
+                    bound_hash=requested_hash
+                    logger.info('wps_native_scope session=%s workbookPathHash=%s',diagnostic_id,bound_hash)
                     workers[bound_hash]=worker
                     payload=command.scope
+                elif command.operation == 'recoveryStatus':
+                    now=time.monotonic()
+                    for key, (owner, added) in tuple(retained.items()):
+                        if now - added > capability_int('wpsNativeSession','recoverySummarySeconds') and not owner.alive.is_set():
+                            del retained[key]
+                            if workers.get(key[0]) is owner: workers.pop(key[0],None)
+                    entry=retained.get((command.recovery.workbookPathHash,command.recovery.executionId))
+                    state=entry[0].recovery_status if entry else None
+                    result=state or {'state':'waiting_native' if entry and entry[0].alive.is_set() else 'unavailable'}
+                    await ws.send_json({'requestId':command.requestId,'ok':True,'result':result})
+                    return
+                elif command.operation == 'attachReview':
+                    entry=retained.get((command.recovery.workbookPathHash,command.recovery.executionId))
+                    if bound_hash is not None or not entry:
+                        raise NativeSessionError('SESSION_RECOVERY_REVIEW_UNAUTHORIZED')
+                    owner=entry[0]
+                    result=await asyncio.wrap_future(owner.submit_review('attachReview',command))
+                    review_owner=owner
+                    await ws.send_json({'requestId':command.requestId,'ok':True,'result':result})
+                    return
                 else:payload=command
                 result=await asyncio.wrap_future(worker.submit(command.operation,payload))
                 await ws.send_json({"requestId":command.requestId,"ok":True,"result":result})
@@ -68,9 +114,19 @@ def create_wps_native_session_router(origins: list[str], worker_factory=None):
                 task.add_done_callback(tasks.discard)
         except WebSocketDisconnect:pass
         finally:
-            worker.revoke()
-            logger.info('wps_native_session connection_closed authorization_revoked=true session=%s',diagnostic_id)
-            if bound_hash is not None and workers.get(bound_hash) is worker:workers.pop(bound_hash,None)
+            if review_owner is not None: review_owner.close_review()
+            if hasattr(worker,'disconnect'):
+                handed_off=worker.disconnect()
+            else:
+                worker.revoke()
+                handed_off=False
+            logger.info('wps_native_session connection_closed authorization_revoked=true native_checkpoint_retained=%s session=%s',handed_off,diagnostic_id)
+            if bound_hash is not None and workers.get(bound_hash) is worker:
+                if handed_off:
+                    key=(bound_hash,worker.execution_id)
+                    retained[key]=(worker,time.monotonic())
+                    asyncio.get_running_loop().call_later(capability_int('wpsNativeSession','recoverySummarySeconds'),release_entry,key,worker)
+                else: workers.pop(bound_hash,None)
             for task in tasks:task.cancel()
             if tasks:await asyncio.gather(*tasks,return_exceptions=True)
     return router

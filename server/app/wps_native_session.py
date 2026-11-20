@@ -12,6 +12,7 @@ import logging
 import math
 import queue
 import re
+import secrets
 import threading
 import time
 import uuid
@@ -415,8 +416,18 @@ class BoundLiteralSession(SessionReviewMarks):
 
 class StaSessionWorker:
     """Queue only fixed operations; no callable or code supplied by the client."""
-    def __init__(self, binder: Callable[..., BoundLiteralSession]):
+    def __init__(self, binder: Callable[..., BoundLiteralSession], recovery_card_factory=None):
         self.alive = threading.Event(); self.alive.set()
+        self.page = threading.Event(); self.page.set()
+        self._initial_commit = False
+        self.recovery_card_factory = recovery_card_factory
+        self.execution_id = None
+        self.review_key = None
+        self._scope = None
+        self._prepared_review = None
+        self._review_claimed = False
+        self._review_deadline = None
+        self.recovery_status = None
         self.commands: queue.Queue = queue.Queue()
         self.lock=threading.Lock()
         self.binder = binder
@@ -427,7 +438,7 @@ class StaSessionWorker:
     def submit(self, operation: str, payload: Any = None) -> Future:
         future: Future = Future()
         with self.lock:
-            if not self.alive.is_set():
+            if not self.alive.is_set() or not self.page.is_set():
                 future.set_exception(NativeSessionError("SESSION_EXPIRED"))
             else:
                 self.commands.put((operation, payload, future))
@@ -435,15 +446,150 @@ class StaSessionWorker:
 
     def revoke(self) -> None:
         with self.lock:
+            self.page.clear()
             self.alive.clear()  # visible to the owner BEFORE the next cell operation
             self.commands.put(None)
+
+    def disconnect(self) -> bool:
+        with self.lock:
+            self.page.clear()  # held host objects stay alive; the old page's write right stops immediately.
+            if self.recovery_card_factory is not None and self.execution_id is not None and self._initial_commit:
+                return True
+            self.alive.clear()
+            self.commands.put(None)
+            return False
+
+    def submit_review(self, operation, payload):
+        future = Future()
+        with self.lock:
+            if not self.alive.is_set() or self.page.is_set():
+                future.set_exception(NativeSessionError('SESSION_EXPIRED'))
+            else:
+                self.commands.put((f'review:{operation}', payload, future))
+        return future
+
+    def owns_recovery(self):
+        with self.lock:
+            return self.recovery_card_factory is not None and self.alive.is_set() and (
+                self._initial_commit or not self.page.is_set())
+
+    def close_review(self):
+        if self.recovery_status and self.recovery_status['state'] in ('pending', 'reviewing'):
+            self.recovery_status = {**self.recovery_status, 'state': 'unavailable'}
+        self.revoke()
+
+    @staticmethod
+    def _verify_recovery_document(session):
+        session.verify()
+        if not session.same(session.application.ActiveWorkbook, session.workbook):
+            raise NativeSessionError('SESSION_RECOVERY_ACTIVE_BOOK_CHANGED')
+        if session.original_window is None or not session.same(session.application.ActiveWindow, session.original_window):
+            raise NativeSessionError('SESSION_RECOVERY_ACTIVE_WINDOW_CHANGED')
+
+    def _show_recovery(self, session):
+        from .wps_multisheet_session import MultiSheetLiteralSession
+        if (not isinstance(session, MultiSheetLiteralSession) or len(session.targets) < 2 or session.write_in_flight
+                or not 0 < session.verified_actions < len(session.targets) or session.state != 'frozen'):
+            raise NativeSessionError('SESSION_RECOVERY_CHECKPOINT_UNAVAILABLE')
+        self._verify_recovery_document(session)
+        session._verify_write_boundary()
+        card = self.recovery_card_factory(session, NativeSessionError)
+        card.open(session)
+        return card
+
+    def _poll_recovery(self, session, card):
+        self._verify_recovery_document(session)
+        if time.monotonic() > card.expires:
+            raise NativeSessionError('SESSION_RECOVERY_CARD_EXPIRED')
+        if card.poll() and session.state == 'frozen':
+            generation = session._claim_frozen_write(session.plan.id, 0, session.verified_actions)
+            receipt = session._commit_owned_write(generation, self.alive)
+            self._review_deadline = time.monotonic() + capability_int('wpsNativeSession','recoveryReviewSeconds')
+            self.recovery_status = self._recovery_summary(session, 'pending')
+            logger.info('wps_native_recovery session=%s outcome=continued writes=%s', self.diagnostic_id, receipt['writeCalls'])
+            return False
+        return True
+
+    def _review_operation(self, session, operation, data):
+        if self._review_deadline is None or time.monotonic() >= self._review_deadline or not self.alive.is_set():
+            raise NativeSessionError('SESSION_EXPIRED')
+        if operation == 'attachReview':
+            self._verify_recovery_document(session)
+            if (self._review_claimed or self.review_key is None or data.recovery.executionId != self.execution_id
+                    or not secrets.compare_digest(self.review_key, data.reviewKey)
+                    or data.recovery.workbookPathHash != session.native_binding.get('workbookPathHash')
+                    or data.scope != self._scope):
+                raise NativeSessionError('SESSION_RECOVERY_REVIEW_UNAUTHORIZED')
+            session._verify_write_boundary()
+            result = session.inspect()
+            result['recoveredPlan'] = session.plan.model_dump(mode='json', exclude_none=True)
+            result['recoveredBefore'] = self._prepared_review
+            self.review_key = None
+            self._review_claimed = True
+            self.recovery_status = self._recovery_summary(session, 'reviewing')
+            return result
+        if not self._review_claimed:
+            raise NativeSessionError('SESSION_RECOVERY_REVIEW_UNAUTHORIZED')
+        session.verify()
+        if operation == 'inspect': return session.inspect()
+        if operation == 'discard': return session._discard_owned_write(session._write_generation)
+        if operation == 'mark': return session.mark_review()
+        if operation == 'clearMarks': return session.clear_review_marks()
+        if operation == 'readPanelComparison': return session.read_panel_comparison()
+        if operation == 'showPanelComparison': return session.show_panel_comparison()
+        if operation == 'hidePanelComparison': return session.hide_panel_comparison()
+        if operation == 'configureComparison': return session.configure_comparison()
+        if operation == 'showComparison': return session.show_comparison(data.sheet)
+        if operation == 'readComparison': return session.read_comparison()
+        if operation == 'hideComparison': return session.hide_comparison()
+        if operation == 'finishRecoveryReview':
+            restored = data.reviewDecision == 'discarded'
+            if session.state != ('restored' if restored else 'verified'):
+                raise NativeSessionError('SESSION_RECOVERY_REVIEW_UNVERIFIED')
+            session.inspect()
+            session.clear_review_marks()
+            self.recovery_status = self._recovery_summary(session, data.reviewDecision)
+            self._review_deadline = None
+            self.revoke()
+            return self.recovery_status
+        raise NativeSessionError('SESSION_OPERATION_UNSUPPORTED')
+
+    def _recovery_summary(self, session, state):
+        return dict(executionId=self.execution_id, planId=session.plan.id, state=state,
+                    writeCalls=session.write_calls, restoreCalls=session.restore_calls, writeProgress=session._write_progress())
 
     def _run(self) -> None:
         import pythoncom
         pythoncom.CoInitialize()
         session = None
+        card = None
+        next_poll = 0.0
         try:
             while self.alive.is_set():
+                if not self.page.is_set() and self.recovery_card_factory is not None:
+                    if time.monotonic() >= next_poll:
+                        try:
+                            if self._review_deadline is not None:
+                                if time.monotonic() >= self._review_deadline:
+                                    raise NativeSessionError('SESSION_RECOVERY_REVIEW_EXPIRED')
+                                session.verify()
+                                if not self._review_claimed:
+                                    self._verify_recovery_document(session)
+                            elif card is None:
+                                card = self._show_recovery(session)
+                                self.recovery_status = self._recovery_summary(session, 'waiting_native')
+                                logger.info('wps_native_recovery session=%s outcome=waiting_native verified=%s',
+                                            self.diagnostic_id, session.verified_actions)
+                            elif not self._poll_recovery(session, card):
+                                card.close()
+                                card = None
+                        except Exception as exc:
+                            code = exc.code if isinstance(exc, NativeSessionError) else 'SESSION_NATIVE_UNAVAILABLE'
+                            logger.info('wps_native_recovery session=%s stopped=%s', self.diagnostic_id, code)
+                            if self.recovery_status:
+                                self.recovery_status = {**self.recovery_status, 'state': 'unavailable'}
+                            break
+                        next_poll = time.monotonic() + .25
                 try: item = self.commands.get(timeout=.05)
                 except queue.Empty:
                     pythoncom.PumpWaitingMessages(); continue
@@ -451,16 +597,37 @@ class StaSessionWorker:
                 op, data, future = item
                 started=time.perf_counter()
                 try:
-                    if not self.alive.is_set(): raise NativeSessionError("SESSION_EXPIRED")
-                    if op == "authorize":
+                    if op.startswith('review:'):
+                        result = self._review_operation(session, op.removeprefix('review:'), data)
+                    elif not self.alive.is_set() or not self.page.is_set():
+                        raise NativeSessionError("SESSION_EXPIRED")
+                    elif op == "authorize":
                         if session is not None: raise NativeSessionError("SESSION_ALREADY_AUTHORIZED")
                         session = self.binder(data, self.alive)
+                        self._scope = data
                         session.diagnostic_id = self.diagnostic_id
                         logger.info('wps_native_binding session=%s binding=%s',self.diagnostic_id,
                                     json.dumps(session.native_binding,sort_keys=True))
                         result = {"state": "authorized", "persistence": "session"}
                     elif session is None: raise NativeSessionError("SESSION_NOT_AUTHORIZED")
-                    elif op == "prepare": result = session.prepare(data.plan, data.trustedLiteral)
+                    elif op == "prepare":
+                        result = session.prepare(data.plan, data.trustedLiteral)
+                        if self.recovery_card_factory is not None and len(getattr(session, 'targets', ())) > 1:
+                            self.execution_id = str(uuid.uuid4())
+                            self.review_key = secrets.token_hex(24)
+                            self._prepared_review = dict(result)
+                            result['executionId'] = self.execution_id
+                            result['reviewKey'] = self.review_key
+                    elif op == 'commit' and self.execution_id is not None:
+                        with self.lock:
+                            if not self.page.is_set() or not self.alive.is_set():
+                                raise NativeSessionError('SESSION_EXPIRED')
+                            self._initial_commit = True
+                        try:
+                            result = session._commit_owned_write(0, self.page)
+                        finally:
+                            with self.lock:
+                                self._initial_commit = False
                     elif op in ("commit", "inspect", "discard"): result = getattr(session, op)()
                     elif op=='mark':result=session.mark_review()
                     elif op=='clearMarks':result=session.clear_review_marks()
@@ -486,7 +653,13 @@ class StaSessionWorker:
                     if not future.done(): future.set_exception(NativeSessionError(code))
                 pythoncom.PumpWaitingMessages()
         finally:
+            if card is not None:
+                try:
+                    card.close()
+                except Exception:
+                    logger.info('wps_native_recovery session=%s component_close_failed=true', self.diagnostic_id)
             self.alive.clear()
+            self.review_key = self._prepared_review = self._scope = None
             while not self.commands.empty():
                 item=self.commands.get_nowait()
                 if item is not None and not item[2].done(): item[2].set_exception(NativeSessionError("SESSION_EXPIRED"))

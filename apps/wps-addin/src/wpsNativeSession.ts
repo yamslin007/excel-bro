@@ -1,5 +1,5 @@
 import {API_BASE_URL} from '../../excel-addin/src/api';
-import type {AnalysisPlan, CellValue, WpsNativeSessionOperation, WpsNativeSessionReply} from '../../excel-addin/src/contracts';
+import type {AnalysisPlan, CellValue, WpsNativeRecoveryLookup, WpsNativeSessionOperation, WpsNativeSessionReply} from '../../excel-addin/src/contracts';
 import {isTrustedLiteralPlan} from '@excel-bro/core/literalPlanOrigin';
 import {parseExplicitA1Rect} from '../../excel-addin/src/planCore';
 import type {WpsApplication} from './wpsHost';
@@ -12,6 +12,71 @@ import {PartialReviewMarkerError} from '@excel-bro/core/resultReview';
 import type {WpsResultMarks} from './wpsResultReviewMarkers';
 
 type Result = NonNullable<WpsNativeSessionReply['result']>;
+export type WpsNativeRecoveryResult = Result;
+const RECOVERY_LOOKUP = 'excel-bro:wps-native-recovery-lookup';
+const RECOVERY_REVIEW = 'excel-bro:wps-native-review-session';
+type ReviewGrant = WpsNativeRecoveryLookup & {key:string;messageId:string;sheetIndexes:number[];expires:number};
+const RECOVERY_CARD_MS=capabilities.wpsNativeSession.recoveryCardMaxWaitSeconds*1000;
+export const RECOVERY_REVIEW_MS=RECOVERY_CARD_MS+capabilities.wpsNativeSession.recoveryReviewSeconds*1000;
+
+async function nativePathHash(path: string) {
+  const canonical=path.replace(/\\/g,'/').toLowerCase();
+  return Array.from(new Uint8Array(await crypto.subtle.digest('SHA-256',new TextEncoder().encode(canonical))))
+    .map(x=>x.toString(16).padStart(2,'0')).join('');
+}
+
+function nativeSessionUrl() {
+  const url=import.meta.env.VITE_WPS_NATIVE_SESSION_URL
+    ? new URL(import.meta.env.VITE_WPS_NATIVE_SESSION_URL)
+    : new URL('/api/wps/native-session',API_BASE_URL);
+  if(url.protocol==='http:'||url.protocol==='https:') url.protocol=url.protocol==='https:'?'wss:':'ws:';
+  if(!['127.0.0.1','localhost','[::1]'].includes(url.hostname)||!['ws:','wss:'].includes(url.protocol))
+    throw new Error('原生会话只允许本机连接。');
+  return url.toString();
+}
+
+// The stored execution ID only selects a limited read receipt. It cannot continue,
+// confirm, discard or attach a write-capable session to the original STA.
+export async function readNativeRecoveryLookup(path: string): Promise<WpsNativeRecoveryLookup | null> {
+  let lookup: (WpsNativeRecoveryLookup & {writtenAt:number}) | null;
+  try {lookup=JSON.parse(localStorage.getItem(RECOVERY_LOOKUP) ?? 'null');} catch {return null;}
+  if(!lookup || !/^[0-9a-f-]{36}$/.test(lookup.executionId) || Date.now()-lookup.writtenAt>capabilities.wpsNativeSession.recoverySummarySeconds*1000 ||
+     lookup.workbookPathHash!==await nativePathHash(path)) return null;
+  return {executionId:lookup.executionId,workbookPathHash:lookup.workbookPathHash};
+}
+
+export function openNativeRecoveryReader(lookup: WpsNativeRecoveryLookup) {
+  const client = new WpsNativeSessionClient(nativeSessionUrl());
+  return {read:()=>client.call('recoveryStatus',{recovery:lookup}),close:()=>client.close()};
+}
+
+function saveNativeRecoveryLookup(lookup: WpsNativeRecoveryLookup) {
+  try {localStorage.setItem(RECOVERY_LOOKUP,JSON.stringify({...lookup,writtenAt:Date.now()}));} catch {/* recovery card remains native */}
+}
+
+function removeNativeRecoveryLookup(executionId: string) {
+  try {
+    const lookup=JSON.parse(localStorage.getItem(RECOVERY_LOOKUP) ?? 'null');
+    if(lookup?.executionId===executionId) localStorage.removeItem(RECOVERY_LOOKUP);
+  } catch {/* no storage to remove */}
+}
+
+function saveReviewGrant(context: Context, executionId: string, messageId: string) {
+  const key=context.before?.reviewKey;
+  if(!key || !messageId || window.top!==window || window.opener!==null) return;
+  try {
+    const grant:ReviewGrant={key,messageId,executionId,workbookPathHash:context.workbookPathHash,
+      sheetIndexes:context.authorization.sheets.map(sheet=>sheet.index),expires:Date.now()+RECOVERY_REVIEW_MS};
+    sessionStorage.setItem(RECOVERY_REVIEW,JSON.stringify(grant));
+  } catch {/* only the still-open runtime retains review authority */}
+}
+
+function removeReviewGrant(executionId: string) {
+  try {
+    if(JSON.parse(sessionStorage.getItem(RECOVERY_REVIEW) ?? 'null')?.executionId===executionId)
+      sessionStorage.removeItem(RECOVERY_REVIEW);
+  } catch {/* no storage to remove */}
+}
 function sessionFailure(code?:string):Error {
   if(code==='SESSION_COMPARISON_OTHER_BOOKS')return new Error('同一 WPS 实例还有其他可见工作簿、额外窗口，或隐藏工作簿超过限额；已在写入前停止。请保留现场，不要重发请求。');
   if(code==='SESSION_BACKGROUND_BOOKS_CHANGED')return new Error('背景工作簿或窗口状态已变化，当前原生授权已停止；未按名称重新定位，请保留现场核对。');
@@ -21,6 +86,8 @@ export class WpsNativeSessionClient {
   private pending = new Map<string, {resolve:(value:Result)=>void;reject:(reason:Error)=>void}>();
   private socket: WebSocket;
   private live = true;
+  leavingPage = false;
+  private onPageHide = () => {this.leavingPage=true;this.close();};
   readonly ready: Promise<void>;
   constructor(url: string) {
     this.socket = new WebSocket(url);
@@ -38,7 +105,7 @@ export class WpsNativeSessionClient {
       if (!reply.ok || !reply.result) waiter.reject(sessionFailure(reply.code));
       else waiter.resolve(reply.result);
     };
-    window.addEventListener('pagehide',()=>this.close(),{once:true});
+    window.addEventListener('pagehide',this.onPageHide,{once:true});
   }
   get active() {return this.live && this.socket.readyState===WebSocket.OPEN;}
   private fail() {
@@ -46,7 +113,7 @@ export class WpsNativeSessionClient {
     for (const waiter of this.pending.values()) waiter.reject(new Error('原生会话已失效，旧授权不能恢复。'));
     this.pending.clear();
   }
-  close() {this.fail();this.socket.close();}
+  close() {window.removeEventListener('pagehide',this.onPageHide);this.fail();this.socket.close();}
   async call(operation:WpsNativeSessionOperation, fields:Record<string,unknown>={}):Promise<Result> {
     await this.ready;
     if (!this.active) throw new Error('原生会话已失效，未操作工作簿。');
@@ -60,6 +127,7 @@ export class WpsNativeSessionClient {
 }
 
 type Context={client:WpsNativeSessionClient;authorization:ReturnType<typeof authorizeWpsSheets>;before?:Result;record?:WpsUndoRecord;
+  workbookPathHash:string;reviewAttached?:boolean;resumedResult?:Result;
   onComparisonSheet?:(sheet:string)=>void;mountReady?:{copy:WpsNativeComparison;at:number}};
 const preparedContexts=new WeakMap<WpsPreparedPlan,Context>();
 const comparisons=new WeakMap<WpsNativeComparison,Context>();
@@ -83,21 +151,13 @@ export async function authorizeNativeSession(application:WpsApplication,indexes:
   const authorization=authorizeWpsSheets(application,indexes);
   const path=authorization.workbookFullName;
   if (!path || !/^[A-Za-z]:[\\/].+\.xlsx$/i.test(path)) throw new Error('原生会话需要已保存的 xlsx 工作簿。');
-  const canonical=path.replace(/\\/g,'/').toLowerCase();
-  const hash=Array.from(new Uint8Array(await crypto.subtle.digest('SHA-256',new TextEncoder().encode(canonical))))
-    .map(x=>x.toString(16).padStart(2,'0')).join('');
-  const url=import.meta.env.VITE_WPS_NATIVE_SESSION_URL
-    ? new URL(import.meta.env.VITE_WPS_NATIVE_SESSION_URL)
-    : new URL('/api/wps/native-session',API_BASE_URL);
-  if(url.protocol==='http:'||url.protocol==='https:') url.protocol=url.protocol==='https:'?'wss:':'ws:';
-  if(!['127.0.0.1','localhost','[::1]'].includes(url.hostname)||!['ws:','wss:'].includes(url.protocol))
-    throw new Error('原生会话只允许本机连接。');
-  const client=new WpsNativeSessionClient(url.toString());
+  const hash=await nativePathHash(path);
+  const client=new WpsNativeSessionClient(nativeSessionUrl());
   try {await client.call('authorize',{scope:{workbookPathHash:hash,sheets:authorization.sheets.map(({index,name})=>({index,name}))}});}
   catch(error) {client.close();throw error;}
   // Panel comparison uses retained native Window references. It must not probe
   // or connect the optional strip add-in (including changing its LoadBehavior).
-  return {client,authorization};
+  return {client,authorization,workbookPathHash:hash};
 }
 
 export async function prepareNativeSessionPlan(context:Context,plan:AnalysisPlan):Promise<WpsPreparedPlan> {
@@ -111,7 +171,12 @@ export async function prepareNativeSessionPlan(context:Context,plan:AnalysisPlan
       throw new Error('当前原生会话每张授权目标表只开放一个变更格。');
     names.add(action.sheet);
   }
-  const before=await context.client.call('prepare',{plan,trustedLiteral:true});context.before=before;
+  const before=await context.client.call('prepare',{plan,trustedLiteral:true});
+  return nativePreparedPlan(context,plan,before);
+}
+
+function nativePreparedPlan(context: Context, plan: AnalysisPlan, before: Result): WpsPreparedPlan {
+  context.before=before;
   const rows=beforeRows(before,plan);
   const prepared:WpsPreparedPlan={plan,sourceSnapshots:[],authorization:context.authorization,
     workbookIdentity:context.authorization.workbookFullName!,hostVersion:null,sources:[],totalCells:plan.actions.length,
@@ -143,22 +208,100 @@ export async function nativeBeforeResult(prepared:WpsPreparedPlan):Promise<WpsBe
   return {prepared,values:beforeRows(context.before,prepared.plan).map(row=>({values:[[row.beforeValue??null]],formulas:[[row.beforeFormula??null]],valuesCaptured:true})),
     formats:prepared.actions.map(()=>undefined),workbookFullName:prepared.authorization.workbookFullName!};
 }
-export async function commitNativePlan(prepared:WpsPreparedPlan):Promise<WpsUndoRecord> {
+export async function commitNativePlan(prepared:WpsPreparedPlan,messageId=''):Promise<WpsUndoRecord> {
   const context=preparedContexts.get(prepared);if (!context?.before) throw new Error('原生会话快照已失效。');
   if(context.record) {
     const current=await context.client.call('inspect');
     if(current.state!=='verified') throw new Error('本次原生执行已经结束，不能重复执行。');
     return context.record;
   }
-  const result=await context.client.call('commit');
-  if (result.state!=='verified' || result.writeCalls!==prepared.actions.length) throw new Error('原生会话没有核实各目标格只写入一次。');
+  const executionId = context.before.executionId;
+  if(executionId && !context.resumedResult) {
+    saveNativeRecoveryLookup({executionId,workbookPathHash:context.workbookPathHash});
+    saveReviewGrant(context,executionId,messageId);
+  }
+  let result:Result;
+  try {result=context.resumedResult ?? await context.client.call('commit');}
+  catch(error) {
+    const reviewKey=context.before.reviewKey;
+    if(!executionId || !reviewKey || context.client.active || context.client.leavingPage) throw error;
+    result=await reconnectNativeReview(context,{executionId,workbookPathHash:context.workbookPathHash},reviewKey);
+  }
+  if(executionId) {removeNativeRecoveryLookup(executionId);removeReviewGrant(executionId);}
+  const expectedActions=prepared.actions.length;
+  const progress=result.writeProgress;
+  if (result.state!=='verified' || result.writeCalls!==expectedActions ||
+      (progress!==undefined && (!progress || progress.totalActions!==expectedActions ||
+        progress.verifiedActions!==expectedActions || progress.inFlightActionIndex!==null))) {
+    throw new Error('原生会话没有核实各目标格只写入一次。');
+  }
   const rows=beforeRows(context.before,prepared.plan);
-  const record:WpsUndoRecord={version:2,executionId:crypto.randomUUID(),planId:prepared.plan.id,planTitle:prepared.plan.title,
+  const record:WpsUndoRecord={version:2,executionId:executionId??crypto.randomUUID(),planId:prepared.plan.id,planTitle:prepared.plan.title,
     createdAt:new Date().toISOString(),workbookIdentity:prepared.workbookIdentity,
     authorizedSheetNames:prepared.authorization.sheets.map(s=>s.name),state:'verified',error:null,
     actions:prepared.actions.map((a,i)=>({...a,beforeFormulas:[[rows[i].beforeFormula ?? null]],beforeFingerprint:a.previewFingerprint,
       afterFingerprint:'session-readback',appliedRows:1}))};
   context.record=record;records.set(record.executionId,prepared);return record;
+}
+
+async function reconnectNativeReview(context: Context, lookup: WpsNativeRecoveryLookup, reviewKey: string,
+  isCurrent=()=>true): Promise<Result> {
+  const client=context.client.active ? context.client : new WpsNativeSessionClient(nativeSessionUrl());
+  const started=Date.now();
+  let attached=false;
+  try {
+    while(Date.now()-started<RECOVERY_CARD_MS+5_000 && !client.leavingPage && isCurrent()) {
+      const state=await client.call('recoveryStatus',{recovery:lookup});
+      if(state.state==='pending' && state.executionId===lookup.executionId && isCurrent()) {
+        const result=await client.call('attachReview',{recovery:lookup,reviewKey,scope:{workbookPathHash:lookup.workbookPathHash,
+          sheets:context.authorization.sheets.map(({index,name})=>({index,name}))}});
+        context.client=client;
+        context.reviewAttached=true;
+        attached=true;
+        return result;
+      }
+      if(state.state==='unavailable' && (state.executionId || Date.now()-started>=5_000)) break;
+      await new Promise(resolve=>setTimeout(resolve,700));
+    }
+    throw new Error('原生任务已停止，未自动重试。请在原工作簿核对已写结果。');
+  } finally {
+    if(!attached) client.close();
+  }
+}
+
+export async function recoverNativeReview(application: WpsApplication, isCurrent: ()=>boolean) {
+  if (window.top!==window || window.opener!==null) return null;
+  let grant: ReviewGrant | null;
+  try {grant=JSON.parse(sessionStorage.getItem(RECOVERY_REVIEW) ?? 'null');} catch {return null;}
+  if(!grant || !Number.isFinite(grant.expires) || Date.now()>grant.expires || !/^[0-9a-f]{48}$/.test(grant.key) ||
+    !/^[0-9a-f-]{36}$/.test(grant.executionId) || !grant.messageId || !Array.isArray(grant.sheetIndexes) ||
+    grant.sheetIndexes.length<2 || grant.sheetIndexes.length>capabilities.wpsNativeSession.maxTargetSheets ||
+    !grant.sheetIndexes.every((index)=>Number.isSafeInteger(index) && index>0)) return null;
+  const authorization=authorizeWpsSheets(application,grant.sheetIndexes);
+  if(!authorization.workbookFullName || await nativePathHash(authorization.workbookFullName)!==grant.workbookPathHash || !isCurrent()) return null;
+  const client = new WpsNativeSessionClient(nativeSessionUrl());
+  const context:Context={client,authorization,workbookPathHash:grant.workbookPathHash};
+  await client.ready;
+  try {
+    const lookup={executionId:grant.executionId,workbookPathHash:grant.workbookPathHash};
+    const result=await reconnectNativeReview(context,lookup,grant.key,isCurrent);
+    if (!result.recoveredPlan || !result.recoveredBefore || !isCurrent()) throw new Error('原审阅恢复材料不完整。');
+    context.resumedResult=result;
+    const prepared=nativePreparedPlan(context,result.recoveredPlan,{state:'prepared',executionId:grant.executionId,...result.recoveredBefore});
+    return {prepared,messageId:grant.messageId};
+  } catch(error) {
+    context.client.close();
+    throw error;
+  }
+}
+
+export async function finishNativeRecoveryReview(executionId: string, decision: 'confirmed'|'discarded') {
+  const prepared=records.get(executionId);
+  const context=prepared && preparedContexts.get(prepared);
+  if (!context?.reviewAttached) return;
+  await context.client.call('finishRecoveryReview',{reviewDecision:decision});
+  context.reviewAttached=false;
+  context.client.close();
 }
 export async function discardNativePlan(prepared:WpsPreparedPlan):Promise<void> {
   const context=preparedContexts.get(prepared);if (!context) throw new Error('原生会话已失效。');

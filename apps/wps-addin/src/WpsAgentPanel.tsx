@@ -1,4 +1,5 @@
 import { useCompactComparison } from '../../excel-addin/src/hooks/useCompactComparison';
+import {WpsNativeRecoveryNotice} from './WpsNativeRecoveryNotice';
 import { compactWpsReviewPane } from './compactReviewPane';
 import { ReviewTargetConflictError } from '@excel-bro/core/resultReview';
 import { ReviewConflictNotice } from '../../excel-addin/src/components/ReviewConflictNotice';
@@ -18,7 +19,7 @@ import {prepareWpsLatestCopy} from "./wpsCellCopyLatest";
 import {prepareWpsExecutionRecord} from "./wpsPlanExecutor";
 import {authorizeNativeSession, prepareNativeSessionPlan, nativeSessionContext, nativeBeforeResult,
   commitNativePlan, discardNativePlan, markNativePlan, clearNativePlanMarks, showNativeComparison, suspendNativeComparison,
-  activateNativeComparison, nativeComparisonContext, nativeRecordPrepared} from './wpsNativeSession';
+  activateNativeComparison, nativeComparisonContext, nativeRecordPrepared, finishNativeRecoveryReview, recoverNativeReview} from './wpsNativeSession';
 import {buildWpsRecoveryPackage} from "./wpsRecoveryPackage";
 import {wpsRecoveryDescriptor} from "./wpsExecutionLedger";
 import {continueWpsCellCopy} from "../../excel-addin/src/api";
@@ -8059,6 +8060,16 @@ const confirmPendingPlan = async (direct = false, afterExecutionReview = false, 
   resultUndoRef.current = (id, origin) => undoExecution(id, true, origin ?? "undo");
   const resultFacts = useRef({ pendingPlan, pendingPlanMessageId, authorizationRevision });
   resultFacts.current = { pendingPlan, pendingPlanMessageId, authorizationRevision };
+  useEffect(() => {
+    if (scopeSource!=='workbook' || !workbookIdentityKey || baseBusy || pendingPlan || resultReview.getSnapshot().phase==='reviewing') return;
+    let active=true;
+    void recoverNativeReview(getWpsApplication(),()=>active && !resultFacts.current.pendingPlan).then(recovered=>{
+      if(!active || !recovered || resultFacts.current.pendingPlan) return;
+      setPendingPlan(recovered.prepared);
+      setPendingPlanMessageId(recovered.messageId);
+    }).catch(()=>undefined);
+    return ()=>{active=false;};
+  }, [scopeSource,workbookIdentityKey,baseBusy,pendingPlan]);
   /*
    * 结果审阅通道：计划就绪即在**既有授权范围内**执行到主表，随后由固定操作条
    * 承担「双视图对比 / 放弃变更 / 确认变更」。
@@ -8112,7 +8123,7 @@ const confirmPendingPlan = async (direct = false, afterExecutionReview = false, 
       },
       execute: async before => {
         if (nativeSessionContext(prepared)) {
-          const record=await commitNativePlan(prepared);
+          const record=await commitNativePlan(prepared,key);
           setUndoRecord(record);
           setPendingPlan(null);
           append({role:'assistant',text:'已在当前原生会话执行一次并回读；放弃仅在本会话有效。',verification:{
@@ -9859,12 +9870,18 @@ const confirmPendingPlan = async (direct = false, afterExecutionReview = false, 
       onComparisonSheet={sheet => void compactComparison.compare(sheet)}
       onCompare={() => void compactComparison.compare()}
       onExitComparison={() => void compactComparison.exit()}
-      onConfirm={() => void resultReview.confirm(resultReviewState.key ?? '')}
-      onDiscard={() => void resultReview.discard(resultReviewState.key ?? '')}
+      onConfirm={() => void completeResultReview('confirmed')}
+      onDiscard={() => void completeResultReview('discarded')}
       onRetryCopy={() => void resultReview.retryCopyCleanup(resultReviewState.key ?? '')}
       onRetryDecision={() => void resultReview.retryDecision(resultReviewState.key ?? '')}
       onRetryMarker={!ownReview ? () => void resultReview.retryMarkerCleanup(resultReviewState.key ?? '') : undefined} />
   );
+  async function completeResultReview(decision: 'confirmed'|'discarded') {
+    const key=resultReviewState.key ?? '';
+    const executionId=resultReviewState.executionId;
+    const done=await (decision==='confirmed'?resultReview.confirm(key):resultReview.discard(key));
+    if (done && executionId) await finishNativeRecoveryReview(executionId,decision).catch(() => undefined);
+  }
 
   /**
    * 固定区域里的**恢复视图**（三张卡：已选定的恢复、多候选、读不到）。
@@ -10928,6 +10945,8 @@ const confirmPendingPlan = async (direct = false, afterExecutionReview = false, 
           detail={wpsLookup.detail(wpsLookup.notice.operationId)} busy={busy || wpsLookup.checking !== null}
           onDismiss={() => wpsLookup.dismiss(wpsLookup.notice!.operationId)}
           onRecheck={() => void recheckWpsExecutionLookup(wpsLookup.notice!.operationId)} />}
+        {visibleReviewState.phase !== 'reviewing' && <WpsNativeRecoveryNotice workbookPath={scopeSource === 'workbook' && workbookIdentityKey
+          ? String(wpsReadWorkbook(getWpsApplication())?.FullName ?? '') || null : null} />}
         {/* 固定底部容器：工具栏与输入框是它仅有的两个子节点，紧贴、间距统一。 */}
         <div className="composer-dock">
         <div className="scope-entry-row scope-entry-row-with-new-chat">

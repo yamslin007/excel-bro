@@ -77,8 +77,11 @@ def fixture():
 def test_one_transaction_one_before_book_and_required_navigation_sequence():
     s,p,app,book,calls,_=fixture();receipt=s.prepare(p,True)
     assert [t['beforeValue'] for t in receipt['targets']]==[20,130,90]
+    assert receipt['writeProgress'] == dict(totalActions=3, verifiedActions=0, inFlightActionIndex=None)
     assert app.copies==1 and app.Workbooks.Count==2 and s.before_copy.Worksheets.Count==3
-    assert s.commit()['writeCalls']==3 and s.commit()['writeCalls']==3
+    committed = s.commit()
+    assert committed['writeCalls']==3 and s.commit()==committed
+    assert committed['writeProgress'] == dict(totalActions=3, verifiedActions=3, inFlightActionIndex=None)
     assert [t.cell.writes for t in s.targets]==[1,1,1]
     s.show_comparison();s.configure_comparison();pair=(s.original_window,s.copy_window,s.before_copy)
     def proof(index):
@@ -115,7 +118,110 @@ def test_replacement_between_setters_stops_before_writing_second_target():
     s.targets[0].cell.hook=lambda:book.Worksheets.items.__setitem__(1,replacement)
     with pytest.raises(NativeSessionError):s.commit()
     assert s.write_calls==1 and replacement.cell.writes==0 and s.targets[1].cell.writes==0
+    assert s.verified_actions == 0 and s.write_in_flight and s.targets[0].after is None
     with pytest.raises(NativeSessionError):s.commit()
+
+def test_checkpoint_separates_failed_readback_from_verified_prefix():
+    s, plan, _, _, _, _ = fixture()
+    s.prepare(plan, True)
+    second = s.targets[1].cell
+    second.hook = lambda: setattr(second, 'value', -1)
+
+    with pytest.raises(NativeSessionError, match='SESSION_READBACK_FAILED'):
+        s.commit()
+
+    result = s.inspect()
+    assert result['state'] == 'applying'
+    assert result['writeProgress'] == dict(totalActions=3, verifiedActions=1, inFlightActionIndex=1)
+    assert [target.after is not None for target in s.targets] == [True, False, False]
+    with pytest.raises(NativeSessionError, match='SESSION_WRITE_CHECKPOINT_CHANGED'):
+        s._claim_frozen_write(plan.id, 0, 1)
+    with pytest.raises(NativeSessionError, match='SESSION_NOT_PREPARED'):
+        s.commit()
+    with pytest.raises(NativeSessionError, match='SESSION_UNDO_CONFLICT'):
+        s.discard()
+    assert [target.cell.writes for target in s.targets] == [1, 1, 0]
+
+
+def test_checkpoint_has_no_inflight_action_when_next_target_changed_before_setter():
+    s, plan, _, _, _, _ = fixture()
+    s.prepare(plan, True)
+    third = s.targets[2].cell
+    s.targets[1].cell.hook = lambda: setattr(third, 'value', -1)
+
+    with pytest.raises(NativeSessionError, match='SESSION_BEFORE_CHANGED'):
+        s.commit()
+
+    assert s.inspect()['writeProgress'] == dict(totalActions=3, verifiedActions=2, inFlightActionIndex=None)
+    assert [target.cell.writes for target in s.targets] == [1, 1, 0]
+
+
+def freeze_after_second_write(session, plan):
+    session.prepare(plan, True)
+    owner_active = threading.Event()
+    owner_active.set()
+    session.targets[1].cell.hook = owner_active.clear
+    with pytest.raises(NativeSessionError, match='SESSION_EXPIRED'):
+        session._commit_owned_write(0, owner_active)
+    assert session.state == 'frozen'
+    assert session.inspect()['writeProgress'] == dict(totalActions=3, verifiedActions=2, inFlightActionIndex=None)
+    return owner_active
+
+
+def test_internal_claim_rotates_once_and_only_writes_unverified_suffix():
+    s, plan, _, _, _, _ = fixture()
+    old_owner = freeze_after_second_write(s, plan)
+    for plan_id, cursor in (('other', 2), (plan.id, 1)):
+        with pytest.raises(NativeSessionError, match='SESSION_WRITE_CHECKPOINT_CHANGED'):
+            s._claim_frozen_write(plan_id, 0, cursor)
+    generation = s._claim_frozen_write(plan.id, 0, 2)
+    assert generation == 1
+    with pytest.raises(NativeSessionError, match='SESSION_WRITE_OWNER_CHANGED'):
+        s._claim_frozen_write(plan.id, 0, 2)
+    old_owner.set()
+    with pytest.raises(NativeSessionError, match='SESSION_WRITE_OWNER_CHANGED'):
+        s._commit_owned_write(0, old_owner)
+    assert [target.cell.writes for target in s.targets] == [1, 1, 0]
+
+    current_owner = threading.Event()
+    current_owner.set()
+    receipt = s._commit_owned_write(generation, current_owner)
+    assert receipt['state'] == 'verified' and receipt['writeCalls'] == 3
+    assert [target.cell.writes for target in s.targets] == [1, 1, 1]
+    assert [target.cell.value for target in s.targets] == [24, 135, 99]
+    assert s._commit_owned_write(generation, current_owner) == receipt
+    with pytest.raises(NativeSessionError, match='SESSION_WRITE_OWNER_CHANGED'):
+        s.discard()
+    assert s._discard_owned_write(generation)['restoreCalls'] == 3
+    assert [target.cell.value for target in s.targets] == [20, 130, 90]
+
+
+@pytest.mark.parametrize('change,code', [
+    ('prefix', 'SESSION_RESULT_CHANGED'), ('suffix', 'SESSION_BEFORE_CHANGED'),
+    ('copy', 'SESSION_COPY_CHANGED'), ('replace', 'SESSION_SHEET_REPLACED'),
+    ('reopen', 'SESSION_BOOK_REPLACED'), ('expire', 'SESSION_EXPIRED'),
+])
+def test_frozen_claim_revalidates_scope_and_material_without_writing(change, code):
+    s, plan, app, book, _, alive = fixture()
+    freeze_after_second_write(s, plan)
+    if change == 'prefix':
+        s.targets[0].cell.value = 25
+    elif change == 'suffix':
+        s.targets[2].cell.value = 91
+    elif change == 'copy':
+        s.targets[0].copy_cell.value = 21
+    elif change == 'replace':
+        book.Worksheets.items[2] = Sheet(book, '结果3', 'H12', 90)
+    elif change == 'reopen':
+        app.Workbooks.items[0] = Book(app, book.Name)
+    elif change == 'expire':
+        alive.clear()
+    with pytest.raises(NativeSessionError, match=code):
+        s._claim_frozen_write(plan.id, 0, 2)
+    assert s.state == 'frozen' and s._write_generation == 0
+    assert [target.cell.writes for target in s.targets] == [1, 1, 0]
+    if change == 'replace':
+        assert book.Worksheets.items[2].cell.writes == 0
 
 def test_conflict_preflight_does_not_restore_prefix():
     s,p,_,_,_,_=fixture();s.prepare(p,True);s.commit();s.targets[-1].cell.value=666

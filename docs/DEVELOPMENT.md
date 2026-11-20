@@ -1,5 +1,11 @@
 ## 2026-11-16 WPS 当前候选单入口
 
+2026-11-20 `native/wps-recovery-card/build.ps1` 默认生成 `build/v3/ExcelBro.WpsRecoveryCard.xll` 及实现版本3的摘要清单，Python适配器核实固定路径、摘要和版本。旧ET的版本1/2不替换。`wpsNativeSession.recoveryCardSeconds=120` 现在表示原生证明按钮实际可操作的累计秒数；`recoveryCardMaxWaitSeconds=600` 为总等待硬上限，另受原会话寿命约束；`recoverySummarySeconds=960` 覆盖等待及300秒审阅回收。原生预算在原UI线程计量，前台不符或按钮物理点被遮挡时不累计；间隔超过1秒不按可操作时间计入。独立实机验收必须跨过旧120秒并通过正常UI/正规辅助功能继续，明确操作者；不得用后端继续注入冒充按钮证据。窗口定向捕获可含后台窗口，需同时记录前台与物理命中。[证据](../outputs/wps-a1-card-visibility-20261120/STATUS.md)
+
+Windows x64 的 WPS 原生任务卡隔离验收在 VS 开发终端运行 `pwsh -NoProfile -File native/wps-recovery-card/build.ps1`，之后以 `EXCEL_BRO_WPS_RECOVERY_CARD=1` 启动隔离后端。常规启动默认关闭。用新 WPS `.xlsx` 和独立本机服务验收，先核对工作簿路径及 ET 归属。分别记录真实 WebView 断页、实际单击和同一次待审阅。[实机范围](WPS_A1_SAME_SESSION_2026-11-19.md#et-原生任务卡候选)
+
+2026-11-19：本地候选的 WPS 多表会话回执增加可选 `writeProgress`，同步 Python 模型与 TS 合同。内部 STA 冻结及代次只从现有 Python 原生事务调用进入，公开协议无认领字段或操作。当前分支仅在隔离 ET 和开发服务验收，未切换日常候选。旧冻结回执可继续使用，跨窗格续写入口仍缺可信宿主通道。[分项实测和开发依赖](WPS_A1_SAME_SESSION_2026-11-19.md)
+
 `npm run start:wps` 从同一冻结候选启动前端3988与后端8765，复用main.py已包含的原生会话路由，不启动8781—8784或历史版本路由。`-- --check`仅预检；不会自动刷新/重放任务。具体配置、清理边界和验证范围见 [统一启动](WPS_UNIFIED_START_2026-11-16.md)。
 
 当前候选由config/wps-current-runtime.json单点指向；只读版本接口与实例/拒绝日志见[绑定观测](WPS_BINDING_TRACE_2026-11-16.md)。原生守卫/隐私边界不变，验证时仅用独立新簿正常面板，不重放旧失败请求。

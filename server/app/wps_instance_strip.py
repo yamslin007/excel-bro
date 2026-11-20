@@ -37,18 +37,21 @@ def packet(operation:int,nonce:str,before:int=0,after:int=0,height:int=0,seconds
     elif before or after or height or seconds:raise ValueError('Only open accepts layout fields')
     return PACKET.pack(MAGIC,1,operation,height,seconds,0,before,after,identity)
 
-class WpsInstanceStrip:
+class WpsInstanceComponent:
+    receiver_class=CLASS_NAME
+    expected=65542
+    relative_binary='native/wps-review-strip/build/ExcelBro.WpsReviewStrip.xll'
+
     def __init__(self,application,error):
         self.app,self.error=application,error
-        self.path=Path(__file__).resolve().parents[2]/'native/wps-review-strip/build/ExcelBro.WpsReviewStrip.xll'
+        self.path=Path(__file__).resolve().parents[2]/self.relative_binary
         metadata=self.path.with_name('component.json')
         if not self.path.is_file() or not metadata.is_file():raise error('SESSION_STRIP_ARTIFACT_MISSING')
         manifest=json.loads(metadata.read_text(encoding='utf-8-sig'))
         if (manifest.get('filename')!=self.path.name or manifest.get('protocolVersion')!=1
-            or manifest.get('implementationVersion')!=65542
+            or manifest.get('implementationVersion')!=self.expected
             or hashlib.sha256(self.path.read_bytes()).hexdigest()!=manifest.get('sha256')):
             raise error('SESSION_STRIP_ARTIFACT_MISMATCH')
-        self.expected=65542
         self.user=ctypes.WinDLL('user32',use_last_error=True)
         self.user.FindWindowExW.argtypes=[wintypes.HWND,wintypes.HWND,wintypes.LPCWSTR,wintypes.LPCWSTR]
         self.user.FindWindowExW.restype=wintypes.HWND
@@ -67,7 +70,7 @@ class WpsInstanceStrip:
     def _find(self):
         previous=None;matches=[]
         while True:
-            previous=self.user.FindWindowExW(ctypes.c_void_p(-3),previous,CLASS_NAME,None)
+            previous=self.user.FindWindowExW(ctypes.c_void_p(-3),previous,self.receiver_class,None)
             if not previous:break
             if self._pid(previous)==self.pid:matches.append(previous)
         if len(matches)>1:raise self.error('SESSION_STRIP_RECEIVER_AMBIGUOUS')
@@ -100,6 +103,10 @@ class WpsInstanceStrip:
         receiver=self._find()
         if not receiver or not self._loaded() or self._message(receiver,0x8000+0x51)!=self.expected:
             raise self.error('SESSION_STRIP_VERSION_UNVERIFIED')
+        return receiver
+
+
+class WpsInstanceStrip(WpsInstanceComponent):
     @property
     def ProtocolVersion(self):return 1
     @property

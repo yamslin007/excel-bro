@@ -4312,13 +4312,22 @@ export type WpsNativeSessionScope = {
 };
 export type WpsNativeSessionOperation = 'authorize' | 'prepare' | 'commit' | 'inspect' | 'discard' | 'mark' | 'clearMarks' |
   'showComparison' | 'readComparison' | 'hideComparison' | 'componentInfo' |
-  'showPanelComparison' | 'readPanelComparison' | 'hidePanelComparison' | 'configureComparison';
+  'showPanelComparison' | 'readPanelComparison' | 'hidePanelComparison' | 'configureComparison' | 'recoveryStatus' |
+  'attachReview' | 'finishRecoveryReview';
+export type WpsNativeRecoveryLookup = {workbookPathHash:string;executionId:string};
 export type WpsNativeSessionCommand = {requestId:string;operation:WpsNativeSessionOperation;
-  scope?:WpsNativeSessionScope;plan?:AnalysisPlan;trustedLiteral?:boolean;sheet?:string};
+  scope?:WpsNativeSessionScope;plan?:AnalysisPlan;trustedLiteral?:boolean;sheet?:string;recovery?:WpsNativeRecoveryLookup;
+  reviewKey?:string;reviewDecision?:'confirmed'|'discarded'};
+/** Verified prefix of a volatile write. A non-null index has no verified receipt yet. */
+export type WpsNativeWriteProgress = {totalActions:number;verifiedActions:number;inFlightActionIndex:number|null};
 export type WpsNativeSessionReply = {
   requestId: string; ok: boolean; code?: string;
   result?: {state: string; persistence?: 'session'; beforeValue?: CellValue; beforeFormula?: CellValue;
     snapshotFingerprint?: string; value?: CellValue; formula?: CellValue; writeCalls?: number; restoreCalls?: number;
+    writeProgress?: WpsNativeWriteProgress; executionId?: string; planId?: string; reviewKey?: string;
+    recoveredPlan?: AnalysisPlan; recoveredBefore?: {snapshotFingerprint: string; beforeValue?: CellValue;
+      beforeFormula?: CellValue; targets?: Array<{sheet:string;range:string;beforeValue?:CellValue;
+        beforeFormula?:CellValue;snapshotFingerprint:string}>};
     markerCount?: number; componentVersion?: string; copyName?: string; copySheet?: string; copyRetained?: boolean; genuineBeforeCopy?: boolean;
     comparisonSheet?:string; targets?:{sheet:string;range:string;beforeValue?:CellValue;beforeFormula?:CellValue;
       snapshotFingerprint:string;value?:CellValue;formula?:CellValue}[]};

@@ -4577,26 +4577,60 @@ class WpsCopyContinueRequest(BaseModel):
     noWrite: bool = False
 
 
+class WpsNativeWriteProgress(BaseModel):
+    """A connection-owned write checkpoint. It carries no resume authority."""
+    model_config = ConfigDict(extra="forbid")
+    totalActions: int = Field(ge=1)
+    verifiedActions: int = Field(ge=0)
+    inFlightActionIndex: int | None = Field(ge=0)
+
+    @model_validator(mode="after")
+    def check_cursor(self) -> "WpsNativeWriteProgress":
+        if self.verifiedActions > self.totalActions:
+            raise ValueError("verified actions exceed the native plan")
+        if self.inFlightActionIndex is not None and (
+            self.inFlightActionIndex != self.verifiedActions or self.inFlightActionIndex >= self.totalActions
+        ):
+            raise ValueError("in-flight action must be the first unverified action")
+        return self
+
+
+class WpsNativeRecoveryLookup(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    workbookPathHash: str = Field(pattern=r"^[0-9a-f]{64}$")
+    executionId: str = Field(pattern=r"^[0-9a-f-]{36}$")
+
+
 class WpsNativeSessionCommand(BaseModel):
     """Volatile WPS connection command, never persisted as target evidence."""
     model_config = ConfigDict(extra="forbid")
     requestId: str = Field(pattern=r"^[0-9a-f-]{36}$")
     operation: Literal["authorize", "prepare", "commit", "inspect", "discard", "mark", "clearMarks",
                        "showComparison", "readComparison", "hideComparison", "componentInfo",
-                       "showPanelComparison", "readPanelComparison", "hidePanelComparison", "configureComparison"]
+                       "showPanelComparison", "readPanelComparison", "hidePanelComparison", "configureComparison", "recoveryStatus",
+                       "attachReview", "finishRecoveryReview"]
     scope: WpsNativeSessionScope | None = None
     plan: AnalysisPlan | None = None
     trustedLiteral: bool = False
     sheet: str | None = Field(default=None, min_length=1, max_length=31)
+    recovery: WpsNativeRecoveryLookup | None = None
+    reviewKey: str | None = Field(default=None, pattern=r"^[0-9a-f]{48}$")
+    reviewDecision: Literal['confirmed','discarded'] | None = None
 
     @model_validator(mode="after")
     def exact_shape(self):
-        if (self.scope is not None) != (self.operation == "authorize"):
-            raise ValueError("scope only belongs to authorize")
+        if (self.scope is not None) != (self.operation in ('authorize','attachReview')):
+            raise ValueError("scope only belongs to authorize or attachReview")
         if (self.plan is not None) != (self.operation == "prepare"):
             raise ValueError("plan only belongs to prepare")
         if self.trustedLiteral and self.operation != "prepare":
             raise ValueError("literal only belongs to prepare")
         if self.sheet is not None and self.operation != 'showComparison':
             raise ValueError('sheet only belongs to showComparison')
+        if (self.recovery is not None) != (self.operation in ('recoveryStatus','attachReview')):
+            raise ValueError('recovery only belongs to recoveryStatus or attachReview')
+        if (self.reviewKey is not None) != (self.operation == 'attachReview'):
+            raise ValueError('reviewKey only belongs to attachReview')
+        if (self.reviewDecision is not None) != (self.operation == 'finishRecoveryReview'):
+            raise ValueError('reviewDecision only belongs to finishRecoveryReview')
         return self

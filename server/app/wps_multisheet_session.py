@@ -6,8 +6,10 @@ All business setters and view changes use the original STA-held objects.
 from __future__ import annotations
 from dataclasses import dataclass
 import hashlib,json,re,uuid,time,logging
+import threading
 from .wps_native_session import BoundLiteralSession,NativeSessionError,_scalar,_matches,_fingerprint
 from .capabilities import capabilities,capability_int
+from .models import WpsNativeWriteProgress
 logger=logging.getLogger(__name__)
 
 @dataclass
@@ -26,6 +28,9 @@ class MultiSheetLiteralSession(BoundLiteralSession):
     def __init__(self,*args,**kwargs):
         super().__init__(*args,**kwargs)
         self.targets:list[Target]=[]
+        self.verified_actions = 0
+        self.write_in_flight = False
+        self._write_generation = 0
         self.selected=0
         self.navigation_configured=False
 
@@ -57,6 +62,13 @@ class MultiSheetLiteralSession(BoundLiteralSession):
         result=self._result_rows(include_current)
         if include_current:self.verify()
         return result
+
+    def _write_progress(self):
+        return WpsNativeWriteProgress(
+            totalActions=len(self.targets),
+            verifiedActions=self.verified_actions,
+            inFlightActionIndex=self.verified_actions if self.write_in_flight else None,
+        ).model_dump()
 
     def _result_rows(self,include_current):
         # Private read-only batch body. Callers bracket it with live identity
@@ -146,29 +158,81 @@ class MultiSheetLiteralSession(BoundLiteralSession):
         rows=self._receipt()
         aggregate=hashlib.sha256(json.dumps(rows,sort_keys=True,ensure_ascii=False).encode()).hexdigest()
         return {'state':'prepared','beforeValue':self.before[0],'beforeFormula':self.before[1],
-                'snapshotFingerprint':aggregate,'writeCalls':0,'targets':rows}
+                'snapshotFingerprint':aggregate,'writeCalls':0,'targets':rows,'writeProgress':self._write_progress()}
 
     def commit(self):
-        if not self.targets:return super().commit()
-        self.verify()
-        if self.state=='verified':return self.inspect()
-        if self.state!='prepared':raise NativeSessionError('SESSION_NOT_PREPARED')
+        if not self.targets:
+            return super().commit()
+        # The WebSocket owns only the initial generation, and its connection
+        # event also expires the native session. It cannot claim a frozen write.
+        return self._commit_owned_write(0, self.alive)
+
+    def _check_write_generation(self, generation: int) -> None:
+        if threading.get_ident() != self.thread:
+            raise NativeSessionError('SESSION_WRONG_THREAD')
+        if generation != self._write_generation:
+            raise NativeSessionError('SESSION_WRITE_OWNER_CHANGED')
+
+    def _stop_if_owner_left(self, owner_active: threading.Event) -> None:
+        if owner_active.is_set():
+            return
+        if self.state in ('prepared', 'applying', 'resuming') and not self.write_in_flight:
+            self.state = 'frozen'
+        raise NativeSessionError('SESSION_EXPIRED')
+
+    def _verify_write_boundary(self) -> None:
         self._verify_copy()
-        for target in self.targets:
-            if not _matches(self._read_target(target),target.before):raise NativeSessionError('SESSION_BEFORE_CHANGED')
+        for index, target in enumerate(self.targets):
+            if index < self.verified_actions:
+                if target.after is None or not _matches(self._read_target(target), target.after):
+                    raise NativeSessionError('SESSION_RESULT_CHANGED')
+                continue
+            if not _matches(self._read_target(target), target.before):
+                raise NativeSessionError('SESSION_BEFORE_CHANGED')
             if self.workbook.ReadOnly is not False or target.sheet.ProtectContents is not False or target.cell.MergeCells is not False:
                 raise NativeSessionError('SESSION_NOT_WRITABLE')
+
+    def _claim_frozen_write(self, plan_id: str, generation: int, verified_actions: int) -> int:
+        """Internal STA transition, reserved for a separately verified host caller."""
+        self._check_write_generation(generation)
+        self.verify()
+        if (self.state != 'frozen' or self.write_in_flight or self.plan is None
+                or plan_id != self.plan.id or verified_actions != self.verified_actions):
+            raise NativeSessionError('SESSION_WRITE_CHECKPOINT_CHANGED')
+        self._verify_write_boundary()
+        self._write_generation += 1
+        self.state = 'resuming'
+        return self._write_generation
+
+    def _commit_owned_write(self, generation: int, owner_active: threading.Event):
+        self._check_write_generation(generation)
+        self._stop_if_owner_left(owner_active)
+        self.verify()
+        if self.state == 'verified':
+            return self.inspect()
+        if self.state not in ('prepared', 'resuming'):
+            raise NativeSessionError('SESSION_NOT_PREPARED')
+        self._verify_write_boundary()
         self.state='applying'
-        for target in self.targets:
+        while self.verified_actions < len(self.targets):
+            self._stop_if_owner_left(owner_active)
+            target = self.targets[self.verified_actions]
             self.verify()
             if not _matches(self._read_target(target),target.before):raise NativeSessionError('SESSION_BEFORE_CHANGED')
             if self.workbook.ReadOnly is not False or target.sheet.ProtectContents is not False or target.cell.MergeCells is not False:
                 raise NativeSessionError('SESSION_NOT_WRITABLE')
-            self.verify();self.write_calls+=1
+            self.verify()
+            self._stop_if_owner_left(owner_active)
+            self.write_in_flight = True
+            self.write_calls += 1
             target.cell.Value2=target.expected
-            target.after=self._read_target(target)
-            if target.after[2] or target.after[0]!=target.expected or (type(target.after[0]) is bool)!=(type(target.expected) is bool):
+            after = self._read_target(target)
+            if after[2] or after[0]!=target.expected or (type(after[0]) is bool)!=(type(target.expected) is bool):
                 raise NativeSessionError('SESSION_READBACK_FAILED')
+            target.after = after
+            self.verified_actions += 1
+            self.write_in_flight = False
+        self._stop_if_owner_left(owner_active)
         self.state='verified';self._current(self.selected)
         return self.inspect()
 
@@ -177,10 +241,15 @@ class MultiSheetLiteralSession(BoundLiteralSession):
         rows=self._receipt(include_current=True)
         first=rows[0]
         return {'state':self.state,'value':first['value'],'formula':first['formula'],
-                'writeCalls':self.write_calls,'restoreCalls':self.restore_calls,'persistence':'session','targets':rows}
+                'writeCalls':self.write_calls,'restoreCalls':self.restore_calls,'persistence':'session','targets':rows,
+                'writeProgress':self._write_progress()}
 
     def discard(self):
         if not self.targets:return super().discard()
+        return self._discard_owned_write(0)
+
+    def _discard_owned_write(self, generation: int):
+        self._check_write_generation(generation)
         self.verify()
         if self.state=='restored':return self.inspect()
         if self.state!='verified':raise NativeSessionError('SESSION_UNDO_CONFLICT')
