@@ -798,7 +798,7 @@ const text = (view: ReturnType<typeof render>) => view.container.textContent ?? 
 async function clickRunOnExcel(view: ReturnType<typeof render>) {
   const button = await waitFor(() => {
     const found = [...view.container.querySelectorAll("button")].find(
-      (candidate) => candidate.textContent === "确认全部变更"
+      (candidate) => candidate.textContent === "确认全部变更" || candidate.textContent === "确认变更"
     ) as HTMLButtonElement | undefined;
     if (!found) throw new Error("结果审阅的确认按钮尚未出现");
     return found;

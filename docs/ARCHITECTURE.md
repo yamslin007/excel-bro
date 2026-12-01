@@ -1,4 +1,172 @@
+- **前提矛盾三层语义质疑与全空数值防盲结（`agent_runtime.py` + `intent.py` + `task_bridge.py` + `agent_tools.py` + `claude_sdk_agent.py` + `dataTools.ts` + `localResultLayout.ts` + `LocalResultCard.tsx`）**：针对用户提问前提与当前工作表结构冲突（如在表头为 `["会员编号", "会员", "等级"]` 的表上询问「B列的总金额是多少」）构建三道防线：① 意图与决策提示词明确核对 `usedRange` 列位置对应的真实表头语义，遇到对姓名/编号/等级等非数值列做金额/均值等统计（或目标字段明显位于其他工作表）时主动返回 `clarification` 发出质疑并给出 `editScope` 切表或确认原列的对称选项；② 本机桥与 `project_query_receipt` 在查询结果全为 `null`/空串时向模型投影纯结构布尔标记 `structure.allNull = true`（零单元格原文外发），阻止规划 Agent 将非数值列的空聚合结果当作有效数值静默收尾；③ 本地聚合执行器（双端共用 `executeQueryTableData`）对有效数值数为 `0` 的数值指标写入显式告警，`LocalResultCard` 对全空标量结果自动切换为无「复制数值」按钮、平铺展示告警与原因的 `empty` 态，杜绝空白大字号数值框。
+
+## 2026-12-01 全链路执行提速：分类阶段直连快通道、终结工具零等待截断与双端冗余读表精简（Excel / WPS）
+
+在不放宽授权工作表边界、原始数据行零外发、白名单 `AnalysisPlan` 校验及回读审阅契约的前提下，针对单轮请求因多重 CLI 子进程冷启动、前置分类开启深度思考（CoT）及终结工具后无效确认轮叠加导致的 30~40s 延迟进行端到端收敛：
+
+- **无工具单轮分类直连快通道与自适应关思考（`server/app/llm/http_pool.py` + `server/app/llm/fast_routing.py` + `claude_sdk_agent.py` + `intent.py` + `config/capabilities.json` `fastRouting`）**：`check_sdk_message_understanding`（`/api/intent/message`）与 `check_sdk_intent`（`/api/intent`）在生产环境不再每次拉起临时 `uvicorn` 回环服务与 `claude.exe` 子进程，改为复用事件循环级 `httpx.AsyncClient` 常驻连接池（Keep-Alive 复用 TCP/TLS 握手）直连所选模型协议（兼容 `openai_compatible` 流式/JSON 与 `claude_agent_sdk` Messages 协议）；前置纯分类请求自动附带模型族轻量非思考提示（如 DeepSeek/Kimi/GLM/Doubao 的 `thinking: {"type": "disabled"}`、Qwen 的 `enable_thinking: false`、GPT-5/o 系列的 `reasoning_effort: "low"`，以及 Anthropic 默认省略 `adaptive thinking`），遇到严格网关返回 HTTP 400 不支持参数时自动剥离重试并写入进程级能力记忆；同时针对非思考模式下模型易输出的整列简写（如 `会员表!B:B`）与可选字段 `null` 占位，按已授权表 `usedRange` 起止行号做确定性矩形收敛（未选表保留 `sheets` 触发 `sourceAuthorization`），在校验重试时附带具体字段错误原因，并修正 Excel 前端意图失败分支误将过程卡标为「已完成」的问题；为 `run_sdk_plan` 注入 `CLAUDE_AGENT_SDK_SKIP_VERSION_CHECK=1` 省去每次规划前的重复 `claude.exe -v` 探测进程。
+- **规划阶段终结工具零等待截断（`claude_sdk_agent.py` + `openai_sdk_transport.py`）**：`run_sdk_plan` 内任意受控终结工具（`submit_local_result`、`submit_result_plan`、`submit_plan`、`plan_range_edit`、`plan_literal_edits`、`plan_delete_other_worksheets`、`map_column_values`、`submit_clarification`、`submit_answer`）通过本端校验并落盘 `terminal` 后立即置位 `terminal_done`；`openai_sdk_transport` 收到 SDK 子进程随后的收尾请求时不再访问上游大模型，直接以亚毫秒级合成合法 `end_turn` SSE 让 SDK 正常结清退出（原生 Anthropic 通道同样在收到工具结果消息后即刻收口），并在子进程因流错误回退非流式请求时保留原始流错误码（如 `MODEL_OUTPUT_LIMIT`）。
+- **双端前置冗余读表与过渡步骤收敛（`apps/excel-addin/src/App.tsx` + `apps/wps-addin/src/wpsReadonlyAgent.ts`）**：Excel 同轮 SDK 规划（`planningReadPolicy === "none"` 且非澄清跨轮恢复）直接复用本轮刚捕获的结构快照，不再重复调用读取 200 行数据的 `captureWorkbook` 后再剥离丢弃，同时将本机桥的 `captureSelectionContext` 与 `captureWorkbookSourceFingerprint` 改为并行采集，并在 SDK 规划路径跳过非本地执行的旧版过渡步骤；WPS 流式规划在收到首条 `planning.model` 事件时立即收口本地 `answer` 交接行，消除双行并发旋转。
+
+## 2026-12-01 双端「暂停 + 取消 + 重试」双轨闭环与双层执行思考透明化（Excel / WPS）
+
+在不改变白名单 `AnalysisPlan` 校验、先执行一次再回读审阅、已验证恢复点撤销、写入/回读期不可中断保护及 SQLite 检查点账本零 CoT 边界的前提下，统一补齐运行期「暂停 vs 取消」主权与执行阶段思维过程可见性：
+
+- **运行中/已暂停双轨出口与一键重试（`TaskProgressTimeline` + `PrePlanningPauseCard` + `App.tsx` / `WpsAgentPanel.tsx`）**：尚未进入工作表写入/回读阶段时，右下角主按钮 `■` 与过程卡「暂停」保留原任务与断点继续能力（进入已暂停态后卡片与底栏同时提供琥珀色「取消 / 取消任务」与绿色「继续分析 / ▶」双出口，剔除无后台任务时的底层技术黑话与亚秒级计时噪音）；过程卡并列提供暖红「取消」按钮，运行中或已暂停态点击取消即刻中止本端流并通知服务端停止在途任务（8 秒未确认时诚实展示 `unconfirmed`），过程卡自动收拢为单行 `▸ 已取消 · Xs` 并附一键「重试」（按当前所选模型与实时授权范围重发且不重复追加用户气泡），输入框立即恢复正常 `↑` 发送态且不残留「待处理」条。
+- **第一层结构化依据直出（`@excel-bro/core/processStepView.ts` + `TaskProgressTimeline` + `claude_sdk_agent.py` + `wpsActivityLog.ts`）**：消除运行期隐藏当前步业务说明与弱化折叠 `依据` 的盲区；正在运行的活跃步骤默认直出业务说明（`note`）、目标表与区域（`target`）、调用的白名单工具（`toolName`）及判断依据（`trace`），步骤完成后自动收拢，失败/告警步骤始终保持展开。
+- **第二层 4~5 行实时思考流微视窗与账本脱敏（`server/app/thinking_stream.py` + `openai_sdk_transport.py` + `claude_sdk_agent.py` + `excel_agent.py` + `@excel-bro/core/thinkingStreamArtifact.ts` + `ThinkingStreamBlock`）**：新增受 `config/capabilities.json`（`thinkingStream`）约束的 `TaskProgressEvent.thinking`（同步 `models.py` 与 `contracts.ts`），实时聚合推理模型的 `reasoning_content / thinking` 及工具调用前的自然语言推理简述（自动拦截 `{` / `[` / 代码块开头的结构化 JSON 终局载荷）；服务端 `main._withhold_python_code` 在写入 SQLite 事件账本前剥离 `delta` / `text` 并置 `textRetained = false`，确保思考流不进入持久化检查点、不冒充本地工具核实事实；双端在当前活跃步骤下实时展示限高约 5 行、自动滚向最新行的「💭 正在思考…」微视窗，步骤推进或本轮完成后自动收拢为 `💭 思考过程 (N字)` 芯片并在完成态顶栏保留一键抽屉。
+
+## 2026-12-01 写入回执单信封收拢、具体动作标题与免责黑话去噪（Excel / WPS）
+
+在不改变白名单 `AnalysisPlan` 校验、先执行一次再回读审阅、已验证恢复点撤销及所有真实异常/恢复限制 L0 显式告警边界的前提下，统一消除双端写入与确认链路中的多卡碎片化、重复复读与工程黑话：
+
+- **泛化标题转具体动作描述与零复读（`server/app/plan_tools.py` + `@excel-bro/core/executionReceiptView.ts`）**：`plan_range_edit` 与 `plan_literal_edits` 直接按目标表、区域与写入值/公式生成可读动作标题（如 `向「汇总表」B1 写入 222`、`清空「明细表」A2:C10`），并在共享层 `formatReadablePlanTitle` / `shouldSuppressDuplicatePlanText` 统一转译历史泛化标题、拦截外层消息与卡片内副标题的同文复读。
+- **一问一卡收拢、结论置顶与黄/绿语义双按钮（`mergeTurnActivityLogs` + `ExecutionResultCard` + `ResultReviewBar` + `conversation.css`）**：展示层通过 `mergeTurnActivityLogs` 将自动执行计划的规划耗时/步骤与宿主写入回读合入单张主回执卡（不篡改底层持久消息与执行账本 `operationId`）；回执卡将具体动作标题置顶、落盘与会话状态沉入底部操作栏，采用琥珀黄「↶ 撤销本次执行」与品牌绿「保存为工具」双按钮区分回退与沉淀语义；底部审阅栏直出单行具体动作摘要并按单动作/多动作自适应展示「放弃变更 / 确认变更」与「放弃全部变更 / 确认全部变更」；消息流间距收紧至 10px 紧凑节奏并将复制按钮收入卡片右上角悬停显现。
+- **全流程实时读秒（`TaskProgressTimeline`）**：消除单步运行态（`lightweight`）隐藏顶栏秒表的盲区，从请求发起 `0.1s` 起以 `200ms` 步进实时展示总用时与每一步独立读秒/定格耗时。
+- **正常态免责黑话折叠、真实限制 L0 显式（`buildExecutionReceiptProse`）**：移除无信息量的「原始工作表没有被删除或清空。」；常规成功态下的撤销数据计数、断点登记与未生成副本说明收折进 `▸ 变更明细` 审计尾注，而 `recoveryLimitation`（如不支持跨重启续跑）、执行后状态未完整核对或恢复点阻塞等真实风险仍 100% 在 L0 显式提示。
+
+## 2026-12-01 「跟随当前」同簿无感切表、本会话授权记忆与选表「确认」自愈（Excel / WPS）
+
+保持用户勾选授权边界、跨文件强拦截、在途任务/待澄清/待审阅原目标身份锁定与固定多表（`manual`）外部删表保护不放宽的前提下，统一修复双端日常切表打扰与选表面板确认死锁：
+
+- **「跟随当前（`auto`）」名副其实（`@excel-bro/core/authorizedTarget.ts` + `useAuthorizedTarget` + `App.tsx` / `WpsProbePanel.tsx`）**：新增 `checkAuthorizedWorkbookFile` 与 `canSeamlessSheetTransition`。当已提交口径为 `auto` 且工作簿身份严格核实为 `same_file`、目标活动表真实存在于当前目录时，同一工作簿内切换工作表标签自动同步基线与范围触发器（`当前表 XXX`），不清空同工作簿撤销栈或退役历史消息，也不再弹出 `TargetScopeNotice`（「工作表范围发生变化」）；`manual` 固定多表模式仍严格锁死已勾选集合（外部删表/重排在发送时照常拦截），跨工作簿文件切换（`file_changed`）照常即时提醒。
+- **看表不弹窗与本会话同簿授权记忆（`useAuthorizedTarget`）**：空闲浏览工作表期间，后台焦点/轮询检查（`suppressBackgroundScopeNotice`）不再主动弹出同簿工作表范围变化警告条（仅跨文件切换即时提醒，异常范围在真正发送请求时拦截）；同时 `sessionConsentedKeys` 记忆本会话同一已核实工作簿内已获用户确认过的证据键及 `auto` 同簿同意，在弱证据宿主（如未带稳定 `CodeName` 的 WPS）上来回切换已授权表不再二次询问，换工作簿文件或清空撤销时立即作废。
+- **消除选表面板「1 张不可用 / 确认假死」死锁（`App.tsx` + `officeAuthorizedTarget.ts` + `WpsProbePanel.tsx`）**：修复 Excel 首次 `scan()` 未初始化 `scopePickerFile.current` 导致直接进入选表面板时命中 `identity_unverified`（`已选 1 张表 · 1 张不可用`）且重开面板因 `immediateScope.isPending()` 跳过重读的死锁，并将工作簿模式选表入口统一收口至 `openScopePicker()`；双端在 `canCommit === false` 时点击「确认」均主动触发实时目录重读与 `admission.retry()`，暂态核验异常可一键自愈提交并关闭弹窗。
+
+## 2026-11-30 高对比单层瓷白画布、动态环节流与「补充 / 停止」主权体系（Excel / WPS）
+
+围绕「单信封流式画布 · 答案优先 · 全程可控」重构 Excel 与 WPS 任务窗格，保持 `resultRef` 本机取值零泄露、白名单执行后回读审阅、已验证恢复点撤销及所有异常/告警零折叠边界：
+
+- **壁纸高对比瓷白单卡片（`appearance.css` + `styles.css`）**：壁纸模式下统一使用 `96%` 不透明瓷白底板（深色模式为高不透明深曜石底）与实色深墨字（正文 `#0f172a`、次级 `#334155`，对比度 ≥ `9.7:1`），消除 `.has-execution-result` 与内部 `.local-result-card` / `.activity-log-card` 的双层白框套娃。
+- **仿 Antigravity 双层动态里程碑流与四阶段 Python 代码微视窗（`@excel-bro/core/processPanel.ts`、`processStepView.ts`、`pythonCodeArtifact.ts` + `TaskProgressTimeline` + `PythonCodeBlock`）**：运行中（`live === true`）按任务复杂度自动分级——单步初始阶段采用无外框旋转微环 + 流光焦点字（`lightweight`），进入多步或含 Python 沙箱分析时切换为单行清爽的 `✓ / ◌` 步骤清单 + 底部 `✦` 流光实时焦点栏（剥离每步序号、毫秒数、套话副标题与内部术语）；当某一步携带 `PythonCodeArtifact` 时，运行期直接在该步骤下内联展开 6 行深色等宽微视窗（`generating / generated / validating / running`，不伪造打字动画、不提供绕过白名单计划的执行按钮），进入后续写表步骤时自动收折为 `</> N 行 · 查看代码` 芯片，正常完结收拢为单行足迹后更在顶栏直接保留 `</> Python 代码` 一键只读抽屉；失败/中断/取消/告警仍强制保持展开定位现场。
+- **查询结果四态自适应（`@excel-bro/core/localResultLayout.ts` + `LocalResultCard`）**：`0 行` 空结果直接平铺展示模型说明正文（不画空表头、不展示无用复制按钮、不折叠原因）；`1×1` 走大字号等宽标量主指标态（去重泛化抬头、一键复制纯数值）；`1×2..4` 走横向指标组；`M×N` 走无竖线细横线表（一键复制 TSV）。`incomplete`、`truncation` 与 `warnings` 始终保持 L0 显式露出。
+- **编号澄清决策台与运行中「补充 / 停止」双端同源（`@excel-bro/core/queuedSupplement.ts`、`composerPrimaryAction.ts` + `QueuedSupplementBar` + `ComposerPrimaryButton`）**：澄清选项采用紧凑编号行、简短原因直给与完成后单行留痕；运行中输入文字时主按钮切换为不打断当前任务的 **`补充 ↵`**（收进顶栏 `待补充` 胶囊，支持 `编辑`、`↑` 键取回与分号合并，并在旁并列保留独立 `■` 停止按钮及 `Esc` 快捷键）。前序只读正常完成且会话/授权目标未变时自动出列接力；遇写入待审阅、澄清、停止或工作簿/范围变化时安全挂起保留，绝不跳过写入审阅或跨范围盲发。
+
+## 2026-11-30 显式区域意图保留与确定性格数核对
+
+Excel 与 WPS 共用的服务端意图识别入口（`server/app/intent.py` 的 `INTENT_SYSTEM_PROMPT` 与 `_parse_model_response`）此前允许意图模型自由改写 `confirmedPrompt`；在 3 行测试表上用户发送「请计算当前表 B2:B3 的合计」时，意图模型误将整表 `rowCount=3` 当作 `B2:B3` 的格数并写入「把这 3 个单元格作为无表头数据」，下游规划收到自相矛盾的 `PlanRequest.prompt` 后转入澄清。现已在 `server/app/models.py` 抽取出镜像前端 `queryRange.ts` 的确定性矩形解析 `parse_query_range_rect` / `extract_explicit_query_ranges`，并在 `server/app/intent.py` 的 `_reconcile_explicit_range_intent` 统一约束双端意图结果：用户给出明确地址且动作自洽时，`confirmedPrompt` 原样保留用户指令、不注入未请求的格数或表头假设，同时校验 `query_table.arguments.range` 与明确区域几何一致；省略式追问若由模型补全了未请求的格数或表头假设，则剥离未请求的表头假设并用确定性解析格数校正；若用户原话自身写出了与明确区域几何矛盾的单元格数量，则保留或返回 `clarification`。
+
+## 2026-11-30 Windows 安装版 SDK 无控制台后台启动与 Excel 空窗格 `Saved` 基线
+
+Windows 冻结后端 `ExcelBro.exe` 以 GUI 子系统（`--noconsole`）运行，自身无附加控制台；若直接由 `claude_agent_sdk` 调用 `anyio.open_process` 拉起控制台子系统可执行文件 `claude.exe`，Windows 会为每次 CLI 版本探测（`_check_claude_version`）和正式查询（`connect`）新建可见控制台黑窗。`server/app/claude_sdk_agent.py` 的 `ensure_windows_hidden_sdk_subprocesses()`（并在 `packaging/runtime.py` 启动与冻结自检入口提前挂载）在 Windows 上包装 `subprocess_cli.anyio`，为 `open_process` 与 `run_process` 统一并入 `subprocess.CREATE_NO_WINDOW`，同时将未显式指定的 `stderr=None` 收敛为 `subprocess.DEVNULL`，避免无控制台父进程句柄继承异常或泄露原始 CLI 标准错误，完整保留 stdin/stdout 流式通信、超时、取消（`stop_event`）与错误映射。
+
+同机 Windows Excel 空窗格对照实测（`outputs/windows-rc-20261129/diag/empty-pane-control-result.json`）证实：即使将任务窗格替换为 197 字节零脚本、零 `Office.js` 的纯静态 HTML，从功能区首次点「打开 Excel Bro」时宿主在发出 `GET /index.html` 前约 2 秒即将 `Workbook.Saved` 由 `True` 置为 `False`，单元格与磁盘文件哈希不变。因此 Windows 安装版只读冒烟以「窗格已展开、请求尚未发送」作为查询基线，同时记录打开工作簿、发送前、查询结束三点 `Saved`；查询期间若出现 `True → False` 或观察到任何业务写入（含数值相同回写），均判为失败，且不调用 `Save()` 或改写 `Workbook.Saved`。
+
+## 2026-11-29 单窗格关闭（`×`）后从功能区重开接回待审阅
+
+原工作簿保持打开时，用户点普通任务窗格右上角 `×` 再从功能区打开 Excel Bro，Excel 与 WPS 均沿原工作簿、原执行身份与原写前恢复点接回待审阅，不新增执行前确认、不重放写入：
+
+- **Excel**：`manifest.xml` 声明 `SharedRuntime 1.1`（长生命周期运行时），点 `×` 隐藏窗格再从功能区打开时直接复用原页面内存中的 `ResultReview`（0 次写入）；即使宿主销毁 WebView 重新挂载 `<App />`，挂载发现仍通过正式账本与本机写前画布走 `adoptCompleted` 接回同一 `operationId / taskId / planId / undoSnapshot`（0 次写入）。
+- **WPS**：若宿主仅隐藏任务窗格（`GetTaskPane` 复用原窗格），原页面与原生会话保持连接（修复了 `WpsAgentPanel` 在 `executing` 标记阶段清空 `pendingPlan` 时提前触发 `recoverNativeReview` 的同页竞态）；若宿主在点 `×` 时销毁任务窗格及 `sessionStorage`、由功能区 `CreateTaskPane` 新建页面，`ribbon.ts` 为该官方窗格签发一次性启动令牌 `ebPane`（页面启动即转入该窗格私有 `sessionStorage` 并从地址栏剥离），`recoverNativeReview` 仅在同时满足顶层 `#/taskpane`、非 `focus.html / poc-dialog.html`、`GetTaskPane(TASK_PANE_STORAGE_KEY).Visible === true` 且私有令牌匹配 `TASK_PANE_OWNER_TOKEN_KEY` 时，才从 `Application.PluginStorage` 读取该工作簿的短期审阅凭据。同一加载项的功能区后台隐藏页（`index.html` 无 hash）、`focus.html`、`poc-dialog.html`、诊断路由及未获最新启动令牌的其他 `#/taskpane` 页面均无法经恢复入口取得或消耗该凭据；原窗格未断开期间后端同时拒绝一切 `attachReview`（注：`PluginStorage` 本身属于同加载项共享宿主内存，能确定性隔离上述加载项页面，但并非跨同源任意脚本注入的内核边界；工作簿/窗口身份、授权范围、300 秒不延期及单次消费仍由后端 STA 强制执行）。
+- **保留与原生卡开关优先级**：`EXCEL_BRO_WPS_RETAIN_FROZEN=0` 具有最高优先级——即使同时设置 `EXCEL_BRO_WPS_RECOVERY_CARD=1`（如日常运行配置），只要显式设 `EXCEL_BRO_WPS_RETAIN_FROZEN=0`，保留账本与原生续写卡一并关闭；未设为 `'0'` 时默认开启保留，原生续写卡仍仅在 `EXCEL_BRO_WPS_RECOVERY_CARD=1` 时加载。
+
+## WPS 冻结任务的工作表撤权
+
+普通范围选择器提交选表或切换到工作目录时，对同一本簿仍可续写的原生任务发送 `withdrawRecovery`。原执行线程比较首次授权的每个工作表序号和名称与当前选择。保留全部原表时原授权继续有效，新增表不会加入原任务。撤下一张表时线程停止这笔任务，保留已回读的进度并返回 `scope_withdrawn`。面板收到回执后才提交新选择。若原生点击已先完成，已完成的写入继续沿用原审阅流程。
+
+准备回执随原执行发给面板一份仅可撤权的凭据，按工作簿摘要保存，限定到该次执行。状态查询仍然只读，审阅凭据仍限原标签页。重复撤权、同簿上的新任务、撤权后重新勾表均不能让旧执行再次写入。收到停止回执的面板保留进度供查看，并允许新授权任务开始。
+
+## Excel 固定值写入的审阅接回
+
+2026-11-27 接入日常。Excel 普通面板可为可信固定值编译器产生、无法安全断点续写的计划登记 `reviewOnly`。登记要求稳定的原簿身份、授权表和逐动作的写前目标证据，首次写入仍由原执行者按白名单执行并回读。后端逐项核对动作序号、工作表身份、格址、原内容和写后指纹，只有完成回执与原执行、原计划、原恢复点匹配时才交付可处置的待审阅结果。
+
+刷新后沿工作簿发现原审阅，确认仅记录决定，放弃使用该次写前恢复点。重复登记、在途补记、重载或迟到请求均不能换取新的写入权。未完成的仅审阅任务不会进入断点续跑列表；完成材料不匹配时，面板提示核对原表，账本清除无法核实的撤销材料。
+
+## 同名不同路径工作簿的恢复
+
+Excel 的候选和恢复选择按完整工作簿身份生效。面板在接收认领回执后立即复核当前簿，身份变化时释放原执行的租约。审阅归属随控制器成功接入而更新。确认或放弃把原工作簿身份随决定交给现有账本接口。
+
+WPS 普通窗格按完整路径筛选账本恢复入口。原生恢复的公开查询指针按路径摘要保存，内容仍限执行 ID、路径摘要、时间和可选撤权标记。原始顶层窗格的审阅凭据按同一摘要保存在私有会话中。旧单条记录仅在匹配原路径时可读。原生审阅回执在安装到面板前重核当前簿，写入权限仍由原生工作簿和窗口绑定约束。同名两簿组件与后台回归见 [Excel 记录](../outputs/sdk-a1-excel-same-name-20261128/RESULT.md) 和 [WPS 记录](../outputs/sdk-a1-wps-same-name-20261128/RESULT.md)。
+
+## 2026-11-27 冻结任务要对面板说实话：有没有续写入口由服务端回答
+
+「保留冻结任务」与「画原生卡」拆成两件事：`retain_frozen` 是能力开关，`_retained` 是断页那一刻**记下的一次决定**（2/3 冻结时 `_initial_commit` 为真、异常退栈后又被清掉，重算会误判为不保留），保留期沿用卡的 `recoveryCardSeconds`，`_verify_frozen_recovery` 有卡没卡都走同一份核验（原簿、原窗口、已授权工作表写边界）。没有卡就没有「点一下就续写」的入口，这是**有意**的：续写仍只有 `_poll_recovery` 一条路，不制造第二个触发器。
+
+问题出在**面板照旧说卡**：默认不画卡时，普通窗格的「上次任务」通知还在叫用户去点「继续上次任务」，那是把人指向一张不存在的卡。现在 `recoveryStatus` 明确回一个 `resumeEntryAvailable`（唯一出处 `StaSessionWorker._resume_entry_available`，形状判据与开卡共用 `_frozen_checkpoint_ready`，不另写第二份）：没开卡、已续写过、已过期、会话已停都是 `false`；查不到保留条目时也回 `false`。入口一失效（`_mark_unavailable`）必须**同时**收回这个字段，否则同一份状态里会同时写着「不可用」和「还有入口」。面板只在它 `=== true` 时才给「去点卡」的指引，否则只报已核实的进度（`writeProgress` 的 `verifiedActions/totalActions`，数字取自该任务）和现在能做的事。
+
+宿主侧的另一半结论（2026-11-27 实测，见 [点击来源与窗格身份](../outputs/wps-a1-click-source-20261127/RESULT.md)）：**没有任何一份受信端可独立核验的证据能把一次点击对应到某个窗格**。`Application.Hwnd` / `ActiveWindow.Hwnd` 对 A、B 完全相同；`GetTaskPane(1)` 在两页返回同一对象，`Application.TaskPanes` 为空；`window.external` 只剩 IE 残留；唯一按窗格不同的是 `Application.ThisBrowser.Url`，但可被 `history.replaceState` 改写、适配器读不到、且 `w=` 是适配器自己写进 URL 的。缺的是受信接收端一侧的**首次可信绑定**：接收端预先持有原簿/原窗口和自己创建的 A、B，宿主在回调里交付发送窗格与当前文档代次（或经定向调用交付接收端可复核、C 不能自填的文档绑定回执），并且导航/关闭让旧文档证明失效。**不要求页面读到自己的宿主 ID** —— 页面自报的身份不是必要条件，前提只有一个：受信端能独立核实发送者并映射到自己持有的窗格、当前页面代次和原文档窗口。原生回调的对象参数（NativeX `PFN_ONJSCALL` 的 `IWPSJSObject*`）与 `GetIdentify()` 已静态排除：前者是被调用的扩展对象、后者是实现类型的函数地址，都不是发送窗格（见 [受信接收端来源契约核对](../outputs/wps-a1-receiver-contract-20261127/RESULT.md)）。11/27 用户决定将普通双窗格直接接手移出本版，此处保留来源研究结论。本版 WPS 由原打开簿的一张原生卡触发续写，普通面板接回同一任务的待审阅。v4 已在隔离实机通过，日常启动器已启用经摘要核验的 v4 组件。首次显示审阅的回执保留原审阅凭据与截止时间，确认或放弃才结清。日常入口的验收进展见[主线计划](SDK_MAINLINE_PLAN_2026-10-19.md)。**实现现状**：隔离账本夹具的 `intent` 仍从 HTTP 正文读取 `client`（[实现](../outputs/wps-a1-pane-ledger-20261127/run.py#L351)）；接收端缺少该字段与普通窗格的独立可信绑定，因此此字段不能作为产品认领/续写的授权依据。前述冻结保留与续写提示的验证属于组件回归（真实组件/服务端 + 替身宿主/卡）；窗格来源另有同版 ET 的只读实测，NativeX 则是原厂静态源码核对，三类证据不互代。普通双窗格原执行线程续写仍**未做**真机验收。
+
+## 2026-11-26 暂停来源失效的账本终态（隔离候选）
+
+后续普通窗格单点实机已补齐：两端首读暂停、界面改源、一次继续、正式查询 failed/SOURCE_CHANGED、原窗格重载及目标保持写前值。WPS 状态归一化须保留合法检查点摘要；该层缺失曾让实际通知无法发出，已有反例与修复回归。WPS 本轮通过同一宿主窗格的公开 Navigate 重载，未将快捷键无响应或仅隐藏再显示当作重载；日常入口保持原样。原始证据位于 `outputs/sdk-a1-source-terminal-20261126/desktop/RESULT.md`。
+
+普通 Excel/WPS 窗格用既有宿主读取器核实来源变化后，通过 `POST /api/turn/source-invalidated` 提交负向通知。该路由不执行模型、认领或工作簿写入。服务端校验宿主入口、原任务、工作簿身份、授权表、检查点摘要与原来源指纹，再以事务比较任务版本和完整检查点，仅将对应 `waiting_user` 变为 `failed / SOURCE_CHANGED`。摘要只标识检查点，不是写入凭据；不能用它扩大来源或目标授权。
+
+同一通知重试返回相同终态，不增加版本；任务已继续、换检查点、完成或取消时，迟到通知不能覆盖。已有写入执行的任务不由此路由作废。来源读取失败、未变化或通知回执未知均不宣称失效，暂停保持可重试。两端刷新只查询真实任务状态，已确认来源失效显示「来源数据已变化，本次任务已停止。」，不自动继续；WPS 不再将该状态摘要为「已接续」。本批仅在隔离候选验证，日常部署另行安排，A1 不整体放行、A2 不启用。
+
+## 首次保存与写入后的审阅
+
+2026-11-26，WPS 同一打开簿内的原生单格计算写入核对本机易失登记中的正式编译凭据。凭据绑定任务、仍有效的新结果引用、来源区域和指纹、目标地址和值，并沿用原生连接持有的工作簿与工作表对象。准备成功后到首次提交前再次核对引用和来源，失败时零业务写入。凭据随结果过期或授权失效而释放。该路径仍限单格、单一连续来源区域及来源表与目标表分开，跨重开恢复保持关闭。普通 WPS 窗格已用两份独立合成簿验证过期重算后确认及放弃，确认轮双视图退出回同一审阅。[实机与计数口径](../outputs/wps-calculated-final-20261126/RESULT.md)
+
+Excel 普通面板按照本次授权、工作簿身份和可验证恢复点执行白名单计划，回读后提供双视图、放弃及确认。计划卡只展示计划和执行状态，执行后的审阅控制器负责创建和停放对比窗口。新建文件未首次保存且没有可核实身份时，原卡记录写入停止。之后保存文件不会激活这份计划。已经有文件身份的工作簿可以保留未保存编辑并走下方的快照流程。WPS 普通写入沿用本地 `.xlsx` 身份及现有恢复保护。
+
+Excel 与 WPS 统一执行后审阅。已删除普通面板的执行方式选择、计划投影副本与确认后写回实现。需要比较时，从同一次执行的写前快照生成副本。已有对比副本仍按宿主身份和内容证据读取、停放及关闭。文件夹批量任务沿用其独立的确认流程。
+
+只查询或仅预览使用 `read_only` 规划目标。只读轮次收到写入计划时只展示说明，前端不会触发执行，服务端也在交付规划结果时收窄。
+
+## 2026-11-25 组件成员也有单一出口：旧组件说「版本过旧」，不说「通信失败」
+
+组件调用早就有唯一出口 `_call_component`：它把组件抛出的 HRESULT 翻成前端认识的码，翻不出来的一律 `STRIP_COMPONENT_UNAVAILABLE`。但 `ConfigureSheets` 这类**新成员**是在「取属性」这一步抛的，抛在 `_call_component` 之外：旧组件上没有这个成员，`getattr` 自己就抛 `AttributeError` / COM `DISP_E_MEMBERNOTFOUND`(-2147352573) / `DISP_E_UNKNOWNNAME`(-2147352570)，一路冒到 API 层变成 HTTP 500。面板对所有 4xx-5xx 只有一句话——「无法与本机对比栏服务完成通信」，真因（这台机器上还是旧组件）在界面上完全看不出来，只能翻日志猜。
+
+判据现在是 `_review_strip_member(component, name)`：成员访问、`AttributeError`、两个 COM 缺成员码、以及「成员在但不可调用」全部收敛成 `STRIP_COMPONENT_OUTDATED`，detail 里带 `{stage:'member', member, required}`，`required` 读 `_COMPONENT_MEMBER_VERSION`（`ConfigureSheets → 1.0.0.4`）——报错必须能说出「升到哪一版」，否则用户只能去翻文档。**其它失败照原样抛**：一次临时的 RPC 故障不能被说成「组件过旧」，那会把人骗去重装。前端 `compactReviewPane.ts` 的 `componentReasons` 把它翻成「本机对比栏组件版本过旧，不支持在条上切换工作表。请升级对比栏组件后重开 Excel。」，与 `windowShapeReasons` 同一处出口。
+
+## 2026-11-25 升级组件是一行命令，且拒绝「同版本换行为」
+
+`csc` 输出不是字节确定的（MVID、时间戳），所以「登记的 DLL 是不是这份源码建的」**不能**用哈希回答，只能用**源码指纹**。`native/review-strip/upgrade.ps1 -Version 1.0.0.4 [-SkipBuild][-PlanOnly]` 的判据链：源码 `AssemblyVersion` 必须等于参数 → `build.ps1` → 校验构建产物版本 → 从注册表读当前 CodeBase 作为上一版 → 若**已登记同一版**则比对 `…\Native\ReviewStrip\<ver>\source.sha256`：一致就说「已登记」什么都不做，不一致就**抛错要求升版本号**（重建的二进制永不覆盖已登记的那份，因为宿主可能已经加载了它），指纹缺失（手工暂存的老组件）则只补记基线、不说谎。真要升级时它先把 DLL 暂存到 `…\Native\ReviewStrip\<ver>\`（绝不原地覆盖宿主已打开的文件）、要求 Excel / WPS 表格未运行、调 `register.ps1 -UpgradeFromAssemblyPath -ExpectedSha256`，最后回读 4 个类的 `Assembly` 与 `CodeBase`。
+
+这条脚本存在的理由是一次真实事故：反复重建都写同一版本号，`CodeBase` 指向的 DLL 换了内容而版本号没变，于是「组件已升级」和「代码还是旧的」在外部完全无法区分。
+
+
+
+`ExcelReviewStrip.command()` 的注释与组件 `VerifyPair.Identity()`（`ActiveSheet.Parent.FullName + Name`）都只认工作簿，但中间那层 `WindowsExcelWindows.review_strip` 比的是整份 `_window_metadata`，里面含活动工作表哈希。进入对比本身会激活两侧工作表，于是第一次状态轮询就把整条会话判成 `STRIP_OWNER_CHANGED`：条刚挂上就消失、面板被拉回来。判据现在收敛到 `same_window_owner`（句柄 + 工作簿 + 有无路径 + 副本登记号），挂条那一刻仍要求严格相等。
+
+多表任务的「对比哪张表」也不再只活在面板里：条会显示表名下拉与 `i / n`，用户点选只产生 `navigate:<index>` 这一条**信号**，服务端把它翻成 `requestedSheet` 交回仍持有已核实视图的前端，由它走完整那条 `select_copy_sheet`（重算并复核两侧视口）再 `/configure` 回执。条不自己切表——组件只会画条，切表要两侧同时换并逐项复核。清单用 `"<len>:<name>"` 连写而不是 SafeArray，两端各有用例钉同一个字符串。
+
+## 2026-11-25 未保存双视图读取整块显示格式
+
+未保存的工作簿里，磁盘上没有可核对的格式。原实现只对「单表单格字面值写入、无合并、无公式、默认自动行高」开放实时格式读取，其余一律退回仅内容口径，于是用户刚改的表头底色、字色和行高在左侧副本里全没了 —— 用户看到的是「格式不统一」，而原表其实一直是那样。
+
+现在实时格式读取按整块进行：`Range.Interior.Pattern` 对同质区域给出真实值、对混合区域返回 Null，因此用二分把画布切成同质块（`server/app/excel_live_review_format.py`），只有混合块才继续往下切。真机测量：40×6 画布 43 ms / 33 次宿主调用，1024 格 102 ms；同一画布的逐格读取是 3 ms/格（1024 格 26 秒），不可用作写前步骤。二分本身有调用预算（`maxLivePatternReads`），每格都不同的表会在预算处如实拒绝并退回仅内容口径。
+
+判据：填充是「无填充」还是「纯白填充」只能由 `Interior.Pattern` 分开（两者报出来的颜色都是白），所以读取器只问 Pattern，颜色一律取自前端自己那次画布捕获。填充之外的字号、字色、边框和对齐本来就在 Office.js 捕获里，不从这里出第二份。合并单元格和公式不再需要排除 —— 块级回答与两者无关；而 SpreadsheetML（`Value(11)`）虽然一次调用、19 ms，但矩形里只要有合并就会重复并丢行，不能当证人。
+
+降级口径逐项写明：填充证明不了时，字色一起回默认（否则白字压白底＝文字消失），行高、边框和对齐是刚读回来并复核过的，照旧保留。文案因此只说「填充与字色未能核实」。已有任务继续用原写前快照，恢复点路径不读取任何当前格式。
+
+同一轮还改了原生条的挂载顺序。条挂在原表窗口的 XLDESK 里，而聊天窗格平时就停靠在这个窗口，容器宽只剩「窗口宽 − 窗格宽」，组件按 caption + 退出按钮 + margin 算放不下（真机 `STRIP_BUTTON_CLIPPED`，窗口 720 逻辑像素、容器约 113）。挂条成功后窗格本来立刻就要收起，所以顺序改为**先收起窗格、再挂、只挂一次**；旧实现「挂失败→收起→重挂一次」不仅绕远，还撞在组件 `OpenCore` 的 `DeletePanes` 上：第二次进来是陈旧会话，报的不再是宽度码（实测退化成 `STRIP_UNAVAILABLE`）。
+
+## 2026-11-24 Excel 未保存修改的双视图
+
+Windows Excel 已有本机文件身份的工作簿含未保存修改时，首写前仍可保留已授权目标表的 Office.js 画布。保存格式接口返回 `FORMAT_SOURCE_NOT_SAVED` 后，优先尝试实时格式读取（2026-11-25 起为整块读取，见上）。只要执行前两次读取一致，工作簿和工作表身份、范围、单元格值和公式、尺寸和合并区域均可核实，仍可生成静态副本。副本使用已核实的基础格式；填充也证明得了时连填充一起保留，只有证明不了时才退回「内容、行高、边框和对齐」，并由面板逐项写明缺的是填充与字色。
+
+接回旧审阅时只使用原执行首写前保存的目标表完整画布。画布保留已授权目标表当时的已用区域及动作范围，包含未改格和真正的空白。副本用首写前记录的值显示公式结果。重开以执行 ID、计划 ID、授权范围、原工作簿和原工作表身份核对该本机记录。完整画布不可用时禁用双视图，原审阅与确认、放弃仍沿用正式账本。动作级撤销材料只用于恢复内容与格式。
+
+## 2026-11-24 Windows 原生对比条卸载
+
+原生对比条 1.0.0.3 使用 `SetWindowSubclass` 在宿主 UI 线程注册视口布局回调。退出、失败与宿主窗口销毁时仅移除本组件的回调，保留宿主和后来安装的回调。回调通过 `DefSubclassProc` 继续消息链，窄条退出后的视口恢复仍核对原窗口。COM 接口、绘制位置及审阅授权保持原有契约。
+
+实际登记的 1.0.0.2 在隔离测试中卸载窄条后破坏了宿主与后装回调的消息链。1.0.0.3 在相同替身验证通过，并在普通 Excel 独立簿实测两次退出回到同一审阅及复用副本。首次关闭原簿与副本后空进程残留，单独只读冷启动正常退出。现有登记在验后恢复。Windows 另记录了此前实测 Excel 进程崩溃及后继 `/restore` 进程缺项，崩溃归因因缺少调用栈尚未证实。[验收范围](../outputs/excel-native-strip-103-desktop-20261124/RESULT.md)
+
+现有组件的升级路径复用当前用户两个固定 COM 类，在两种注册表视图核对来源后只更改程序集和文件位置。普通前后端启动没有注册副作用。Excel 与 WPS 表格都可加载这两个类，保留运行中的恢复现场；宿主对加载项的禁用和发现决策继续有效。[安装流程](NATIVE_REVIEW_STRIP_2026-11-14.md#开发与安装)
+
+## 2026-11-23 Excel 原生对比条发现
+
+Excel 窗口排列经本机桥确认且目标表定位完成后，允许尝试原生对比条。同步滚动未确认时，先核验两侧目标格均在视野中，原生条挂载后仍按旧流程复核。不同 Excel 实例、未确认的排列或目标核验失败时不挂载。同步状态继续作为布局说明，在保留的普通窗格或首屏退出面板中显示。WPS 沿用已有判据。
+
+2026-11-24 补充：若 Excel 返回 `STRIP_ADDIN_NOT_DISCOVERED`，并排窗口已绑定且两侧视野重新核验通过，则保留对比并在原表窗格首屏显示退出、对比范围和选表入口，收起聊天。退出停放同一副本并回到本次审阅。其他原生条错误或视野复核失败继续走安全退回。该路径只改变显示，不改变组件发现、登记或审阅权限。
+
+其余挂载失败时，前端用同一笔审阅和已核实的副本调用现有退出操作。宿主确认停放副本后，界面恢复原审阅并解释原因。停放失败时保留「退出双视图」和具体错误。再次进入复用保留的副本。该路径只处理窗口和审阅显示。
+
+Excel 窗口桥在已核实的同进程双视图中按需连接固定的 `ExcelBro.ReviewStrip.Connect`。仅在进入对比且宿主集合确认缺少这项时，调用一次 [Office COMAddIns.Update](https://learn.microsoft.com/en-us/office/vba/api/office.comaddins.update)。刷新后重新绑定同一原窗和副本，再查找、连接和挂载。查找仍失败或窗口归属已变时保留原审阅面板与副本。轮询及退出不刷新集合。组件登记、信任设置、审阅和数据授权不变。WPS 沿用其原生入口。
+
+## 2026-11-23 Excel 未保存工作簿的简单双视图
+
+（已被上方 2026-11-25 的整块读取取代：128 格上限、无合并、无公式、仅默认自动行高这几条限制都不再存在。下面保留当时的记录。）
+
+已保存的 Excel 工作簿继续从同一原生窗口核验磁盘格式。首写前收到未保存拒绝时，Windows Excel 的单表单格字面值写入可以向本机窗口桥读取同一授权画布的实时格式。画布最多 128 格，限无合并、无公式、默认自动行高、可见行以及无填充或实心填充。桥只返回行高和填充类型。范围 XML 只在本机内存核验行高与结构，不保存或发送给模型。前端重新核对工作簿、工作表、画布边界和前后两次读值及格式，检查通过才保留首写前快照。超出实时格式范围的处理见上方 11 月 24 日条目。
+
 ## 2026-11-16 WPS 保留副本与下一任务
+
+2026-11-21 尾步回执修复：原生初始提交完成后在内存保留有界审阅期限；断页时若全部动作已成功回读、无在途，原 STA 重新核对原簿/窗口、表/区域、副本和结果，直接转 pending 审阅，不再认领或写入。原会话凭据与审阅专用连接不变，普通双窗格接手和跨重开仍关闭。原页面的可用审阅渲染后，通过 inspect 专用 reviewReceipt 自动只读确认收件并结束尾步保留；正常清标记/放弃或显式撤权也结束保留，不依赖 send 返回推断收件。已补替身回归及专属真 ET 协议尾回执验证，普通 JS 面板实机仍待验。[尾步分项](WPS_A1_TAIL_RECEIPT_2026-11-21.md)
 
 2026-11-20 原生任务卡版本3保留版本2的小窗口工作区约束，新增实际可操作时间预算。原生模块按前台窗口归属、按钮启用及三个物理点命中累计暴露时间；后台遮挡和超过1秒的宿主消息停顿不计为可操作时段。累计预算120秒，总等待600秒，且不延长原会话1800秒寿命。后端在每轮和认领前继续核实原簿、原窗、保留表/区域、副本及原计划，只由一次原生按钮意图认领剩余步骤。未抢焦点、未全局置顶，无过期授权复活或跨重开引用。固定产物 `native/wps-recovery-card/build/v3`，旧ET内的版本1/2保持原样。审阅接回仍限300秒，前端凭据覆盖总等待+审阅900秒，摘要清理上限960秒。[证据](../outputs/wps-a1-card-visibility-20261120/STATUS.md)
 
@@ -48,7 +216,7 @@ source-format 的409保留服务端生成 requestId、阶段及安全数值错�
 
 ## 2026-11-12：Windows 执行前保存格式证据
 
-Excel 双视图首写前可通过本机 `review-layout/source-format` 取得唯一当前 Saved 工作簿的目标表行高/auto-custom 标志及填充模式；仅解析目标 worksheet ZIP 成员，不返回数据行，客户端不能指定路径。该材料只补充显示快照，不是授权、来源或恢复凭据；Saved/身份/文件版本不符则本次双视图不可用，不用旧磁盘内容拼历史。前端与 Python 合同同步。窗格 setWidth 实测生效后只补一次 VisibleRange 核实，后续用户滚动不被重置。原生差异、降级与 WPS/文件夹边界见 [FF1 专项](FF1_NATIVE_FORMAT_AND_VIEWPORT_FIX_2026-11-12.md)。
+Excel 双视图首写前可通过本机 `review-layout/source-format` 取得唯一当前 Saved 工作簿的目标表行高/auto-custom 标志及填充模式；仅解析目标 worksheet ZIP 成员，不返回数据行，客户端不能指定路径。该材料只补充显示快照，不是授权、来源或恢复凭据；Saved/身份/文件版本校验失败会停止保存格式路径。未保存时只有符合上文条件的画布才能尝试实时格式。前端与 Python 合同同步。窗格 setWidth 实测生效后只补一次 VisibleRange 核实，后续用户滚动不被重置。原生差异、降级与 WPS/文件夹边界见 [FF1 专项](FF1_NATIVE_FORMAT_AND_VIEWPORT_FIX_2026-11-12.md)。
 
 ## 2026-11-11：执行前副本的类型证据与最终视野
 
@@ -152,7 +320,10 @@ Excel 在登记前捕获全部待写目标指纹，与原账本计划、已写�
 
 ## 2026-11-06：macOS 安装时登记 Excel/WPS
 
-macOS 安装包包含双端生产前端，冻结 runtime 绑定 Excel HTTPS 3000 与配置中的 WPS 首选 HTTP 端口，后端仍为 8765；不扩大来源白名单。新增安装器专用 --register-wps / --unregister-wps 命令，在桌面用户的 WPS jsaddons 配置中按 name=excel-bro-wps/type=et 合并或移除本插件，保留其他插件与备份；不读写工作簿、不调用模型。SDK CLI 必须随包携带并通过冻结自检；Mac 宿主 API 能力差异不由安装成功推断已支持。Windows 安装器保持原范围，原生双宿主显示待 Mac 实机验收。
+macOS 安装包包含双端生产前端，冻结 runtime 绑定 Excel HTTPS 3000 与配置中的 WPS 首选 HTTP 端口，后端仍为 8765。安装器专用 --register-wps / --unregister-wps 命令在桌面用户的 WPS jsaddons 配置中按 name=excel-bro-wps/type=et 合并或移除本插件，保留其他插件与备份。SDK CLI 随包携带并通过冻结自检。Mac 宿主 API 能力差异仍须分别实机验收。
+
+Windows 候选包同样包含双端生产前端、SDK CLI 与本地后端，另包含 Excel 原生对比条和 WPS 两个固定 XLL 及其摘要。冻结器收集应用模块，显式带入能力配置及原生组件。Windows 运行时使用安装目录 `tls` 内的证书和私钥。安装程序为当前用户限制目录访问，然后调用冻结程序生成证书。包内没有构建机 TLS 私钥或本机模型连接等运行数据。Windows 的 Claude Agent SDK 使用用户数据根目录下的 sdk 子目录作为默认会话位置，显式目录优先。
+Windows 包装入口启用 WPS 单原生卡，生产授权仍按精确宿主版本和原工作簿检查。
 
 ## 2026-11-05：撤销后的审阅颜色归属与清理核验
 
@@ -3579,3 +3750,7 @@ Excel 首写前本地 add-only 快照、重连验属及共享比较禁用见 [�
 ## 2026-11-18：审阅高亮归属
 
 审阅高亮的归属清单按宿主、完整工作簿身份和随机公式分键保存。共享恢复逻辑只在账本明确同次审阅已结束后请求宿主移除规则。清理执行由宿主适配器按原表身份和规则逐条核验。旧条目迁移后仍缺少任务绑定，原生 WPS 会话规则仍留给绑定原对象的会话处理。见 [跨工作簿审阅高亮](DEVELOPMENT.md#2026-11-18跨工作簿审阅高亮)。
+
+## 2026-11-29：WPS 工作表删除重开原地撤销核验分离
+
+`NativeWorksheetCheckpoint` 将首次删除与重开原地撤销的宿主核验明确分离：`workbook()`（供 `execute` / `confirm_backup` / `open_copy` 使用）继续校验 `ket.Application` 的 `Hwnd` 与请求 `hostWindowId` 一致；`restore_workbook()`（仅供 `restore_session` 使用）不再沿用首次删除保存的旧进程 `hostWindowId`，而是枚举可见 `et.exe` 文档窗口（`EXCEL7` NativeOM）及其显式 `Workbooks` 集合并交叉核对 ROT，独立确认唯一已保存、非只读、未开启结构保护、规范化路径与检查点存活工作表结构匹配的原工作簿后才允许只读打开归档并原地恢复。不信任页面自报身份，也不回退到 `ActiveWorkbook`；同名异路径、多实例归属不唯一或另有可见 `et.exe` 文档窗不可读时均在写入前停止。

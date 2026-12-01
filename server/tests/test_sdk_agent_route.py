@@ -211,6 +211,7 @@ def test_model_json_cannot_attest_literal_origin():
         "sheet": "Sheet1", "range": "A1", "operation": "writeValues", "value": "完成",
     })
     assert result.planOrigin == "literal_range_edit"
+    assert result.plan.title == "向「Sheet1」A1 写入 完成"
     parsed = _parse_content(result.model_dump_json())
     assert parsed.planOrigin is None
 
@@ -230,6 +231,7 @@ def test_ordered_literal_edits_preserve_three_actions_and_trusted_origin(host, v
         ("writeValues", "Sheet1", f"B{index + 2}", [[value]])
         for index, value in enumerate([111, 222, 333])]
     assert result.planOrigin == "literal_range_edit"
+    assert result.plan.title == "向「Sheet1」B2 写入 111 等 3 步写入"
     assert [(c.range, c.expected) for c in result.plan.acceptanceCriteria if c.type == "rangeEquals"] == [
         (f"B{index + 2}", [[value]]) for index, value in enumerate([111, 222, 333])]
     assert _parse_content(result.model_dump_json()).planOrigin is None

@@ -1,5 +1,11 @@
 import { useEffect, useRef, useState } from "react";
-import { checkAuthorizedTarget, type AuthorizedTarget, type TargetNoticeReason } from "@excel-bro/core/authorizedTarget";
+import {
+  canSeamlessSheetTransition,
+  checkAuthorizedTarget,
+  checkAuthorizedWorkbookFile,
+  type AuthorizedTarget,
+  type TargetNoticeReason
+} from "@excel-bro/core/authorizedTarget";
 import {
   targetDiagnostic,
   type TargetDiagnostic,
@@ -15,10 +21,17 @@ export function useAuthorizedTarget(options: {
   inspect: () => Promise<AuthorizedTarget>;
   adopt: (target: AuthorizedTarget) => void;
   /** A known review copy must not be adopted as an original by this guard. */
-  reviewActive?: boolean;
   monitorPaused?: boolean;
   selectionPending?: () => boolean;
   isReviewCopy?: (target: AuthorizedTarget) => boolean;
+  /** 当前已提交口径为「跟随当前」：同一已核实工作簿内切换活动表直接同步基线，不弹范围确认框。 */
+  followActiveSheet?: () => boolean;
+  /** 静默跟随同一工作簿内的工作表切换时同步顶部/输入区当前表展示（不清空撤销栈与同簿历史状态）。 */
+  onFollowActiveSheet?: (target: AuthorizedTarget) => void;
+  /** 记忆本会话同一工作簿内已授权过的工作表 ID，来回切换已授权表不再二次询问。 */
+  rememberAuthorizedSheets?: boolean;
+  /** 空闲看表/编辑期间不因工作表切换在后台主动弹出范围警告条（换工作簿文件仍照常提示）。 */
+  suppressBackgroundScopeNotice?: boolean;
   /** Host evidence for analysis/read authorization only, never permission to write.
    * Keys are private memory bindings. Consistent weak evidence requires consent;
    * missing or conflicting evidence remains blocked until a successful recheck.
@@ -58,6 +71,46 @@ export function useAuthorizedTarget(options: {
   const bindGeneration = useRef(0);
   const confirmLock = useRef(false);
   const analysisConsent = useRef<string | null>(null);
+  const sessionConsentedKeys = useRef<{
+    workbook: AuthorizedTarget;
+    keys: Set<string>;
+    autoWorkbookConsented: boolean;
+  } | null>(null);
+  const recordSessionConsent = (target: AuthorizedTarget, key: string | null) => {
+    if (!live.current.rememberAuthorizedSheets) return;
+    if (target.selected.length === 0) {
+      sessionConsentedKeys.current = null;
+      return;
+    }
+    if (
+      !sessionConsentedKeys.current ||
+      checkAuthorizedWorkbookFile(sessionConsentedKeys.current.workbook, target) !== "same_file"
+    ) {
+      sessionConsentedKeys.current = {
+        workbook: target,
+        keys: new Set(key ? [key] : []),
+        autoWorkbookConsented: Boolean(key && live.current.followActiveSheet?.())
+      };
+      return;
+    }
+    sessionConsentedKeys.current.workbook = target;
+    if (key) {
+      sessionConsentedKeys.current.keys.add(key);
+      if (live.current.followActiveSheet?.()) {
+        sessionConsentedKeys.current.autoWorkbookConsented = true;
+      }
+    }
+  };
+  const hasRememberedConsent = (target: AuthorizedTarget | null, key: string): boolean => {
+    if (!live.current.rememberAuthorizedSheets || !sessionConsentedKeys.current) return false;
+    if (target && checkAuthorizedWorkbookFile(sessionConsentedKeys.current.workbook, target) !== "same_file") {
+      return false;
+    }
+    return (
+      sessionConsentedKeys.current.keys.has(key) ||
+      (Boolean(live.current.followActiveSheet?.()) && sessionConsentedKeys.current.autoWorkbookConsented)
+    );
+  };
   const [binding, setBinding] = useState<AuthorizedTarget | null>(null);
   const [notice, setNotice] = useState<{
     bound: AuthorizedTarget; current: AuthorizedTarget | null; reason: TargetNoticeReason;
@@ -123,18 +176,50 @@ export function useAuthorizedTarget(options: {
   };
   const bind = (target: AuthorizedTarget) => {
     if (!bound.current || checkAuthorizedTarget(bound.current, target) !== "same") analysisConsent.current = null;
+    if (
+      target.selected.length === 0 ||
+      (sessionConsentedKeys.current &&
+        checkAuthorizedWorkbookFile(sessionConsentedKeys.current.workbook, target) !== "same_file")
+    ) {
+      sessionConsentedKeys.current = null;
+    } else if (sessionConsentedKeys.current) {
+      sessionConsentedKeys.current.workbook = target;
+    }
     bound.current = target;
     bindGeneration.current += 1;
     setBinding(target);
     setNotice(null);
     setError("");
   };
+
+  const trySeamlessTransition = (current: AuthorizedTarget | null): boolean => {
+    if (!bound.current || !current || noticeRef.current) return false;
+    const allowed = canSeamlessSheetTransition({
+      bound: bound.current,
+      current,
+      followActiveSheet: Boolean(live.current.followActiveSheet?.())
+    });
+    if (!allowed) return false;
+    live.current.onFollowActiveSheet?.(current);
+    bind(current);
+    return true;
+  };
   const pause = (current: AuthorizedTarget | null, reason: TargetNoticeReason, onRetry?: () => void,
     revokeConsent = reason !== "unavailable") => {
     // Readability is not authorization. Keep explicit consent while evidence is
     // unavailable; use it only after fresh reads prove the original key again.
     // Positive changes and conflicting proofs still revoke it immediately.
-    if (revokeConsent) analysisConsent.current = null;
+    if (revokeConsent) {
+      analysisConsent.current = null;
+      if (
+        reason === "file_changed" ||
+        !current ||
+        (sessionConsentedKeys.current &&
+          checkAuthorizedWorkbookFile(sessionConsentedKeys.current.workbook, current) !== "same_file")
+      ) {
+        sessionConsentedKeys.current = null;
+      }
+    }
     if (onRetry) retry.current = onRetry;
     const missing: AuthorizedTarget = { fileKey: null, name: "目标身份暂不可读取", sheets: [], selected: [] };
     const shown = noticeRef.current;
@@ -161,21 +246,17 @@ export function useAuthorizedTarget(options: {
     emitDiagnostic(diagnostic);
     return blocked;
   };
-  const check = async (onRetry?: () => void, requireConfirmation = false): Promise<boolean> => {
+  const check = async (
+    onRetry?: () => void,
+    requireConfirmation = false,
+    fromMonitor = false
+  ): Promise<boolean> => {
     if (live.current.selectionPending?.()) return false;
     if (!live.current.enabled) return true;
     checksInFlight.current += 1;
     setChecking(true);
     let lastCurrent: AuthorizedTarget | null = null;
     try {
-      /*
-       * 读数期间基线可能被推进（见 `bindGeneration`）。这种情况作废这一次读数、
-       * 重读一次；**不**拿旧读数去比新基线（那是假的范围变化），也**不**直接
-       * 放行（那会把新基线当成旧读数的结论）。
-       *
-       * 上限 = 正常重试次数 + 2 次"作废"，保证一条"读到稳定读数就算"的路，
-       * 同时不会因为持续推进基线而转圈：都在作废就按"读不出来"处理，交给用户确认。
-       */
       const maxReads = capabilities.authorizedTarget.verificationAttempts + 2;
       for (let attempt = 0; attempt < maxReads; attempt++) {
         const generation = bindGeneration.current;
@@ -185,18 +266,31 @@ export function useAuthorizedTarget(options: {
         if (bindGeneration.current !== generation) continue;
         if (!bound.current && current) bind(current);
         if (!bound.current) {
+          if (fromMonitor && live.current.suppressBackgroundScopeNotice) return false;
           return stop(current, "unavailable",
             { outcome: "blocked", gate: "metadata", branch: "metadata_unavailable" }, onRetry);
         }
         // Only a positively identified owned copy is exempt, never an arbitrary active file.
         if (current && !onRetry && !requireConfirmation && live.current.isReviewCopy?.(current)) return true;
         const detected = checkAuthorizedTarget(bound.current, current);
+        if (detected === "scope_changed" && !requireConfirmation && trySeamlessTransition(current)) {
+          emitDiagnostic({ outcome: "allowed", gate: "metadata", pathIdentity: Boolean(current?.fileKey) });
+          clearStaleNotice(["file_changed", "scope_changed", "unavailable"]);
+          return true;
+        }
         const reason = requireConfirmation && detected === "same" ? "confirmation_required" : detected;
         if (reason === "same") {
           emitDiagnostic({ outcome: "allowed", gate: "metadata", pathIdentity: Boolean(current?.fileKey) });
           // 元数据闸通过：由**它**产生的旧提示现在不成立了，清掉。
           clearStaleNotice(["file_changed", "scope_changed", "unavailable"]);
           return true;
+        }
+        if (
+          fromMonitor &&
+          live.current.suppressBackgroundScopeNotice &&
+          (reason === "scope_changed" || reason === "unavailable")
+        ) {
+          return false;
         }
         return stop(current, reason, {
           outcome: "blocked", gate: "metadata",
@@ -208,6 +302,7 @@ export function useAuthorizedTarget(options: {
         }, onRetry);
       }
       if (!mounted.current) return false;
+      if (fromMonitor && live.current.suppressBackgroundScopeNotice) return false;
       return stop(lastCurrent, "unavailable",
         { outcome: "blocked", gate: "metadata", branch: "metadata_unavailable" }, onRetry);
     } finally {
@@ -281,7 +376,9 @@ export function useAuthorizedTarget(options: {
           const facts = {
             conclusive: evidence.conclusive && repeated.conclusive,
             documentBound: evidence.documentBound === true && repeated.documentBound === true,
-            hasConsent: analysisConsent.current === evidence.key,
+            hasConsent:
+              analysisConsent.current === evidence.key ||
+              hasRememberedConsent(after, evidence.key),
             explicitRequired: options.requireExplicitConsent === true,
             stableId: evidence.diagnostic?.stableId ?? "unknown" as const,
             pathIdentity: evidence.diagnostic?.pathIdentity === true
@@ -337,10 +434,6 @@ export function useAuthorizedTarget(options: {
     setConfirming(true);
     setError("");
     try {
-      if (live.current.reviewActive) {
-        setError("请先保存或放弃当前审阅副本，再切换任务授权。");
-        return false;
-      }
       if (flight.current) await flight.current;
       const fresh = await read();
       if (!mounted.current || options.isCurrent?.() === false) return false;
@@ -367,10 +460,6 @@ export function useAuthorizedTarget(options: {
         key = evidence.key;
       }
       if (!mounted.current || !live.current.enabled || options.isCurrent?.() === false) return false;
-      if (live.current.reviewActive) {
-        setError("请先保存或放弃当前审阅副本，再切换任务授权。");
-        return false;
-      }
       // Only callbacks registered by analysis preflight may resume from the picker.
       // A stopped write/preview action is never made replayable by confirming scope.
       const pending = options.continuePendingAnalysis && noticeRef.current && retry.current &&
@@ -379,6 +468,7 @@ export function useAuthorizedTarget(options: {
       live.current.adopt(actual);
       bind(actual);
       analysisConsent.current = key;
+      recordSessionConsent(actual, key);
       if (pending) setTimeout(() => { if (mounted.current) pending(); }, 0);
       return true;
     } catch {
@@ -419,10 +509,6 @@ export function useAuthorizedTarget(options: {
         setError("文件或工作表在确认期间又发生变化，请重新选择；尚未进行操作。");
         return;
       }
-      if (live.current.reviewActive) {
-        setError("请先保存或放弃当前审阅副本，再切换任务授权。");
-        return;
-      }
       let analysisKey: string | null = null;
       if (live.current.analysisEvidence) {
         const before = await live.current.analysisEvidence(next);
@@ -440,13 +526,10 @@ export function useAuthorizedTarget(options: {
         analysisKey = evidence.key;
       }
       if (!mounted.current || !live.current.enabled) return;
-      if (live.current.reviewActive) {
-        setError("请先保存或放弃当前审阅副本，再切换任务授权。");
-        return;
-      }
       live.current.adopt(actual);
       bind(actual);
       analysisConsent.current = analysisKey;
+      recordSessionConsent(actual, analysisKey);
       // Continue only a fresh user request; never replay an old write/preview action.
       const pending = retry.current;
       retry.current = undefined;
@@ -540,9 +623,9 @@ export function useAuthorizedTarget(options: {
   const checkRef = useRef(check);  checkRef.current = check;  useEffect(() => {
     mounted.current = true;
     const inspect = () => {
-      if (live.current.enabled && !live.current.reviewActive && !live.current.monitorPaused && !live.current.selectionPending?.() &&
+      if (live.current.enabled && !live.current.monitorPaused && !live.current.selectionPending?.() &&
           !noticeRef.current && document.visibilityState !== "hidden" &&
-          !confirmLock.current && !flight.current) void checkRef.current();
+          !confirmLock.current && !flight.current) void checkRef.current(undefined, false, true);
     };
     const visible = () => { if (document.visibilityState !== "hidden") inspect(); };
     inspect();
@@ -559,8 +642,8 @@ export function useAuthorizedTarget(options: {
     };
   }, [options.enabled]);
   return { binding, notice, error, confirming, checking, check, checkForAnalysis, confirm, confirmScope, recheck,
-    hasAnalysisConsent: (key: string) => analysisConsent.current === key,
-    clearAnalysisConsent: () => { analysisConsent.current = null; },
+    hasAnalysisConsent: (key: string) => analysisConsent.current === key || hasRememberedConsent(bound.current, key),
+    clearAnalysisConsent: () => { analysisConsent.current = null; sessionConsentedKeys.current = null; },
     /** A stronger host guard can require explicit consent even if metadata alone looks unchanged. */
     requestConfirmation: (onRetry?: () => void) => check(onRetry, true),
     cancel: () => { retry.current = undefined; setNotice(null); setError(""); },

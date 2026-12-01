@@ -1564,6 +1564,37 @@ class FolderOperationLedger:
         assert updated is not None
         return self._planning_record(updated), True
 
+    def invalidate_planning_source(
+        self, turn_id: str, *, expected_revision: int,
+        expected_checkpoint: dict[str, Any], error: dict[str, Any],
+    ) -> PlanningTaskRecord:
+        """CAS only this paused checkpoint; a duplicate never increments revision."""
+        encoded = self._encode(expected_checkpoint)
+        with self._connect() as connection:
+            connection.execute("BEGIN IMMEDIATE")
+            row = connection.execute("SELECT * FROM planning_tasks WHERE turn_id = ?", (turn_id,)).fetchone()
+            if row is None:
+                raise RuntimeError("规划任务不存在")
+            current = self._planning_record(row)
+            if (current.status == "failed" and current.error and current.error.get("code") == "SOURCE_CHANGED"
+                    and current.revision == expected_revision + 1 and row["checkpoint_json"] == encoded):
+                return current
+            if (current.status != "waiting_user" or current.revision != expected_revision
+                    or row["checkpoint_json"] != encoded):
+                raise RuntimeError("规划任务或检查点已变化，未修改其状态")
+            if connection.execute("SELECT 1 FROM office_executions WHERE task_id = ? LIMIT 1", (turn_id,)).fetchone():
+                raise RuntimeError("已有写入执行，不能作废规划任务")
+            connection.execute(
+                """UPDATE planning_tasks SET status = 'failed', error_json = ?, pause_reason = NULL,
+                   updated_at = ?, revision = revision + 1 WHERE turn_id = ? AND status = 'waiting_user'
+                   AND revision = ? AND checkpoint_json = ?""",
+                (self._encode(error), time.time(), turn_id, expected_revision, encoded),
+            )
+            row = connection.execute("SELECT * FROM planning_tasks WHERE turn_id = ?", (turn_id,)).fetchone()
+            connection.commit()
+        assert row is not None
+        return self._planning_record(row)
+
     def finish_planning_task(
         self,
         turn_id: str,
@@ -2050,7 +2081,8 @@ class FolderOperationLedger:
                 WHERE workbook_identity = ?
                     AND successor_operation_id IS NULL
                     AND (
-                        status IN ('running', 'needs_reconciliation', 'failed')
+                        (status IN ('running', 'needs_reconciliation', 'failed')
+                         AND json_extract(authorization_json, '$.reviewOnly') IS NOT 1)
                         -- 已完成但审阅没有收尾的，同样是"还要用户处理"（2026-11-03）。
                         -- 只认**显式**的审阅状态：`review_state IS NULL` 是本能力上线前的
                         -- 老记录，既不能推成待审阅，也不能推成已确认 —— 不在这里出现。
@@ -2128,13 +2160,18 @@ class FolderOperationLedger:
         with self._connect() as connection:
             connection.execute("BEGIN IMMEDIATE")
             row = connection.execute(
-                "SELECT status, review_state FROM office_executions WHERE operation_id = ?",
+                "SELECT status, review_state, authorization_json FROM office_executions WHERE operation_id = ?",
                 (operation_id,),
             ).fetchone()
             if row is None:
                 connection.rollback()
                 return "missing", None
             current = str(row["review_state"]) if row["review_state"] is not None else None
+            if current == "blocked" and decision != "retained" and (
+                self._decode(row["authorization_json"]) or {}
+            ).get("reviewOnly") is True:
+                connection.rollback()
+                return "conflict", None
             if current == decision:
                 connection.rollback()
                 return "duplicate", self._office_record(
@@ -2435,6 +2472,17 @@ class FolderOperationLedger:
         value = row[0] if row is not None else None
         return float(value) if value is not None else None
 
+    @staticmethod
+    def _literal_review_before(snapshot: object) -> tuple | None:
+        """The only mutable material in a literal review is its original cell contents."""
+        if not isinstance(snapshot, dict):
+            return None
+        scope = {"formulas": True, "numberFormat": False, "cellFormat": False,
+                 "rowHeight": False, "columnWidth": False}
+        if snapshot.get("scope") != scope or not isinstance(snapshot.get("formulas"), list):
+            return None
+        return tuple(snapshot.get(field) for field in ("actionIndex", "sheet", "sheetId", "range", "formulas"))
+
     def begin_office_action(
         self,
         operation_id: str,
@@ -2453,6 +2501,17 @@ class FolderOperationLedger:
         with self._connect() as connection:
             connection.execute("BEGIN IMMEDIATE")
             self._assert_execution_not_replaced(connection, operation_id)
+            row = connection.execute(
+                "SELECT authorization_json, plan_json FROM office_executions WHERE operation_id = ?", (operation_id,)
+            ).fetchone()
+            if row and (self._decode(row["authorization_json"]) or {}).get("reviewOnly") is True:
+                plan = self._decode(row["plan_json"])
+                targets = plan["pendingTargetEvidence"]["targets"]
+                actual = self._literal_review_before(before_snapshot)
+                if not actual or action_index >= len(targets) or actual[:4] != (
+                    action_index, targets[action_index]["sheet"], targets[action_index]["sheetId"], targets[action_index]["range"]
+                ):
+                    raise RuntimeError("原动作的写前材料与工作表或格址不一致，未开始写入")
             changed = connection.execute(
                 """
                 UPDATE office_executions
@@ -2501,6 +2560,16 @@ class FolderOperationLedger:
         with self._connect() as connection:
             connection.execute("BEGIN IMMEDIATE")
             self._assert_execution_not_replaced(connection, operation_id)
+            row = connection.execute(
+                "SELECT authorization_json, before_snapshot_json, checkpoint_json FROM office_executions WHERE operation_id = ?", (operation_id,)
+            ).fetchone()
+            if row and (self._decode(row["authorization_json"]) or {}).get("reviewOnly") is True:
+                previous = (self._decode(row["checkpoint_json"]) or {}).get("ranges", [])
+                before = self._literal_review_before(self._decode(row["before_snapshot_json"]))
+                ranges = checkpoint.get("ranges")
+                if (not before or not isinstance(ranges, list) or len(ranges) != action_index + 1
+                        or ranges[:-1] != previous or self._literal_review_before(ranges[-1]) != before):
+                    raise RuntimeError("动作回执未绑定原写前材料，未推进写入记录")
             changed = connection.execute(
                 """
                 UPDATE office_executions
@@ -2603,6 +2672,7 @@ class FolderOperationLedger:
                 WHERE operation_id = ? AND revision = ?
                     AND status IN ('running', 'failed', 'needs_reconciliation')
                     AND in_flight_action_index IS NULL
+                    AND json_extract(authorization_json, '$.reviewOnly') IS NOT 1
                 """,
                 (owner_token, now, operation_id, expected_revision),
             ).rowcount
@@ -2653,6 +2723,7 @@ class FolderOperationLedger:
                 WHERE operation_id = ? AND revision = ?
                     AND status IN ('running', 'needs_reconciliation')
                     AND next_action_index = ? AND in_flight_action_index = ?
+                    AND json_extract(authorization_json, '$.reviewOnly') IS NOT 1
                 """,
                 (
                     next_action_index,
@@ -2715,7 +2786,7 @@ class FolderOperationLedger:
             connection.execute("BEGIN IMMEDIATE")
             self._assert_execution_not_replaced(connection, operation_id)
             row = connection.execute(
-                "SELECT plan_json FROM office_executions WHERE operation_id = ?",
+                "SELECT plan_json, authorization_json, workbook_identity, checkpoint_json FROM office_executions WHERE operation_id = ?",
                 (operation_id,),
             ).fetchone()
             if row is None:
@@ -2723,11 +2794,37 @@ class FolderOperationLedger:
                 raise RuntimeError("未找到 Office 执行记录")
             plan = self._decode(str(row["plan_json"])) or {}
             action_count = len(plan.get("actions", []))
+            authorization = self._decode(str(row["authorization_json"])) or {}
+            review_only = authorization.get("reviewOnly") is True
+            if review_only:
+                undo = result.get("undoSnapshot")
+                original_ranges = (self._decode(row["checkpoint_json"]) or {}).get("ranges", [])
+                if not (
+                    review_state == "pending" and isinstance(undo, dict)
+                    and undo.get("workbookIdentity") == row["workbook_identity"]
+                    and undo.get("executionId") == operation_id and undo.get("planId") == plan.get("id")
+                    and undo.get("targetWorksheetEvidence") == plan.get("targetWorksheetEvidence")
+                    and undo.get("coverage") == "full" and undo.get("postStateCoverage") == "complete"
+                    and undo.get("completedActionCount") == action_count
+                    and not any(undo.get(field) for field in (
+                        "createdWorksheets", "createdWorksheetStates", "deletedWorksheets", "skippedWorksheets", "uncertainActionIndexes"
+                    ))
+                    and isinstance(undo.get("ranges"), list) and len(undo["ranges"]) == action_count
+                    and len(original_ranges) == action_count
+                    and [self._literal_review_before(saved) for saved in undo["ranges"]]
+                        == [self._literal_review_before(saved) for saved in original_ranges]
+                    and all(original.get("postFingerprint") and saved.get("postFingerprint") == original["postFingerprint"]
+                            for saved, original in zip(undo["ranges"], original_ranges))
+                ):
+                    review_state = "blocked"
+                    # A blocked review must never offer a foreign rollback payload.
+                    encoded_result = self._encode({**result, "undoSnapshot": None})
             changed = connection.execute(
                 """
                 UPDATE office_executions
                 SET status = 'completed', result_json = ?, error_json = NULL,
                     updated_at = ?, revision = revision + 1,
+                    owner_token = CASE WHEN ? THEN '' ELSE owner_token END,
                     review_state = ?,
                     review_state_at = CASE WHEN ? IS NULL THEN NULL ELSE ? END
                 WHERE operation_id = ? AND revision = ? AND owner_token = ?
@@ -2737,6 +2834,7 @@ class FolderOperationLedger:
                 (
                     encoded_result,
                     now,
+                    review_only,
                     review_state,
                     review_state,
                     now,

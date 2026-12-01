@@ -103,3 +103,57 @@ describe("authorized selection has one deterministic canonical form", () => {
     })).toEqual(["Sheet11", "Sheet1", "Sheet10"]);
   });
 });
+
+describe("同一工作簿内切表免复确与跟随当前判据（canSeamlessSheetTransition）", () => {
+  const twoSheetBook: AuthorizedTarget = {
+    fileKey: "file:book-1",
+    name: "Same.xlsx",
+    sheets: [
+      { id: "s1", name: "Sheet1" },
+      { id: "s2", name: "订单表" }
+    ],
+    selected: ["s1"]
+  };
+
+  it("跟随当前模式下，同一工作簿内切换到真实存在的另一张表可直接静默放行，换工作簿或表被删一律拒绝", async () => {
+    const { canSeamlessSheetTransition, checkAuthorizedWorkbookFile } = await import("./authorizedTarget");
+    const switchedSheet: AuthorizedTarget = { ...twoSheetBook, selected: ["s2"] };
+    expect(checkAuthorizedWorkbookFile(twoSheetBook, switchedSheet)).toBe("same_file");
+    expect(
+      canSeamlessSheetTransition({
+        bound: twoSheetBook,
+        current: switchedSheet,
+        followActiveSheet: true
+      })
+    ).toBe(true);
+
+    // 换了工作簿文件：绝不自动跟随
+    expect(
+      canSeamlessSheetTransition({
+        bound: twoSheetBook,
+        current: { ...switchedSheet, fileKey: "file:book-2" },
+        followActiveSheet: true
+      })
+    ).toBe(false);
+
+    // 目标表已从目录消失（missing:s2）：绝不自动放行
+    expect(
+      canSeamlessSheetTransition({
+        bound: twoSheetBook,
+        current: { ...twoSheetBook, sheets: [{ id: "s1", name: "Sheet1" }], selected: ["missing:订单表"] },
+        followActiveSheet: true
+      })
+    ).toBe(false);
+  });
+
+  it("固定工作表模式下（followActiveSheet=false）发生选中表收窄或变化时绝不静默放行，防外部删表漏检", async () => {
+    const { canSeamlessSheetTransition } = await import("./authorizedTarget");
+    expect(
+      canSeamlessSheetTransition({
+        bound: { ...twoSheetBook, selected: ["s1", "s2"] },
+        current: { ...twoSheetBook, selected: ["s1"] },
+        followActiveSheet: false
+      })
+    ).toBe(false);
+  });
+});

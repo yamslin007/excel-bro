@@ -114,6 +114,8 @@ class RegisteredResult:
     query_receipt: dict | None = None
     address_preserving: bool = False
     planning_goal: str | None = None
+    # Bounded, volatile compiler receipts. Removed with the result/authorization.
+    compiled_plan_seals: list[str] = field(default_factory=list)
 
     @property
     def row_count(self) -> int:

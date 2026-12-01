@@ -14,7 +14,7 @@ import {
   wpsPlanningResumeDecision,
   type WpsPlanningTaskStatus
 } from "./wpsPlanningStream";
-import { newPlanningRequestId } from "@excel-bro/core";
+import { newPlanningRequestId, summarizeScopeSchemaNote } from "@excel-bro/core";
 import { waitForPlanning } from "@excel-bro/core/planningReplay";
 import type { PlanningContinuationEvidence } from "@excel-bro/core/planningContinuationEvidence";
 import { assertKnownResultKind } from "./wpsPlanningTypes";
@@ -61,6 +61,7 @@ import {
 } from "./wpsColumnMappingPlan";
 import type { WpsSourceSnapshot } from "./wpsPlanExecutor";
 import { wpsReportedActionTypes } from "./wpsHostAdapter";
+import { wpsHostBuildEvidence } from "./wpsWriteVersionGate";
 import { readWpsHostProbe, type WpsApplication } from "./wpsHost";
 import {
   authorizeWpsSheets,
@@ -182,6 +183,7 @@ export type WpsReadonlyTurnProgress = {
   stage: "reading" | "intent" | "calculating" | "answering";
   stepId?: string;
   title?: string;
+  note?: string;
   sheetName?: string;
   rowsRead?: number;
   totalRows?: number;
@@ -617,7 +619,8 @@ export async function runWpsTurn(
   const finishLocalStage = (
     stepId: string,
     status: TaskProgressStatus = "completed",
-    title?: string
+    title?: string,
+    note?: string
   ) => {
     const started = startedStages.get(stepId);
     // 没开始过就不补：凭空插入一条"已完成"会让时间线多出一步用户没见过的事。
@@ -626,6 +629,7 @@ export async function runWpsTurn(
     input.onProgress?.({
       ...started,
       title: title ?? started.title,
+      ...(note ? { note } : {}),
       status,
       message: status === "completed"
         ? `${title ?? started.title ?? stepId}：已完成`
@@ -660,9 +664,9 @@ export async function runWpsTurn(
     : await dependencies.readSchemas(input.application, authorization, { signal: input.signal }).catch((error: unknown) => {
       abandonLocalStages("failed"); throw error;
     });
-  finishLocalStage("read-schemas");
-  input.signal?.throwIfAborted();
   const { scope, workbook } = buildWpsReadonlyContexts(input.application, schemas);
+  finishLocalStage("read-schemas", "completed", undefined, summarizeScopeSchemaNote(scope.sheets));
+  input.signal?.throwIfAborted();
 
   emitLocalStage({ stage: "intent", stepId: "intent", title: "结合字段理解任务", status: "started", message: "结合已授权字段判断是否需要澄清、查询或写入计划。" });
   const intent = input.intentOverride ?? await waitForPlanning(dependencies.checkIntent(
@@ -777,7 +781,7 @@ export async function runWpsTurn(
     // 自报只能收窄，不能扩大 —— 服务端不采信这段内容作为授权凭据。
     hostId: "wps-et",
     hostVersion,
-    selfReportedActions: wpsReportedActionTypes(hostVersion)
+    selfReportedActions: wpsReportedActionTypes(hostVersion, wpsHostBuildEvidence(input.application))
   };
   /**
    * 规划走**流式**通道（CAP-02）：事件增量展示，且服务端会持久化
@@ -818,6 +822,7 @@ export async function runWpsTurn(
         {
           signal: input.signal,
           onProgress: (event) => {
+            if (event.stepId === "planning.model") finishLocalStage("answer");
             input.onProgress?.(wpsProgressFromTaskEvent(turnIdForStream, event));
           }
         }
@@ -863,6 +868,11 @@ export async function runWpsTurn(
   }
   // 规划这一轮已经拿到结构化结果，"生成回答或计划"到此真正结束。
   finishLocalStage("answer");
+  if (planRequest.planningGoal === "read_only" && (response.kind === "plan" || response.kind === "local_plan_rule")) {
+    const summary = response.kind === "plan" ? response.plan.summary : response.summary;
+    return finalizeResponse({kind: "answer", message: `${summary}\n\n本轮按只读请求处理，工作簿未写入。`,
+      provider: response.provider, turnId: response.turnId});
+  }
   if (response.kind === "clarification") {
     return {
       kind: "clarification", clarification: { response },

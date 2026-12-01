@@ -29,8 +29,17 @@ export function ReviewMarkHistoryAction({ hint, disabled, onOpen }: {
   disabled: boolean;
   onOpen(): void;
 }) {
-  return <div className="execution-result-summary">
-    <button type="button" className="secondary-button" disabled={disabled} onClick={onOpen}>查看变更</button>
+  return <div className="execution-result-summary execution-locate-action">
+    <button
+      type="button"
+      className="execution-aux-link"
+      aria-label="查看变更"
+      title="在表格中定位本次改动的单元格"
+      disabled={disabled}
+      onClick={onOpen}
+    >
+      定位单元格
+    </button>
     {hint && <p role="status" style={{ overflowWrap: 'anywhere' }}>{hint}</p>}
   </div>;
 }

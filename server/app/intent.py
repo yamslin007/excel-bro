@@ -14,6 +14,7 @@ from .models import (
     IntentConversationResponse,
     IntentProceedResponse,
     IntentToolResponse,
+    QueryRangeRect,
     SourceAuthorizationRequirement,
     MessageUnderstandingRequest,
     MessageUnderstandingResponse,
@@ -21,6 +22,8 @@ from .models import (
     MessageContextResponse,
     MessageRecoveryResponse,
     MessageClarificationResponse,
+    extract_explicit_query_ranges,
+    parse_query_range_rect,
 )
 from .agent_runtime import AGENT_DECISION_PROMPT, sdk_agent_connection
 from .assistant_identity import PRODUCT_IDENTITY_PROMPT
@@ -126,6 +129,7 @@ tool_request、proceed 或真正必要的 clarification。
 
 重点检查：
 - 是否明确使用当前表、用户选中的多张表，还是跨表汇总；
+- 用户指定的列位置（如 B 列）或当前表是否与所问指标存在明显语义冲突：结合当前表 usedRange 起始列核对该列对应的 headers 名称（如 A 列起算时 B 列对应第 2 个表头）；若用户尚未在确认记录中坚持原列，且询问“总金额/数值合计/均值”等数值统计而该列表头明显是非数值文本属性（如文本名称、分类、状态等，尤其当 worksheetNames 中另有更匹配的相关表时），必须返回 clarification 主动质疑并让用户选择切换工作表范围（action="editScope"）或确认按当前列处理，不得盲目返回 tool_request；
 - 字段、分组层级、指标计算口径，尤其是占比的分子和分母；
 - 输出是一张汇总表、每组一张表，还是修改原表；
 - 删除、覆盖、清空等高风险动作的目标是否明确。
@@ -176,11 +180,15 @@ clearRange 动作），不要返回 tool_request。如果不明确，只问一�
 参数时使用 append。
 路由示例：“某个对象有多少条记录”是只读统计，必须返回 tool_request，使用名称字段
 筛选并以 countRows 聚合；“统计记录数并写入汇总表”明确要求修改工作簿，返回 proceed。
-无表头区域不是需要澄清的歧义：用户说“A1:B5 里五个数”“第一行也是数据”“没有表头”时，
+无表头区域不是需要澄清的歧义：用户说“A1:A5 里五个数”“第一行也是数据”“没有表头”时，
 query_table 用「列1、列2……」引用这类区域的列，**首行同样计入**。
 不要把“第一行是不是表头”“某个单元格是否参与”做成澄清选项。
-用户点名了区域（如“来源!A1:B5”“只读 A1:B5”）时，把同一个区域原样填进
+用户点名了区域（如“来源!A1:B5”“只读 A1:B5”“B2:B3”）时，把同一个区域原样填进
 arguments.range，**不要**追问“要不要整表算”，也不要用整表查询代替它。
+对明确地址范围的求和、统计或读取，后续规划必须保留该范围，不需要补充单元格个数或表头假设：
+confirmedPrompt 中禁止添加用户未提及的“这 N 个单元格”“作为无表头数据”或列名推测；
+只要当前输入自身已包含明确动作与明确地址范围，confirmedPrompt 应直接保持用户原话。
+但若用户原话自身存在真实自相矛盾（例如原话同时指定明确区域又写出与之不符的单元格数量），必须返回 clarification 请用户确认范围。
 用户点名了工作表（如“来源表”“「结果1」”）时，本次查询**必须绑定那张表**：
 用 range 带上表名（来源!A1:B5），或用 sheets 列出（["来源"]）。已勾选的工作表只是
 允许访问的上限，不是本次查询范围 —— 不要把它们都当成任务目标，也不要因为“都是来源”
@@ -193,8 +201,8 @@ arguments.range，**不要**追问“要不要整表算”，也不要用整表�
 {"kind":"conversation","message":"直接给用户的简短回复"}
 或
 {"kind":"proceed","summary":"我理解的需求","confirmedPrompt":"明确化后的完整需求","planningGoal":"write_preview"}
-proceed 与 tool_request 都必须明确 planningGoal：用户要求生成写入预览时为 write_preview；
-只分析或展示结果（包括图片分析、复杂 Python 计算）时为 read_only。
+proceed 与 tool_request 都必须明确 planningGoal：用户明确要求本轮修改工作簿时为 write_preview。
+只分析、展示结果、仅预览或明确要求先不要写入时为 read_only，即使给出了表名和目标单元格。
 这是本轮后续规划的固定目标，不能为了提前结束任务而改成只读。
 或
 {"kind":"clarification","clarification":{"id":"短标识","summary":"当前理解",
@@ -208,7 +216,7 @@ proceed 与 tool_request 都必须明确 planningGoal：用户要求生成写入
 "confirmedPrompt":"明确化后的完整需求",
 "request":{"id":"短标识","tool":"query_table","arguments":{
 "mode":"rows|aggregate|profile","scope":"selected|active",
-"range":"可选，只读区域：A1:B5 或 来源!A1:B5；给了它区域外单元格不参与计算",
+"range":"可选，只读矩形区域：必须同时带列字母与起止行号（如 A1:B5 或 来源!B1:B10），严禁填 B:B、A:C、1:5 等整列或整行！整表按列查询或统计时请省略 range，改用 fields/metrics.field 指定列名（或按该表 usedRange 写明起止行号如 B1:B10）",
 "sheets":["本次要查的工作表名，如 [\"来源\"]；用户点名了表就必须只写那张"],
 "hasHeaders":"可选，true=首行是表头；false=无表头（列名用 列1/列2……）；省略=按内容判断",
 "fields":["需要返回的字段"],"filters":[{"field":"字段",
@@ -228,7 +236,7 @@ MAX_CLARIFICATION_ROUNDS = capability_int(
 _READ_ONLY_QUERY_PATTERN = re.compile(
     r"(?:有多少(?:条|行|个)?(?:记录|数据)?|多少(?:条|行|个)(?:记录|数据)|"
     r"记录数|数量|查询|查找|查一下|看看|看一下|列出|哪些|哪个|最高|最低|"
-    r"平均|合计|总计|占比|统计|汇总|比较|筛选)"
+    r"平均|均值|合计|总计|总和|总额|总金额|总数|占比|统计|汇总|比较|筛选|是多少|是几)"
 )
 _MUTATING_INTENT_PATTERN = re.compile(
     r"(?:写入|写到|写回|填入|填写|放到|放入|贴到|导出|修改|更新|替换|覆盖|删除|删掉|清除|清空|"
@@ -305,6 +313,235 @@ def _scope_label(request: IntentCheckRequest) -> str:
     return f"已选择 {len(names)} 张工作表：{'、'.join(names[:3])} 等"
 
 
+_CN_DIGITS = {"零": 0, "一": 1, "二": 2, "两": 2, "三": 3, "四": 4, "五": 5, "六": 6, "七": 7, "八": 8, "九": 9}
+_CLAIMED_RANGE_CELL_COUNT = re.compile(
+    r"(?:这|该|此|共|一共|总共|的|里|内|中)\s*([0-9]+|[一二两三四五六七八九十]+)\s*个(?:单元格|(?:现有)?数(?:值|字)?)(?!据)"
+)
+_RANKING_COUNT_PREFIXES = ("前", "后", "最大", "最小", "最高", "最低", "排", "第", "保留")
+_EXPLICIT_RANGE_ACTION_PATTERN = re.compile(
+    r"(?:计算|求|算一下|统计|汇总|合计|总计|平均|均值|最大|最小|最高|最低|计数|读取|取值|列出|查看|查询|查找)"
+)
+_UNREQUESTED_HEADER_ASSUMPTION_CLAUSES = (
+    re.compile(r"[，,、\s]*把这?\s*(?:[0-9]+|[一二两三四五六七八九十]+)\s*个单元格作为(?:无|有|不含|含)?表头数据"),
+    re.compile(r"[，,、\s]*作为(?:无|有|不含|含)?表头数据"),
+)
+_CELL_COUNT_TOKEN = re.compile(r"([0-9]+|[一二两三四五六七八九十]+)(\s*个单元格)")
+
+
+def _parse_small_number(token: str) -> int | None:
+    if token.isdigit():
+        return int(token)
+    if token == "十":
+        return 10
+    if "十" in token:
+        left, right = token.split("十", 1)
+        tens = 1 if not left else _CN_DIGITS.get(left)
+        ones = 0 if not right else _CN_DIGITS.get(right)
+        if tens is None or ones is None:
+            return None
+        return tens * 10 + ones
+    if len(token) == 1:
+        return _CN_DIGITS.get(token)
+    return None
+
+
+def _extract_claimed_range_cell_count(text: str) -> int | None:
+    for match in _CLAIMED_RANGE_CELL_COUNT.finditer(text or ""):
+        prefix_window = text[max(0, match.start() - 4) : match.start()]
+        if any(marker in prefix_window for marker in _RANKING_COUNT_PREFIXES):
+            continue
+        parsed = _parse_small_number(match.group(1))
+        if parsed is not None:
+            return parsed
+    return None
+
+
+def _same_rect_geometry(left: QueryRangeRect, right: QueryRangeRect) -> bool:
+    return (
+        left.start_row == right.start_row
+        and left.end_row == right.end_row
+        and left.start_column == right.start_column
+        and left.end_column == right.end_column
+    )
+
+
+def _is_self_contained_explicit_range_prompt(prompt: str) -> bool:
+    stripped = (prompt or "").strip()
+    if not stripped or re.match(r"^(?:那|那么|换成|改成)", stripped):
+        return False
+    return bool(
+        is_explicit_read_only_query(stripped)
+        or _MUTATING_INTENT_PATTERN.search(stripped)
+        or _EXPLICIT_RANGE_ACTION_PATTERN.search(stripped)
+    )
+
+
+def _explicit_range_count_clarification(
+    request: IntentCheckRequest, rect: QueryRangeRect, claimed_count: int
+) -> IntentClarificationResponse:
+    range_display = f"{rect.sheet}!{rect.address}" if rect.sheet else rect.address
+    return IntentClarificationResponse.model_validate(
+        {
+            "kind": "clarification",
+            "provider": "local",
+            "clarification": {
+                "id": f"range-count-{uuid.uuid4().hex[:10]}",
+                "summary": f"区域 {range_display} 实际覆盖 {rect.cell_count} 个单元格，与原话中的“{claimed_count} 个”不一致",
+                "question": f"{range_display} 实际包含 {rect.cell_count} 个单元格（{rect.row_count} 行 × {rect.column_count} 列），而需求写了 {claimed_count} 个。请确认要使用的范围：",
+                "reason": "原需求同时给出了明确区域地址与不一致的单元格数量，需确认以哪个口径为准。",
+                "scopeLabel": _scope_label(request),
+                "options": [
+                    {
+                        "id": "use-stated-range",
+                        "label": f"按 {range_display}（{rect.cell_count} 个单元格）处理",
+                        "description": f"严格按 {range_display} 覆盖的 {rect.cell_count} 个单元格执行，不扩大或缩小范围。",
+                        "resolution": f"以区域 {range_display}（共 {rect.cell_count} 个单元格）为准执行原需求",
+                        "resolutionMode": "append",
+                        "action": "resolve",
+                    }
+                ],
+                "fields": [
+                    {
+                        "id": "custom_range",
+                        "label": "或直接填写实际要使用的单元格区域",
+                        "placeholder": range_display,
+                    }
+                ],
+            },
+        }
+    )
+
+
+def _reconcile_explicit_range_intent(
+    parsed: IntentProceedResponse | IntentToolResponse,
+    request: IntentCheckRequest,
+) -> IntentCheckResponse:
+    user_ranges = extract_explicit_query_ranges(request.prompt)
+    if not user_ranges:
+        return parsed
+
+    has_prior_confirmations = bool(
+        request.intentConfirmed or (request.taskContext and request.taskContext.confirmations)
+    )
+    if not has_prior_confirmations and len(user_ranges) == 1:
+        u_rect = user_ranges[0]
+        claimed_count = _extract_claimed_range_cell_count(request.prompt)
+        if (
+            claimed_count is not None
+            and claimed_count != u_rect.cell_count
+            and request.clarificationRound < MAX_CLARIFICATION_ROUNDS
+        ):
+            return _explicit_range_count_clarification(request, u_rect, claimed_count)
+
+    if isinstance(parsed, IntentToolResponse) and len(user_ranges) == 1:
+        u_rect = user_ranges[0]
+        args = parsed.request.arguments
+        if args.range is None:
+            args.range = u_rect.raw
+        else:
+            m_rect = parse_query_range_rect(args.range)
+            if not _same_rect_geometry(u_rect, m_rect):
+                raise ValueError("查询区域与用户指定的明确范围不一致")
+            if u_rect.sheet is not None and m_rect.sheet is not None and u_rect.sheet != m_rect.sheet:
+                raise ValueError("查询区域所属工作表与用户指定的明确范围不一致")
+
+    if not has_prior_confirmations and _is_self_contained_explicit_range_prompt(request.prompt):
+        return parsed.model_copy(update={"confirmedPrompt": request.prompt.strip()})
+
+    confirmed = parsed.confirmedPrompt.strip()
+    confirmed_ranges = extract_explicit_query_ranges(confirmed)
+    for u_rect in user_ranges:
+        if not any(_same_rect_geometry(u_rect, c_rect) for c_rect in confirmed_ranges):
+            raise ValueError("confirmedPrompt 未保留用户指定的明确范围")
+    if "表头" not in request.prompt:
+        for pat in _UNREQUESTED_HEADER_ASSUMPTION_CLAUSES:
+            confirmed = pat.sub("", confirmed)
+    if len(user_ranges) == 1 and _extract_claimed_range_cell_count(request.prompt) is None:
+        true_cells = user_ranges[0].cell_count
+        confirmed = _CELL_COUNT_TOKEN.sub(f"{true_cells}\\2", confirmed)
+    return parsed.model_copy(update={"confirmedPrompt": confirmed.strip()})
+
+
+_WHOLE_COL_RANGE_RE = re.compile(
+    r"^(?:(?P<sheet>(?:'(?:''|[^'])+'|[^!]+))!)?\$?(?P<c1>[A-Za-z]{1,3}):\$?(?P<c2>[A-Za-z]{1,3})$"
+)
+
+
+def _normalize_tool_request_payload(payload: dict[str, Any], request: IntentCheckRequest) -> dict[str, Any]:
+    """Normalize benign model nulls and whole-column shorthands before strict schema validation."""
+    normalized = dict(payload)
+    req_obj = normalized.get("request")
+    if not isinstance(req_obj, dict):
+        return normalized
+    req_copy = dict(req_obj)
+    if not isinstance(req_copy.get("id"), str) or not req_copy["id"].strip():
+        req_copy["id"] = f"q-{uuid.uuid4().hex[:8]}"
+    args = req_copy.get("arguments")
+    if isinstance(args, dict):
+        args_copy = dict(args)
+        for non_null_key in (
+            "sheets", "fields", "filters", "groupBy", "metrics",
+            "sortDirection", "limit", "scope", "readSemantics",
+        ):
+            if non_null_key in args_copy and args_copy[non_null_key] is None:
+                args_copy.pop(non_null_key, None)
+        raw_range = args_copy.get("range")
+        if isinstance(raw_range, str):
+            stripped_range = raw_range.strip()
+            if not stripped_range:
+                args_copy["range"] = None
+            else:
+                col_match = _WHOLE_COL_RANGE_RE.match(stripped_range)
+                if col_match and not _WHOLE_COL_RANGE_RE.search(request.prompt or ""):
+                    raw_sheet = (col_match.group("sheet") or "").strip()
+                    if raw_sheet.startswith("'") and raw_sheet.endswith("'"):
+                        sheet_name = raw_sheet[1:-1].replace("''", "'")
+                    else:
+                        sheet_name = raw_sheet
+                    c1 = col_match.group("c1").upper()
+                    c2 = col_match.group("c2").upper()
+                    target_sheet_meta = None
+                    if sheet_name:
+                        target_sheet_meta = next(
+                            (s for s in request.scope.sheets if s.name == sheet_name), None
+                        )
+                    elif isinstance(args_copy.get("sheets"), list) and len(args_copy["sheets"]) == 1:
+                        target_sheet_meta = next(
+                            (s for s in request.scope.sheets if s.name == args_copy["sheets"][0]), None
+                        )
+                    elif len(request.scope.sheets) == 1:
+                        target_sheet_meta = request.scope.sheets[0]
+                    if target_sheet_meta and target_sheet_meta.usedRange:
+                        try:
+                            used_rect = parse_query_range_rect(target_sheet_meta.usedRange)
+                            bounded = f"{c1}{used_rect.start_row}:{c2}{used_rect.end_row}"
+                            args_copy["range"] = f"{raw_sheet}!{bounded}" if raw_sheet else bounded
+                        except ValueError:
+                            pass
+                    elif sheet_name and sheet_name in request.scope.worksheetNames and c1 == c2:
+                        # Unselected sheet named with whole-column shorthand: keep sheet binding for sourceAuthorization.
+                        if not args_copy.get("sheets"):
+                            args_copy["sheets"] = [sheet_name]
+                        args_copy["range"] = None
+        metrics = args_copy.get("metrics")
+        if isinstance(metrics, list):
+            fixed_metrics = []
+            for item in metrics:
+                if isinstance(item, dict):
+                    m_copy = dict(item)
+                    if not isinstance(m_copy.get("outputName"), str) or not m_copy["outputName"].strip():
+                        op = str(m_copy.get("operation") or "汇总")
+                        fld = str(m_copy.get("field") or "记录")
+                        m_copy["outputName"] = f"{fld}_{op}"[:200]
+                    fixed_metrics.append(m_copy)
+                else:
+                    fixed_metrics.append(item)
+            args_copy["metrics"] = fixed_metrics
+        req_copy["arguments"] = args_copy
+    normalized["request"] = req_copy
+    return normalized
+
+
 def _parse_model_response(
     content: str, request: IntentCheckRequest
 ) -> IntentCheckResponse:
@@ -314,7 +551,10 @@ def _parse_model_response(
     end = text.rfind("}")
     if start < 0 or end <= start:
         raise ValueError("模型没有返回有效的意图判断")
-    payload = json.loads(text[start : end + 1])
+    try:
+        payload = json.loads(text[start : end + 1])
+    except json.JSONDecodeError:
+        payload, _ = json.JSONDecoder().raw_decode(text[start:])
     if payload.get("kind") == "conversation":
         if request.imageCount and not is_explicit_read_only_query(request.prompt):
             return IntentProceedResponse(
@@ -326,9 +566,10 @@ def _parse_model_response(
             {**payload, "provider": "model"}
         )
     if payload.get("kind") == "proceed":
-        return IntentProceedResponse.model_validate(
+        parsed_proceed = IntentProceedResponse.model_validate(
             {**payload, "provider": "model"}
         )
+        return _reconcile_explicit_range_intent(parsed_proceed, request)
     if payload.get("kind") == "clarification":
         clarification = dict(payload.get("clarification") or {})
         clarification.setdefault("id", f"intent-{uuid.uuid4().hex[:10]}")
@@ -341,7 +582,12 @@ def _parse_model_response(
             }
         )
     if payload.get("kind") == "tool_request":
-        parsed = IntentToolResponse.model_validate({**payload, "provider": "model", "sourceAuthorization": None})
+        normalized_payload = _normalize_tool_request_payload(payload, request)
+        parsed = IntentToolResponse.model_validate({**normalized_payload, "provider": "model", "sourceAuthorization": None})
+        reconciled = _reconcile_explicit_range_intent(parsed, request)
+        if not isinstance(reconciled, IntentToolResponse):
+            return reconciled
+        parsed = reconciled
         if parsed.planningGoal != "read_only" or request.scope.sourceMode != "workbook":
             return parsed
         args = parsed.request.arguments

@@ -1,6 +1,6 @@
 import capabilities from "../../../config/capabilities.json";
 import type { WpsApplication, WpsWorkbook, WpsWorksheet } from "./wpsHost";
-import { wpsWriteVersionStatus, type WpsWriteVersionStatus } from "./wpsWriteVersionGate";
+import { wpsApplicationWriteVersionStatus, type WpsWriteVersionStatus } from "./wpsWriteVersionGate";
 import { wpsReadWorkbook } from "./wpsResultReviewTarget";
 
 export type WpsWriteCapabilityCheck = {
@@ -60,7 +60,7 @@ export function probeWpsWriteCapabilities(
 
   const fullName = String(workbook?.FullName ?? "").trim();
   const hostVersion = String(application.Version ?? "").trim();
-  const versionStatus = wpsWriteVersionStatus(hostVersion);
+  const versionStatus = wpsApplicationWriteVersionStatus(application);
   const versionAllowed = versionStatus !== "blocked";
   add("workbook", "当前工作簿", Boolean(workbook), workbook ? "已连接" : "没有打开的工作簿");
   add(
@@ -68,7 +68,7 @@ export function probeWpsWriteCapabilities(
     "WPS 宿主版本",
     versionAllowed,
     versionStatus === "verified"
-      ? `已验证 JSAPI 版本族 ${hostVersion}`
+      ? `已验证 JSAPI ${hostVersion} / Build ${application.Build}`
       : versionStatus === "development"
         ? `开发调试模式临时开放 JSAPI 版本 ${hostVersion}，仍需实机写入与撤销验收`
         : `当前 JSAPI 版本 ${hostVersion || "未知"} 尚未开放写入`

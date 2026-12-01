@@ -12,9 +12,11 @@ export function ConversationMessage({ id, role, groupStart = false, author = fal
   /** 归属到这条执行记录的操作反馈；由宿主按 executionId 精确匹配后传入。 */
   feedback?: ReactNode; children: ReactNode;
 }) {
+  const isUser = role === "user";
   return <article className={`message-row conversation-message ${role} ${className}`.trim()}
     data-message-id={id} data-group={groupStart ? "start" : "continue"}>
-    <div className={`message-content conversation-reading${executionResult ? " has-execution-result" : ""}`}>
+    <div className={`message-content conversation-reading${executionResult ? " has-execution-result" : ""}${actions ? " has-copy-action" : ""}`}>
+      {isUser && actions && <div className="message-copy-row conversation-actions conversation-inline-actions">{actions}</div>}
       {author && <span className={`message-author${badge ? " has-source" : " sr-only"}`}>
         <span className="sr-only">Excel Bro</span>{badge && <em>{badge}</em>}
       </span>}
@@ -26,7 +28,7 @@ export function ConversationMessage({ id, role, groupStart = false, author = fal
       </small>}
       {children}
       {feedback}
+      {!isUser && actions && <div className="message-copy-row conversation-actions conversation-inline-actions">{actions}</div>}
     </div>
-    {actions && <div className="message-copy-row conversation-actions">{actions}</div>}
   </article>;
 }

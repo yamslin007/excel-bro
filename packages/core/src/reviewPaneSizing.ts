@@ -74,19 +74,25 @@ export function reviewLayoutPlan(workAreaWidth: number): ReviewLayoutPlan {
 /** Per-review state, shared by both hosts. A width request is not an acknowledgement. */
 export class ReviewPaneSizing {
   private hostWidth?: number;
+  private lastTarget?: number;
   private expectedWidth?: number;
   private lastPaneWidth: number;
   private manual = false;
   constructor(paneWidth: number) { this.lastPaneWidth = paneWidth; }
-  observe(hostWidth: number, paneWidth: number) {
-    const target = reviewPaneTargetWidth(hostWidth);
-    if (!Number.isFinite(paneWidth) || paneWidth <= 0) throw new Error('Pane width is unavailable');
+  observe(hostWidth: number, paneWidth: number, maximumPaneWidth = hostWidth) {
+    const target = Math.min(reviewPaneTargetWidth(hostWidth), maximumPaneWidth);
+    if (!Number.isFinite(paneWidth) || paneWidth <= 0 || !Number.isFinite(target) || target <= 0)
+      throw new Error('Pane width is unavailable');
     const close = (a: number, b: number) => Math.abs(a - b) <= REVIEW_PANE_LIMITS.taskPaneWidthToleranceCssPx;
-    const changedHost = this.hostWidth === undefined || !close(hostWidth, this.hostWidth);
+    const changedHost = this.hostWidth === undefined || this.lastTarget === undefined ||
+      !close(hostWidth, this.hostWidth) || !close(target, this.lastTarget);
     if (!changedHost && !close(paneWidth, this.lastPaneWidth) &&
         (this.expectedWidth === undefined || !close(paneWidth, this.expectedWidth))) this.manual = true;
     if (this.expectedWidth !== undefined && close(paneWidth, this.expectedWidth)) this.expectedWidth = undefined;
-    if (changedHost) this.hostWidth = hostWidth;
+    if (changedHost) {
+      this.hostWidth = hostWidth;
+      this.lastTarget = target;
+    }
     this.lastPaneWidth = paneWidth;
     const requestWidth = !this.manual && changedHost && !close(paneWidth, target) ? target : undefined;
     if (requestWidth !== undefined) this.expectedWidth = requestWidth;

@@ -26,7 +26,7 @@ import {
   type WpsReadAuthorization
 } from "./wpsWorkbookReader";
 import { wpsWorkbookLocator } from "./wpsPlanExecutor";
-import { wpsWriteVersionStatus } from "./wpsWriteVersionGate";
+import { wpsWriteVersionStatus, wpsHostBuildEvidence, type WpsHostBuildEvidence } from "./wpsWriteVersionGate";
 
 /**
  * `PluginStorage` → `KeyValueStore`。
@@ -68,7 +68,8 @@ export function createWpsKeyValueStore(storage: WpsPluginStorage): KeyValueStore
  */
 export function resolveWpsCapability(
   actionType: string,
-  hostVersion: string | null
+  hostVersion: string | null,
+  evidence?: WpsHostBuildEvidence
 ): ActionCapability {
   const allowed = [...capabilities.wpsWrite.allowedActions, ...capabilities.worksheetCheckpoint.allowedActions].some(
     (entry) => entry === actionType || entry.startsWith(`${actionType}:`)
@@ -82,7 +83,7 @@ export function resolveWpsCapability(
       reason: `EB 的 WPS 执行器尚未开放「${actionType}」的执行、回读与恢复闭环，规划阶段已排除；不代表 WPS 软件没有此能力。`
     };
   }
-  if (wpsWriteVersionStatus(hostVersion) === "blocked") {
+  if (wpsWriteVersionStatus(hostVersion, undefined, evidence) === "blocked") {
     return {
       state: "unverified",
       reason: `当前 WPS JSAPI 版本 ${hostVersion || "未知"} 尚未开放写入。`
@@ -103,9 +104,9 @@ export function resolveWpsCapability(
  * 不在这里手工维护第二份名单：两份名单漂移时，规划前交集与执行预检
  * 会各说各话。
  */
-export function wpsReportedActionTypes(hostVersion: string | null): string[] {
+export function wpsReportedActionTypes(hostVersion: string | null, evidence?: WpsHostBuildEvidence): string[] {
   if (!capabilities.wpsWrite.enabled) return [];
-  if (wpsWriteVersionStatus(hostVersion) === "blocked") return [];
+  if (wpsWriteVersionStatus(hostVersion, undefined, evidence) === "blocked") return [];
   return [...capabilities.wpsWrite.allowedActions, ...capabilities.worksheetCheckpoint.allowedActions];
 }
 
@@ -144,7 +145,7 @@ export function createWpsHostAdapter(
       }
     },
     capability(actionType) {
-      return resolveWpsCapability(actionType, hostVersion());
+      return resolveWpsCapability(actionType, hostVersion(), wpsHostBuildEvidence(application));
     },
     async runBatch(work) {
       if (!authorization) {

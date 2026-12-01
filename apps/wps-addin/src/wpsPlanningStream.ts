@@ -241,6 +241,7 @@ export interface WpsPlanningTaskStatus {
    */
   sourceFingerprint?: string | null;
   sourceFingerprintSheets?: string[];
+  sourceInvalidationKey?: string | null;
 }
 
 /** `GET /api/turn/{turnId}/events` 的响应视图。 */
@@ -396,6 +397,9 @@ export function normalizeWpsPlanningStatus(
     continuation,
     sourceFingerprint:
       typeof raw.sourceFingerprint === "string" ? raw.sourceFingerprint : null,
+    sourceInvalidationKey:
+      typeof raw.sourceInvalidationKey === "string" && /^[a-f0-9]{64}$/.test(raw.sourceInvalidationKey)
+        ? raw.sourceInvalidationKey : null,
     sourceFingerprintSheets: Array.isArray(raw.sourceFingerprintSheets)
       ? raw.sourceFingerprintSheets.filter(
           (name): name is string => typeof name === "string" && name.trim() !== ""

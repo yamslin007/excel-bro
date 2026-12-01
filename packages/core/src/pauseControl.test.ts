@@ -63,12 +63,12 @@ describe("暂停按钮判据（三件事分开）", () => {
     }).kind).toBe("send");
   });
 
-  it("有输入且有任务在跑时，那个 ↑ 是「打断并补充」而不再是「发送」", () => {
+  it("有输入且有任务在跑时，主按钮是「补充」而不再是普通「发送」", () => {
     const state = pauseButtonState({
       hasInput: true, paused: false, taskRunning: true, controllerAlive: true
     });
     expect(state.kind).toBe("send");
-    expect(state.label).toBe("打断并补充");
+    expect(state.label).toBe("补充");
     expect(state.canPause).toBe(false);
     expect(pauseButtonState({
       hasInput: true, paused: false, taskRunning: false, controllerAlive: false

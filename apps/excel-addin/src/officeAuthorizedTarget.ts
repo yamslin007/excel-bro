@@ -3,7 +3,8 @@ import { currentOfficeWorkbookIdentity, isEBSystemSheet } from "./excel";
 import { workbookNameFromDocumentUrl } from "./workbookIdentity";
 import {
   authorizedTargetEvidenceKey,
-  checkAuthorizedTarget
+  checkAuthorizedTarget,
+  checkAuthorizedWorkbookFile
 } from "@excel-bro/core/authorizedTarget";
 import { admissionItem, type ScopeAdmissionReport, type ScopeAdmissionReason } from "@excel-bro/core/scopeAdmission";
 
@@ -45,7 +46,13 @@ export async function confirmOfficeAuthorizedScope(
   expected?: AuthorizedTarget
 ): Promise<boolean> {
   const target = await inspectOfficeAuthorizedTarget(selected);
-  if (expected && (checkAuthorizedTarget(expected, target) !== "same" || expected.fileRef !== target.fileRef)) return false;
+  if (expected) {
+    const sameTarget =
+      selected === null
+        ? checkAuthorizedWorkbookFile(expected, target) === "same_file"
+        : checkAuthorizedTarget(expected, target) === "same";
+    if (!sameTarget || expected.fileRef !== target.fileRef) return false;
+  }
   return confirm(target);
 }
 

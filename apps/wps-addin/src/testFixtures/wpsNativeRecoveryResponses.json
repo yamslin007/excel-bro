@@ -1,0 +1,64 @@
+{
+  "anonymousWaiting": {
+    "state": "waiting_native",
+    "resumeEntryAvailable": false
+  },
+  "completedPending": {
+    "state": "pending",
+    "executionId": "00000000-0000-4000-8000-000000000001",
+    "planId": "synthetic-original-plan",
+    "writeCalls": 3,
+    "restoreCalls": 0,
+    "writeProgress": {
+      "totalActions": 3,
+      "verifiedActions": 3,
+      "inFlightActionIndex": null
+    },
+    "resumeEntryAvailable": false
+  },
+  "partialCardControl": {
+    "state": "waiting_native",
+    "executionId": "00000000-0000-4000-8000-000000000001",
+    "planId": "synthetic-original-plan",
+    "writeCalls": 2,
+    "restoreCalls": 0,
+    "writeProgress": {
+      "totalActions": 3,
+      "verifiedActions": 2,
+      "inFlightActionIndex": null
+    },
+    "resumeEntryAvailable": true
+  },
+  "partialFrozenNoCard": {
+    "state": "waiting_native",
+    "executionId": "00000000-0000-4000-8000-000000000001",
+    "planId": "synthetic-original-plan",
+    "writeCalls": 2,
+    "restoreCalls": 0,
+    "writeProgress": {
+      "totalActions": 3,
+      "verifiedActions": 2,
+      "inFlightActionIndex": null
+    },
+    "resumeEntryAvailable": false
+  },
+  "partialEntryExpired": {
+    "state": "unavailable",
+    "executionId": "00000000-0000-4000-8000-000000000001",
+    "planId": "synthetic-original-plan",
+    "writeCalls": 2,
+    "restoreCalls": 0,
+    "writeProgress": {
+      "totalActions": 3,
+      "verifiedActions": 2,
+      "inFlightActionIndex": null
+    },
+    "resumeEntryAvailable": false
+  },
+  "_provenance": {
+    "actualResponses": "et-20261120T163406Z-a98595ed/events.ndjson; recoveryStatus results preserve all returned keys, only execution/plan IDs replaced",
+    "partialControl": "constructed from production recovery_summary shape for 2/3; corroborated by prior real ET waiting_native verified=2 log, not an archived raw response",
+    "resumeEntryAvailable": "field added by server/app/wps_native_session.py#_resume_entry_available on 2026-11-27; every value here is constructed to match that rule, no host archived a resumeEntryAvailable yet",
+    "componentOnly": "no new host, socket, task or UI acceptance"
+  }
+}

@@ -1,17 +1,19 @@
 /* Shared result presentation: quiet success, explicit warnings, recovery belongs to this run. */
 .verification-card.execution-result-card {
   --result-accent: var(--color-brand-text, #2f6b47);
-  gap: 10px;
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
   width: 100%;
   min-width: 0;
   box-sizing: border-box;
-  padding: 14px;
+  padding: 11px 12px;
   border: 1px solid var(--color-border);
   border-left: 3px solid var(--result-accent);
   border-radius: var(--radius-md);
   background: var(--color-background);
   color: var(--color-text-primary);
-  line-height: 1.5;
+  line-height: 1.45;
   overflow-wrap: anywhere;
 }
 .execution-result-card.failed {
@@ -26,7 +28,8 @@
 .execution-result-heading {
   display: flex;
   align-items: baseline;
-  gap: 8px;
+  flex-wrap: wrap;
+  gap: 7px;
   min-width: 0;
   color: var(--result-accent);
 }
@@ -38,7 +41,76 @@
 }
 .execution-result-icon { flex: 0 0 auto; font-weight: 800; }
 .execution-result-summary,
-.execution-result-card small { color: var(--color-text-secondary); }
+.execution-result-card small {
+  color: var(--color-text-secondary);
+  font-size: var(--font-size-caption);
+}
+.execution-result-summary.is-inline {
+  margin-left: auto;
+  font-variant-numeric: tabular-nums;
+}
+.execution-result-status-pill {
+  margin-left: auto;
+  color: var(--color-text-secondary);
+  font-size: var(--font-size-caption);
+  font-weight: 500;
+  font-variant-numeric: tabular-nums;
+}
+.execution-locate-action {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+}
+.execution-aux-link {
+  border: 0;
+  background: transparent;
+  padding: 2px 4px;
+  color: var(--color-text-secondary);
+  font-size: var(--font-size-caption);
+  font-weight: 500;
+  cursor: pointer;
+  border-radius: 4px;
+  transition: color 0.15s ease, background-color 0.15s ease;
+}
+.execution-aux-link:hover:not(:disabled) {
+  color: var(--color-brand-text);
+  background: var(--color-surface-hover, rgba(15, 23, 42, 0.04));
+}
+.execution-aux-link:disabled {
+  opacity: 0.5;
+  cursor: default;
+}
+.execution-result-aux-row {
+  display: flex;
+  align-items: center;
+  justify-content: flex-end;
+  gap: 8px;
+  padding-top: 2px;
+}
+.execution-audit-note {
+  margin: 8px 0 0;
+  padding-top: 6px;
+  border-top: 1px dashed var(--color-border);
+  color: var(--color-text-secondary);
+  font-size: var(--font-size-caption);
+  line-height: 1.5;
+}
+.execution-result-target-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: 8px;
+  min-width: 0;
+}
+.execution-result-location {
+  min-width: 0;
+  color: var(--color-text-primary);
+  font-size: var(--font-size-caption);
+  font-weight: 500;
+  font-variant-numeric: tabular-nums;
+  overflow-wrap: anywhere;
+}
 /* 异常信息 / 未验证动作列表：窄窗格下浏览器默认的 40px 缩进会吃掉大量宽度，
    这里收紧并允许长句断行。 */
 .execution-result-card ul {
@@ -90,20 +162,78 @@
   font-weight: 400;
 }
 .execution-recovery-footer button {
-  min-height: 34px;
+  min-height: 32px;
   border: 1px solid var(--color-border);
   border-radius: var(--radius-sm);
-  padding: 6px 12px;
+  padding: 5px 11px;
   background: var(--color-background);
   color: var(--color-brand-text);
-  font-weight: 700;
+  font-size: var(--font-size-caption);
+  font-weight: 600;
   /* 长按钮文案（如「↶ 撤销本次执行（含之后 2 次）」）允许换行，不横向溢出。 */
   white-space: normal;
   overflow-wrap: anywhere;
   min-width: 0;
   max-width: 100%;
+  cursor: pointer;
+  transition: background-color 0.14s ease, border-color 0.14s ease, color 0.14s ease;
 }
-.execution-recovery-footer button:disabled { opacity: 0.55; }
+.execution-recovery-actions {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: flex-end;
+  gap: 8px;
+  margin-left: auto;
+  min-width: 0;
+}
+/* 琥珀黄「撤销本次执行」按钮：明确回退语义，覆盖壁纸模式 secondary-button 默认白底 */
+.execution-recovery-footer button.execution-undo-button,
+.result-review-actions button.execution-undo-button,
+.chat-shell[data-has-background="true"] .message-stream button.execution-undo-button {
+  background: #fef3c7;
+  border-color: #f59e0b;
+  color: #92400e;
+  backdrop-filter: none;
+}
+.execution-recovery-footer button.execution-undo-button:hover:not(:disabled),
+.result-review-actions button.execution-undo-button:hover:not(:disabled),
+.chat-shell[data-has-background="true"] .message-stream button.execution-undo-button:hover:not(:disabled) {
+  background: #fde68a;
+  border-color: #d97706;
+  color: #78350f;
+}
+html[data-eb-appearance="dark"] .execution-recovery-footer button.execution-undo-button,
+html[data-eb-appearance="dark"] .result-review-actions button.execution-undo-button,
+html[data-eb-appearance="dark"] .chat-shell[data-has-background="true"] .message-stream button.execution-undo-button {
+  background: rgba(245, 158, 11, 0.2);
+  border-color: rgba(245, 158, 11, 0.55);
+  color: #fde68a;
+}
+/* 品牌绿「保存为工具」按钮：正向复用沉淀语义 */
+.execution-recovery-footer button.execution-save-tool-button,
+.execution-result-aux-row button.execution-save-tool-button,
+.chat-shell[data-has-background="true"] .message-stream button.execution-save-tool-button {
+  background: #1e6f50;
+  border: 1px solid #1e6f50;
+  color: #ffffff;
+  font-size: var(--font-size-caption);
+  font-weight: 600;
+  min-height: 32px;
+  padding: 5px 11px;
+  border-radius: var(--radius-sm);
+  cursor: pointer;
+  backdrop-filter: none;
+}
+.execution-recovery-footer button.execution-save-tool-button:hover:not(:disabled),
+.execution-result-aux-row button.execution-save-tool-button:hover:not(:disabled),
+.chat-shell[data-has-background="true"] .message-stream button.execution-save-tool-button:hover:not(:disabled) {
+  background: #16593f;
+  border-color: #16593f;
+  color: #ffffff;
+}
+.execution-recovery-footer button:disabled,
+.execution-result-aux-row button:disabled { opacity: 0.55; cursor: default; }
 .execution-recovery-footer:is(.conflict, .unavailable) > span {
   color: var(--color-warning-text, #9a6328);
 }
@@ -120,5 +250,13 @@
   }
   .execution-recovery-footer button {
     width: 100%;
+  }
+  .execution-recovery-actions {
+    margin-left: 0;
+    width: 100%;
+  }
+  .execution-recovery-actions > button {
+    flex: 1 1 auto;
+    width: auto;
   }
 }

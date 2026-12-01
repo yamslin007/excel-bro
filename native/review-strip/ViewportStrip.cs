@@ -1,10 +1,10 @@
 using System;
+using System.Collections.Concurrent;
 using System.Collections.Generic;
 using System.Diagnostics;
 using System.Drawing;
 using System.Runtime.InteropServices;
 using System.Text;
-using System.Windows.Forms;
 
 namespace ExcelBro.NativeReview
 {
@@ -130,16 +130,54 @@ namespace ExcelBro.NativeReview
             }
         }
 
-        private sealed class WindowHook : NativeWindow, IDisposable
+        private sealed class WindowHook : IDisposable
         {
+            private static readonly ConcurrentDictionary<IntPtr, WindowHook> Active =
+                new ConcurrentDictionary<IntPtr, WindowHook>();
+            private static readonly Native.SubclassProc Procedure = Dispatch;
+            private static readonly UIntPtr SubclassId = UIntPtr.Zero;
+            private readonly IntPtr handle;
             private readonly Action layout;
-            internal WindowHook(IntPtr handle, Action layout) { this.layout = layout; AssignHandle(handle); }
-            protected override void WndProc(ref Message m)
+            private bool disposed;
+
+            internal WindowHook(IntPtr handle, Action layout)
             {
-                base.WndProc(ref m);
-                if (m.Msg == 0x5 || m.Msg == 0x47 || m.Msg == 0x2E0) layout();
+                uint process;
+                if (Native.GetWindowThreadProcessId(handle, out process) != Native.GetCurrentThreadId())
+                    throw new InvalidOperationException("STRIP_VIEWPORT_UNSUPPORTED");
+                this.handle = handle;
+                this.layout = layout;
+                if (!Active.TryAdd(handle, this)) throw new InvalidOperationException("STRIP_VIEWPORT_UNSUPPORTED");
+                if (!Native.SetWindowSubclass(handle, Procedure, SubclassId, UIntPtr.Zero))
+                {
+                    WindowHook ignored;
+                    Active.TryRemove(handle, out ignored);
+                    throw new InvalidOperationException("STRIP_VIEWPORT_UNSUPPORTED");
+                }
             }
-            public void Dispose() { if (Handle != IntPtr.Zero) ReleaseHandle(); }
+
+            private static IntPtr Dispatch(IntPtr hwnd, uint message, IntPtr wParam, IntPtr lParam,
+                UIntPtr id, UIntPtr reference)
+            {
+                WindowHook hook;
+                Active.TryGetValue(hwnd, out hook);
+                if (message == 0x82 && hook != null) hook.Dispose(); // WM_NCDESTROY
+                IntPtr result = Native.DefSubclassProc(hwnd, message, wParam, lParam);
+                if (hook != null && !hook.disposed && (message == 0x5 || message == 0x47 || message == 0x2E0))
+                    hook.layout();
+                return result;
+            }
+
+            public void Dispose()
+            {
+                if (disposed) return;
+                disposed = true;
+                // Remove only our named link. Restoring a saved WndProc directly
+                // can remove callbacks that the host installed after this strip.
+                Native.RemoveWindowSubclass(handle, Procedure, SubclassId);
+                WindowHook ignored;
+                Active.TryRemove(handle, out ignored);
+            }
         }
     }
 
@@ -156,7 +194,16 @@ namespace ExcelBro.NativeReview
     internal static partial class Native
     {
         internal delegate bool EnumChildProc(IntPtr window, IntPtr parameter);
+        [UnmanagedFunctionPointer(CallingConvention.Winapi)]
+        internal delegate IntPtr SubclassProc(IntPtr window, uint message, IntPtr wParam, IntPtr lParam,
+            UIntPtr id, UIntPtr reference);
         [DllImport("user32.dll")] [return: MarshalAs(UnmanagedType.Bool)] internal static extern bool EnumChildWindows(IntPtr owner, EnumChildProc callback, IntPtr parameter);
+        [DllImport("kernel32.dll")] internal static extern uint GetCurrentThreadId();
+        [DllImport("comctl32.dll")] [return: MarshalAs(UnmanagedType.Bool)]
+        internal static extern bool SetWindowSubclass(IntPtr window, SubclassProc callback, UIntPtr id, UIntPtr reference);
+        [DllImport("comctl32.dll")] [return: MarshalAs(UnmanagedType.Bool)]
+        internal static extern bool RemoveWindowSubclass(IntPtr window, SubclassProc callback, UIntPtr id);
+        [DllImport("comctl32.dll")] internal static extern IntPtr DefSubclassProc(IntPtr window, uint message, IntPtr wParam, IntPtr lParam);
         [DllImport("user32.dll")] internal static extern IntPtr GetParent(IntPtr window);
         [DllImport("user32.dll")] internal static extern IntPtr GetAncestor(IntPtr window, uint flags);
         [DllImport("user32.dll")] internal static extern uint GetDpiForWindow(IntPtr window);

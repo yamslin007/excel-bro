@@ -10,7 +10,7 @@ const original: AuthorizedTarget = { fileKey: "PRIVATE_PATH_A", name: "Original.
   sheets: [{ id: "1", name: "Sheet1" }, { id: "2", name: "Other" }], selected: ["1"] };
 const other: AuthorizedTarget = { ...original, fileKey: "PRIVATE_PATH_B", name: "Other.xlsx" };
 afterEach(cleanup);
-function mount(options: Partial<Pick<Parameters<typeof useAuthorizedTarget>[0], "reviewActive" | "isReviewCopy" | "analysisEvidence" | "selectionPending" | "onTargetDiagnostic">> = {}) {
+function mount(options: Partial<Pick<Parameters<typeof useAuthorizedTarget>[0], "isReviewCopy" | "analysisEvidence" | "selectionPending" | "onTargetDiagnostic" | "followActiveSheet" | "onFollowActiveSheet" | "rememberAuthorizedSheets" | "suppressBackgroundScopeNotice">> = {}) {
   let current: AuthorizedTarget | null = original;
   const inspect = vi.fn(async () => { if (!current) throw new Error("PRIVATE_FAILURE"); return current; });
   const adopt = vi.fn((target: AuthorizedTarget) => { current = target; });
@@ -303,7 +303,7 @@ describe("pre-operation target confirmation shared by both hosts", () => {
     expect(h.guard().binding?.selected).toEqual(["2"]);
     expect(h.ui.queryByRole("dialog")).toBeNull();
   });
-  it("scope confirmation cannot replay a queued request and cannot change targets during review", async () => {
+  it("scope confirmation cannot replay a queued request", async () => {
     const h = mount(); await initialized(h); h.current(other);
     const queued = vi.fn();
     await act(async () => { await h.guard().check(queued); });
@@ -311,10 +311,6 @@ describe("pre-operation target confirmation shared by both hosts", () => {
     await new Promise((resolve) => setTimeout(resolve, 0));
     expect(queued).not.toHaveBeenCalled();
     expect(h.ui.queryByRole("dialog")).toBeNull();
-    cleanup();
-    const review = mount({ reviewActive: true });
-    await act(async () => { expect(await review.guard().confirmScope(original)).toBe(false); });
-    expect(review.adopt).not.toHaveBeenCalled();
   });
   it("unknown identity explains verification failure without claiming a different same-named file", async () => {
     const h = mount({ analysisEvidence: vi.fn(async () => null) }); await initialized(h);
@@ -583,8 +579,7 @@ describe("pre-operation target confirmation shared by both hosts", () => {
     expect(h.operation).not.toHaveBeenCalled();
   });
   it("a known review copy is exempt; arbitrary other files are not", async () => {
-    const h = mount({ reviewActive: true, isReviewCopy: (target) => target.fileKey === "owned-copy" });
-    // First explicit action creates the source baseline, as review monitoring is suspended.
+    const h = mount({ isReviewCopy: (target) => target.fileKey === "owned-copy" });
     await act(async () => { expect(await h.guard().check()).toBe(true); });
     h.current({ ...other, fileKey: "owned-copy" });
     await act(async () => { expect(await h.guard().check()).toBe(true); });
@@ -923,5 +918,59 @@ describe("证据分级与提示生命周期（2026-11-01 真机复测后）", ()
     await initialized(h);
     await act(async () => { await h.guard().checkForAnalysis(() => {}, { requireExplicitConsent: true }); });
     expect(seen.at(-1)).toMatchObject({ outcome: "blocked", branch: "document_bound_rejected", documentBound: true, explicitRequired: true });
+  });
+  it("rememberAuthorizedSheets 记忆同一工作簿内已授权过的证据键，来回切表不再二次弹窗；换文件立即清空", async () => {
+    const h = mount({
+      rememberAuthorizedSheets: true,
+      followActiveSheet: () => true,
+      analysisEvidence: vi.fn(async (target) => ({
+        key: `${target.fileKey}#${target.selected.join(",")}`,
+        conclusive: false,
+        documentBound: false
+      }))
+    });
+    await initialized(h);
+    // 首次授权 Sheet1（弱证据宿主，如真机未带 CodeName 的 WPS）
+    await act(async () => {
+      expect(await h.guard().confirmScope(original)).toBe(true);
+    });
+    expect(h.guard().hasAnalysisConsent("PRIVATE_PATH_A#1")).toBe(true);
+
+    // 在同一工作簿内切换到第 2 张表：跟随当前 + 同簿已同意，直接放行不弹确认框
+    h.current({ ...original, selected: ["2"] });
+    await act(async () => {
+      expect(await h.guard().checkForAnalysis()).toBe(true);
+    });
+    expect(h.guard().notice).toBeNull();
+
+    // 再切回第 1 张表：已记忆证据键，同样零弹窗放行
+    h.current(original);
+    await act(async () => {
+      expect(await h.guard().checkForAnalysis()).toBe(true);
+    });
+    expect(h.guard().notice).toBeNull();
+
+    // 换到另一本工作簿文件：立即拦截并清空旧同意记忆
+    h.current(other);
+    await act(async () => {
+      expect(await h.guard().checkForAnalysis()).toBe(false);
+    });
+    expect(h.guard().notice?.reason).toBe("file_changed");
+    expect(h.guard().hasAnalysisConsent("PRIVATE_PATH_A#1")).toBe(false);
+  });
+  it("suppressBackgroundScopeNotice 在空闲后台巡检时不弹工作表范围变化框，仅在跨文件或发送请求时拦截", async () => {
+    const h = mount({ suppressBackgroundScopeNotice: true });
+    await initialized(h);
+
+    // 后台 focus 巡检遇到 scope_changed：静默不弹窗
+    h.current({ ...original, selected: ["1", "2"] });
+    await act(async () => {
+      window.dispatchEvent(new Event("focus"));
+    });
+    expect(h.guard().notice).toBeNull();
+
+    // 用户真正点击操作发起请求时：照常拦截
+    fireEvent.click(h.ui.getByText("操作"));
+    await waitFor(() => expect(h.guard().notice?.reason).toBe("scope_changed"));
   });
 });

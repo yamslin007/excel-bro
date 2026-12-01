@@ -185,7 +185,7 @@ describe("WPS 恢复登记的隐私边界", () => {
     await suspendWpsExecution("wps-execution-privacy", { expectedRevision: 3, ownerToken: "owner",
       code: "WPS_EXECUTION_INTERRUPTED", message: "WPS 写入中断，需要核对现场。", ...extra });
     await finishWpsExecution("wps-execution-privacy", { expectedRevision: 4, ownerToken: "owner",
-      result: { actionCount: 1, cellCount: 4 }, ...extra });
+      result: { actionCount: 1, cellCount: 4, verified: true }, ...extra });
     expect(fetchMock).toHaveBeenCalledTimes(6);
     for (const call of fetchMock.mock.calls) {
       const body = String((call[1] as { body: string }).body);
@@ -209,11 +209,11 @@ describe("WPS 恢复登记的隐私边界", () => {
     expect(fetchMock).not.toHaveBeenCalled();
   });
 
-  it("合法键 cellCount 也不能塞矩阵，不能只检测键名", async () => {
+  it.each(["cellCount", "verified"])("合法键 %s 也不能塞矩阵", async field => {
     expect(JSON.stringify(preparedWithSentinel().plan.actions)).toContain(SENTINEL);
     const fetchMock = stubFetch(() => okResponse());
     await expect(finishWpsExecution("operation", { expectedRevision: 1, ownerToken: "owner",
-      result: { actionCount: 1, cellCount: [[SENTINEL]] } })).rejects.toThrow(/单元格内容/);
+      result: { actionCount: 1, [field]: [[SENTINEL]] } })).rejects.toThrow(/单元格内容/);
     expect(fetchMock).not.toHaveBeenCalled();
   });
 

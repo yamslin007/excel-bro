@@ -28,12 +28,17 @@ import "./composerPrimaryButton.css";
 export function ComposerPrimaryButton({
   action,
   onInvoke,
+  onStopWhileTyping,
+  canStopWhileTyping = false,
   className = "send-button",
   disabled = false,
   disabledHint
 }: {
   action: ComposerPrimaryAction;
   onInvoke: (invoke: NonNullable<PrimaryActionInvoke>) => void;
+  /** 运行中打字时，在「补充 ↵」左侧并列保留独立停止入口（不丢失当前草稿）。 */
+  onStopWhileTyping?: () => void;
+  canStopWhileTyping?: boolean;
   /** 宿主侧的额外类名（WPS 的 `.composer-send-button` 仍要保留）。 */
   className?: string;
   /** 宿主侧额外禁用条件（没有工作簿、图片还在处理、模型不支持视觉…）。 */
@@ -44,7 +49,7 @@ export function ComposerPrimaryButton({
   const blocked = disabled || action.disabled || action.busy;
   const stateClass =
     action.kind === "send-supplement"
-      ? "is-steer"
+      ? "is-supplement"
       : action.kind === "pause"
         ? "is-stop"
         : action.kind === "continue"
@@ -55,7 +60,7 @@ export function ComposerPrimaryButton({
               ? "is-pausing"
               : "";
   const title = !action.disabled && disabled && disabledHint ? disabledHint : action.title;
-  return (
+  const primaryBtn = (
     <button
       key={action.kind}
       type="button"
@@ -74,8 +79,10 @@ export function ComposerPrimaryButton({
     >
       {action.kind === "answer" ? (
         "提交回答"
+      ) : action.kind === "send-supplement" ? (
+        "补充 ↵"
       ) : action.glyph === "↑" ? (
-        /* 发送/补充：向上的实心箭头；操作判据和防双击行为保持不变。 */
+        /* 发送：向上的实心箭头；操作判据和防双击行为保持不变。 */
         <svg
           className="composer-send-arrow"
           viewBox="0 0 24 24"
@@ -89,4 +96,27 @@ export function ComposerPrimaryButton({
       )}
     </button>
   );
+
+  if (action.kind === "send-supplement" && canStopWhileTyping && onStopWhileTyping) {
+    return (
+      <span className="composer-runtime-cluster">
+        <button
+          type="button"
+          className="composer-inline-stop"
+          aria-label="停止当前任务"
+          title="停止当前任务 (Esc)，保留输入框中的草稿"
+          onClick={(event) => {
+            event.preventDefault();
+            if (event.detail > 1) return;
+            onStopWhileTyping();
+          }}
+        >
+          ■
+        </button>
+        {primaryBtn}
+      </span>
+    );
+  }
+
+  return primaryBtn;
 }

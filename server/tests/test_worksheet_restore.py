@@ -471,3 +471,226 @@ def test_incomplete_deletion_is_not_restorable(tmp_path, monkeypatch):
     with pytest.raises(ValueError) as blocked:
         service.restore(receipt.operationId, "https://pane")
     assert "没有完整完成" in str(blocked.value)
+
+
+def test_wps_reopened_in_new_process_restores_in_place_and_rejects_wrong_or_ambiguous_targets(tmp_path, monkeypatch):
+    """复现并验证 WPS 关闭后由新进程重开原簿的原地撤销链路（含首次实例保护、同名异路径拒绝、归属不唯一零写入、失败后重试与重复撤销幂等）。"""
+    import sys
+    from types import SimpleNamespace
+    from unittest.mock import Mock
+    from server.app.excel_window_layout import WindowKey
+    from server.app.worksheet_checkpoint import NativeWorksheetCheckpoint
+
+    monkeypatch.setenv("EXCEL_BRO_CONFIG_DIR", str(tmp_path))
+    monkeypatch.setattr("server.app.worksheet_checkpoint.time.sleep", lambda _: None)
+
+    com = SimpleNamespace(CoInitialize=Mock(), CoUninitialize=Mock(), IID_IUnknown="iid-iunknown")
+    monkeypatch.setitem(sys.modules, "pythoncom", com)
+    rot = SimpleNamespace(app=None)
+
+    def get_active(_prog_id):
+        if rot.app is None:
+            raise OSError("no ROT instance")
+        return rot.app
+
+    client = SimpleNamespace(GetActiveObject=Mock(side_effect=get_active))
+    monkeypatch.setitem(sys.modules, "win32com", SimpleNamespace(client=client))
+    monkeypatch.setitem(sys.modules, "win32com.client", client)
+
+    win_state = SimpleNamespace(roots=[], children={}, owners={}, windows={})
+    gui = SimpleNamespace(
+        EnumWindows=lambda cb, arg: [cb(root, arg) for root in win_state.roots],
+        EnumChildWindows=lambda root, cb, arg: [cb(child, arg) for child in win_state.children.get(root, [])],
+        GetClassName=lambda hwnd: "EXCEL7" if hwnd in win_state.owners else "KPromeMainWindow",
+        IsWindowVisible=lambda hwnd: True,
+        IsWindow=lambda hwnd: hwnd in win_state.owners or hwnd in win_state.roots,
+    )
+    adapter = SimpleNamespace(
+        gui=gui,
+        _is_wps=lambda child: win_state.owners.get(child),
+        _document_window=lambda child, visit: (
+            None if win_state.windows.get(child) is None else visit(win_state.windows[child])
+        ),
+    )
+    monkeypatch.setattr("server.app.excel_window_layout.WindowsExcelWindows", lambda: adapter)
+
+    class WpsWorkbooks:
+        def __init__(self, items, opened_archives):
+            self._items = items
+            self._opened = opened_archives
+
+        def __iter__(self):
+            return iter(self._items)
+
+        @property
+        def Count(self):
+            return len(self._items)
+
+        def Item(self, index):
+            return self._items[index - 1]
+
+        def Open(self, archive_path, _update_links, read_only):
+            assert read_only is True
+            loaded = _book_from_archive(archive_path)
+            closed_flags = []
+            loaded.Close = lambda save_changes=None: closed_flags.append(save_changes)
+            self._opened.append((str(archive_path), closed_flags))
+            return loaded
+
+    def attach_wps_app(book, hwnd, opened_archives, *, omit_automation_security=False):
+        class WpsApp:
+            Hwnd = hwnd
+            DisplayAlerts = True
+            EnableEvents = True
+            Workbooks = WpsWorkbooks([book], opened_archives)
+
+            @property
+            def ActiveWorkbook(self):
+                raise AssertionError("restore must not fall back to ActiveWorkbook")
+
+        if not omit_automation_security:
+            WpsApp.AutomationSecurity = 1
+        app = WpsApp()
+        book.Application = app
+        return app
+
+    work_dir = tmp_path / "wps-live"
+    work_dir.mkdir()
+    book_path = str(work_dir / "STRUCTURE-WPS-05.xlsx")
+    initial_book = BookModel(book_path)
+    for name, cell_val in (("Keep", "101"), ("DropA", "221"), ("Control", "999"), ("DropB", "337")):
+        sheet = SheetModel(name, initial_book, -1, {(2, 2): CellModel(cell_val)})
+        if name in ("DropA", "DropB"):
+            sheet.cell(3, 2).Formula = "=B2+1"
+        initial_book.sheets.append(sheet)
+
+    opened_initial = []
+    rot.app = attach_wps_app(initial_book, 11, opened_initial)
+
+    service = WorksheetCheckpointService(NativeWorksheetCheckpoint())
+    delete_req = WorksheetDeleteCheckpointRequest.model_validate({
+        "operationId": "c01aaaf8da4248a4a5771c6389ae77ca",
+        "host": "wps-et",
+        "hostWindowId": 11,
+        "workbookPath": book_path,
+        "workbookIdentity": f"wps-path:{book_path.lower()}",
+        "conversationId": "conv-wps-05",
+        "requestMessageId": "msg-wps-05",
+        "authorizedSheets": ["Keep", "DropA", "Control", "DropB"],
+        "plan": {
+            "id": "plan-wps-05",
+            "title": "删除 DropA 与 DropB",
+            "summary": "保留 Keep、Control",
+            "actions": [
+                {"type": "deleteWorksheet", "sheet": "DropA"},
+                {"type": "deleteWorksheet", "sheet": "DropB"},
+            ],
+        },
+    })
+
+    # 1) 首次删除时若 hostWindowId 不匹配，仍必须被拒绝且零改动。
+    wrong_hwnd_req = delete_req.model_copy(
+        update={"operationId": "f" * 32, "hostWindowId": 999, "requestMessageId": "msg-wrong-hwnd"}
+    )
+    failed_initial = service.execute(wrong_hwnd_req, "https://pane")
+    assert failed_initial.status == "failed"
+    assert "无法确认当前 WPS 实例" in failed_initial.message
+    assert [s.Name for s in initial_book.sheets] == ["Keep", "DropA", "Control", "DropB"]
+
+    # 2) 首次删除在正确 WPS 实例 (Hwnd=11) 上完成，保留完整归档。
+    receipt = service.execute(delete_req, "https://pane")
+    assert receipt.status == "completed", receipt.message
+    assert [s.Name for s in initial_book.sheets] == ["Keep", "Control"]
+
+    # 模拟关闭原 WPS 进程，由新 WPS 进程 (Hwnd=77, PID=4040) 重开同一文件。
+    reopened_book = BookModel(book_path)
+    reopened_book.sheets.append(SheetModel("Keep", reopened_book, -1, {(2, 2): CellModel("101")}))
+    reopened_book.sheets.append(SheetModel("Control", reopened_book, -1, {(2, 2): CellModel("999")}))
+    opened_reopened = []
+    reopened_app = attach_wps_app(reopened_book, 77, opened_reopened, omit_automation_security=True)
+    rot.app = None
+
+    copy_calls = []
+    original_copy = SheetModel.Copy
+    monkeypatch.setattr(
+        SheetModel,
+        "Copy",
+        lambda self, Before=None, After=None: (copy_calls.append(self.Name), original_copy(self, Before, After))[1],
+    )
+
+    # 3) 同名异路径工作簿打开时，撤销必须拒绝且零写入。
+    other_dir = tmp_path / "other-dir"
+    other_dir.mkdir()
+    same_name_other_book = BookModel(str(other_dir / "STRUCTURE-WPS-05.xlsx"))
+    same_name_other_book.sheets.append(SheetModel("Keep", same_name_other_book, -1))
+    other_opened = []
+    other_app = attach_wps_app(same_name_other_book, 88, other_opened)
+    win_state.roots = [300]
+    win_state.children = {300: [301]}
+    win_state.owners = {301: WindowKey(301, 5050)}
+    win_state.windows = {301: SimpleNamespace(ActiveSheet=SimpleNamespace(Parent=same_name_other_book), Application=other_app)}
+
+    rejected_other = service.restore(delete_req.operationId, "https://pane")
+    assert rejected_other.status == "failed"
+    assert rejected_other.restoredSheets == []
+    assert copy_calls == [] and other_opened == []
+
+    # 4) 两个 WPS 实例同时持有同路径候选（归属不唯一）时，必须在写入前停止。
+    twin_book = BookModel(book_path)
+    twin_book.sheets.append(SheetModel("Keep", twin_book, -1))
+    twin_opened = []
+    twin_app = attach_wps_app(twin_book, 99, twin_opened)
+    win_state.roots = [400, 500]
+    win_state.children = {400: [401], 500: [501]}
+    win_state.owners = {401: WindowKey(401, 4040), 501: WindowKey(501, 6060)}
+    win_state.windows = {
+        401: SimpleNamespace(ActiveSheet=SimpleNamespace(Parent=reopened_book), Application=reopened_app),
+        501: SimpleNamespace(ActiveSheet=SimpleNamespace(Parent=twin_book), Application=twin_app),
+    }
+
+    rejected_ambiguous = service.restore(delete_req.operationId, "https://pane")
+    assert rejected_ambiguous.status == "failed"
+    assert "无法唯一定位" in rejected_ambiguous.message
+    assert rejected_ambiguous.restoredSheets == []
+    assert copy_calls == [] and opened_reopened == [] and twin_opened == []
+
+    # 5) 唯一新 WPS 进程打开原工作簿（即使此前已有 failed 恢复记录且旧 hostWindowId 仍为 11），原地撤销成功。
+    win_state.roots = [400]
+    win_state.children = {400: [401]}
+    win_state.owners = {401: WindowKey(401, 4040)}
+    win_state.windows = {401: SimpleNamespace(ActiveSheet=SimpleNamespace(Parent=reopened_book), Application=reopened_app)}
+
+    restored = service.restore(delete_req.operationId, "https://pane")
+    assert restored.status == "completed", restored.message
+    assert restored.restoredSheets == ["DropA", "DropB"]
+    assert [s.Name for s in reopened_book.sheets] == ["Keep", "DropA", "Control", "DropB"]
+    assert reopened_book.sheet("DropA").cell(2, 2).Formula == "221"
+    assert reopened_book.sheet("DropA").cell(3, 2).Formula == "=B2+1"
+    assert reopened_book.sheet("DropB").cell(2, 2).Formula == "337"
+    assert reopened_book.sheet("DropB").cell(3, 2).Formula == "=B2+1"
+    assert reopened_book.sheet("Control").cell(2, 2).Formula == "999"
+    assert copy_calls == ["DropA", "DropB"]
+    assert len(opened_reopened) == 1 and opened_reopened[0][1] == [False]
+
+    saved_state = json.loads(
+        (tmp_path / "worksheet-checkpoints" / delete_req.operationId / "state.json").read_text(encoding="utf-8")
+    )
+    assert saved_state["request"]["hostWindowId"] == 11, "不得篡改首次删除保存的 hostWindowId"
+
+    # 6) 重复撤销幂等返回，不再打开归档或复制出第二套工作表。
+    win_state.roots = []
+    again = service.restore(delete_req.operationId, "https://pane")
+    assert again == restored
+    assert copy_calls == ["DropA", "DropB"]
+    assert len(opened_reopened) == 1
+
+
+def test_restore_rejects_unrelated_workbook_replaced_at_same_path(env):
+    service, _native, book, payload = env
+    book.sheets[:] = [SheetModel("CompletelyUnrelated", book, -1)]
+    result = service.restore(payload.operationId, "https://pane")
+    assert result.status == "failed"
+    assert "工作表结构与本次检查点不匹配" in result.message
+    assert result.restoredSheets == []
+    assert [s.Name for s in book.sheets] == ["CompletelyUnrelated"]
+

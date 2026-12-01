@@ -1908,7 +1908,7 @@ def test_turn_stream_persists_unexpected_failure_and_returns_safe_error(
     assert record.error == error
 
 
-@pytest.mark.parametrize("stop_via", ["disconnect", "pause_endpoint"])
+@pytest.mark.parametrize("stop_via", ["disconnect", "pause_then_disconnect", "pause_then_drain"])
 def test_closing_planning_stream_stops_worker_before_releasing_active_fence(
     monkeypatch: pytest.MonkeyPatch, stop_via: str,
 ) -> None:
@@ -1920,13 +1920,17 @@ def test_closing_planning_stream_stops_worker_before_releasing_active_fence(
         tool_cache: object = None,
         on_event=None,
         on_checkpoint=None,
+        resume_checkpoint=None,
         **_checkpoint_options: object,
     ) -> AnswerResponse:
+        if resume_checkpoint is not None:
+            assert resume_checkpoint["taskId"] == "turn-stream-close-test"
+            return AnswerResponse(kind="answer", message="续跑完成", provider="local")
         # SDK 适配器真实产出的现场形状：只有阶段与可信进展，没有消息/工具缓存。
         checkpoint = {
-            "stage": "after_tool",
+            "stage": "before_model",
             "confirmations": [],
-            "completedTools": ["query_table"],
+            "completedTools": [],
             "resultRefs": [],
             "failedTool": None,
         }
@@ -1965,7 +1969,7 @@ def test_closing_planning_stream_stops_worker_before_releasing_active_fence(
         first = await anext(stream)
         assert "event: step" in first
         assert request.turnId in main_module._active_planning_tasks
-        if stop_via == "pause_endpoint":
+        if stop_via != "disconnect":
             async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://test") as api:
                 ack = await api.post(f"/api/turn/{request.turnId}/pause")
                 assert ack.status_code == 200
@@ -1975,7 +1979,16 @@ def test_closing_planning_stream_stops_worker_before_releasing_active_fence(
             assert main_module._planning_task_handles[request.turnId].cancelling() == 1
             # Receiving a stop request must not release the concurrency fence.
             assert request.turnId in main_module._active_planning_tasks
-        await stream.aclose()
+        if stop_via == "pause_then_drain":
+            frames = _parse_sse("".join([frame async for frame in stream]))
+            assert [name for name, _ in frames] == ["paused"]
+            pause = frames[0][1]
+            assert pause["turnId"] == request.turnId
+            assert pause["canContinue"] is True
+            assert pause["requiresExtension"] is False
+            assert pause["extensionSeconds"] == 0
+        else:
+            await stream.aclose()
         assert request.turnId not in main_module._planning_task_handles
         assert request.turnId not in main_module._planning_stop_requests
         async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://test") as api:
@@ -1983,11 +1996,27 @@ def test_closing_planning_stream_stops_worker_before_releasing_active_fence(
             assert ack.status_code == 200
             assert ack.json()["pauseRequested"] is False
             status = await api.get(f"/api/turn/{request.turnId}/status")
-            assert status.json()["status"] == "interrupted"
+            expected = "interrupted" if stop_via == "disconnect" else "waiting_user"
+            assert status.json()["status"] == expected
             events = await api.get(f"/api/turn/{request.turnId}/events")
             assert events.json()["active"] is False
             missing = await api.post("/api/turn/no-such-pause-task/pause")
             assert missing.status_code == 404
+            if stop_via == "pause_then_drain":
+                continued = await api.post("/api/turn/continue/stream", json={
+                    "turnId": request.turnId,
+                    "expectedRevision": pause["revision"],
+                    "requestId": "after-explicit-pause",
+                    "afterSequence": pause["lastSequence"],
+                    "confirmed": True,
+                    "workbookIdentity": request.workbook.workbookIdentity,
+                    "authorizedSheetNames": ["数据"],
+                    "sourceVerification": "not_collected",
+                })
+                assert continued.status_code == 200, continued.text
+                result = next(data for name, data in _parse_sse(continued.text) if name == "result")
+                assert result["turnId"] == request.turnId
+                assert result["message"] == "续跑完成"
 
     asyncio.run(close_after_first_event())
 
@@ -1995,8 +2024,12 @@ def test_closing_planning_stream_stops_worker_before_releasing_active_fence(
     assert request.turnId not in main_module._active_planning_tasks
     persisted = main_module._folder_operation_ledger.planning_task(request.turnId or "")
     assert persisted is not None
-    assert persisted.status == "running"
+    assert persisted.status == {
+        "disconnect": "running", "pause_then_disconnect": "waiting_user", "pause_then_drain": "completed",
+    }[stop_via]
     assert persisted.checkpoint is not None
+    assert persisted.approved_wall_time_seconds == 60
+    assert persisted.extension_count == 0
 
 
 @pytest.mark.parametrize("endpoint", ["/api/intent/message", "/api/intent", "/api/turn/stream"])

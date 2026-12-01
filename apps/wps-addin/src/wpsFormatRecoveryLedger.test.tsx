@@ -2,13 +2,13 @@
 /**
  * 格式动作**恢复账本链路**的真实跨进程证据（Task #61 / #62）。
  *
- * 复现的实机失败：真机 WPS 上点「确认写回原表」时，登记请求在**出站契约校验**就被拒，
+ * 复现的实机失败：WPS 在写入前登记时，登记请求在**出站契约校验**就被拒，
  * 面板如实中止并报「WPS 恢复描述的动作定位或形状无效」；而只替身账本接口的面板测试
  * 看不到这一层，所以一直是绿的。
  *
  * 本文件把这件事的两半接在**同一根链**上：
  *
- *   真实 `<WpsAgentPanel/>` 的入口按钮 → 真实 `./wpsNativeComparison`（副本审阅）
+ *   真实 `<WpsAgentPanel/>` 的自动执行入口
  *   → 真实 `./wpsPlanExecutor`（写前检查点 / 写后回执 / 回读 / 撤销）
  *   → **真实 `../../excel-addin/src/api` 出站校验**（`assertWpsRecoveryDescriptor` /
  *   `assertWpsEvidence` / `assertWpsExecutionState`）→ **真实 HTTP**
@@ -34,16 +34,16 @@
  * 由 `scripts/run_wps_format_ledger_link.mjs` 判定「未完成」。本轮**不**声称真实
  * WPS / 真实 Excel 客户端已经通过 —— 那两项仍需实机验收。
  */
+import { request } from "node:http";
 import { act, type ReactElement } from "react";
 import { createRoot } from "react-dom/client";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
-import { getWpsExecutionStatus, listModels, understandMessage } from "../../excel-addin/src/api";
+import { getWpsExecutionStatus, listModels, registerWpsExecution, understandMessage } from "../../excel-addin/src/api";
 import type { AnalysisPlan, CellValue } from "../../excel-addin/src/contracts";
 import WpsAgentPanel from "./WpsAgentPanel";
 import { runWpsReadonlyTurn } from "./wpsReadonlyAgent";
 import {
-  getWpsApplication,
   type WpsApplication,
   type WpsRange,
   type WpsWorkbook,
@@ -52,12 +52,38 @@ import {
 
 const LEDGER = process.env.EB_WPS_LEDGER === "1";
 const API_BASE = process.env.VITE_API_BASE_URL ?? "";
-if (LEDGER && !API_BASE) {
-  throw new Error("EB_WPS_LEDGER=1 但没有 VITE_API_BASE_URL：跨进程用例不能指向真实服务端。");
+if (LEDGER && (!/^http:\/\/127\.0\.0\.1:\d+$/.test(API_BASE) ||
+    API_BASE !== process.env.EB_WPS_LEDGER_TEST_ORIGIN)) {
+  throw new Error("请用 npm run test:wps-format-ledger 启动独立账本测试服务。");
 }
 
-/** 面板自己的本地恢复索引键（`wpsExecutionLedger` 的唯一来源）。只读它拿 operationId。 */
-const PENDING_KEY = "excel-bro.pending-wps-execution.v1";
+function installLedgerTestFetch() {
+  const blockedFetch = globalThis.fetch;
+  vi.stubGlobal("fetch", (input: Parameters<typeof fetch>[0], init?: RequestInit) => {
+    const url = new URL(input instanceof Request ? input.url : String(input));
+    if (url.origin !== API_BASE) return blockedFetch(input, init);
+    if (init?.body != null && typeof init.body !== "string")
+      return Promise.reject(new Error("账本测试仅发送 JSON 请求。"));
+    return new Promise<Response>((resolve, reject) => {
+      const outgoing = request(url, {
+        method: init?.method,
+        headers: Object.fromEntries(new Headers(init?.headers).entries()),
+        signal: init?.signal ?? undefined
+      }, incoming => {
+        const chunks: Buffer[] = [];
+        incoming.on("data", chunk => chunks.push(Buffer.from(chunk)));
+        incoming.on("error", reject);
+        incoming.on("end", () => {
+          const status = incoming.statusCode ?? 500;
+          const body = chunks.length && status !== 204 ? Buffer.concat(chunks).toString("utf8") : null;
+          resolve(new Response(body, { status }));
+        });
+      });
+      outgoing.on("error", reject);
+      outgoing.end(init?.body);
+    });
+  });
+}
 
 /* ------------------------------------------------------------------------- *
  * 替身声明
@@ -67,15 +93,19 @@ const PENDING_KEY = "excel-bro.pending-wps-execution.v1";
  * 只替身「规划怎么来」。**账本接口与出站校验一律保留真实实现** —— 本文件存在的
  * 理由就是让真实的 `assertWpsRecoveryDescriptor` 参与，而不是被 mock 绕过去。
  */
-vi.mock("../../excel-addin/src/api", async (importOriginal) => ({
-  ...(await importOriginal<typeof import("../../excel-addin/src/api")>()),
+vi.mock("../../excel-addin/src/api", async (importOriginal) => {
+  const api = await importOriginal<typeof import("../../excel-addin/src/api")>();
+  return {
+    ...api,
+    registerWpsExecution: vi.fn(api.registerWpsExecution),
   understandMessage: vi.fn(async () => ({
     kind: "needs_workbook_context",
     summary: "需要字段结构",
     provider: "model"
   })),
-  listModels: vi.fn()
-}));
+    listModels: vi.fn()
+  };
+});
 
 /** 只替身「那一轮规划怎么跑」，不替掉整个只读代理模块。 */
 vi.mock("./wpsReadonlyAgent", async (importOriginal) => ({
@@ -332,6 +362,7 @@ function ledgerHost(): LedgerHost {
   function buildSheet(sheetName: string, sheetState: SheetState, countWrite: boolean): WpsWorksheet {
     return {
       Name: sheetName,
+      SId: countWrite ? "format-ledger-source" : "format-ledger-copy",
       ProtectContents: false,
       Range: (address: unknown) =>
         makeRange(sheetState, parseA1(String(address)), {
@@ -501,7 +532,7 @@ function textOf(container: HTMLElement): string {
 function findButton(container: HTMLElement, name: string): HTMLButtonElement | null {
   return (
     Array.from(container.querySelectorAll("button")).find(
-      (item) => (item.textContent ?? "").trim() === name
+      (item) => (item.textContent ?? "").trim() === name || item.getAttribute("aria-label") === name
     ) ?? null
   );
 }
@@ -518,19 +549,6 @@ function cardUndoButton(container: HTMLElement): HTMLButtonElement | null {
   return container.querySelector<HTMLButtonElement>(
     '.wps-verification-card button[aria-label="撤销本次执行"]'
   );
-}
-
-/**
- * 审阅卡里的「我已核对副本」确认项。
- *
- * 写回入口在勾选前是**禁用**的（确认框是真闸）：不勾就点，写入会被拦下、
- * 原表一格不写 —— 所以走完写回链路前必须先勾这里。
- */
-async function acknowledgeCopy(container: HTMLElement): Promise<void> {
-  const review = container.querySelector<HTMLElement>(".wps-native-review-status");
-  const checkbox = review?.querySelector<HTMLInputElement>('input[type="checkbox"]') ?? null;
-  if (!checkbox) throw new Error("审阅卡里应有「我已核对副本」确认项");
-  if (!checkbox.checked) await click(checkbox);
 }
 
 async function type(element: HTMLTextAreaElement | null, value: string): Promise<void> {
@@ -576,36 +594,20 @@ async function mountPreview(plan: AnalysisPlan, task: string) {
   const textarea = container.querySelector("textarea");
   await type(textarea, task);
   await submit(textarea);
-  await until(() => textOf(container).includes("写入前确认"), `应展示写入计划预览；实际界面：${textOf(container).slice(-600)}`);
   return container;
-}
-
-/**
- * 从面板自己的本地恢复索引里读出本次 operationId（只读观测，不替身任何产品代码）。
- *
- * 索引在登记成功后写入、完成回执提交后清掉，所以只能在**确认到结果卡出现之间**
- * 轮询捕获 —— 这里把它并进同一个 `until` 循环，避免与别的 `act` 交叠。
- */
-function pendingOperationId(): string {
-  const raw = localStorage.getItem(PENDING_KEY);
-  if (!raw) return "";
-  try {
-    const parsed = JSON.parse(raw) as { operationId?: unknown };
-    return typeof parsed.operationId === "string" ? parsed.operationId : "";
-  } catch {
-    return "";
-  }
 }
 
 beforeEach(() => {
   localStorage.clear();
   vi.clearAllMocks();
+  if (LEDGER) installLedgerTestFetch();
 });
 
 afterEach(() => {
   mounted.forEach((entry) => entry.unmount());
   mounted = [];
   document.body.innerHTML = "";
+  vi.unstubAllGlobals();
 });
 
 /* ------------------------------------------------------------------------- *
@@ -615,37 +617,22 @@ afterEach(() => {
 describe.skipIf(!LEDGER)(
   "格式动作恢复账本链路（真实面板 + 真实出站校验 + 真实 HTTP + 真实服务端账本；仅替身 WPS 宿主、规划固定）",
   () => {
-    it("setFont＋setAlignment＋resizeRange：副本审阅 → 登记 → 确认写回 → 回读 → 撤销，账本留下格式证据", async () => {
+    it("setFont＋setAlignment＋resizeRange：自动登记 → 执行 → 回读 → 确认 → 撤销，账本留下格式证据", async () => {
       host = ledgerHost();
       const container = await mountPreview(formatPlan, "把 A2:B3 加粗居中，第 3–4 行行高改成 25");
 
-      // 首屏：真实 `buildPlanChangePreview` + 真实 `describeWpsFormatAction`。
-      expect(textOf(container)).toContain("设置字体（加粗、字号改为 14）");
-      expect(textOf(container)).toContain("调整尺寸（行高改为 25（影响整行））");
-
-      // 副本审阅（真实 `stageWpsNativeComparison`）。
-      await click(findButton(container, "生成右侧副本并排审阅"));
-      await until(() => findButton(container, "确认写回原表") !== null, "应出现「确认写回原表」");
-      // 确认前原表零写入。
-      expect(host.cell(2, 1).bold).toBe(false);
-      expect(host.cell(2, 1).size).toBe(11);
-      expect(host.cell(2, 1).horizontalAlignment).toBe(XL_GENERAL);
-      expect(host.rowHeight(3)).toBe(22);
-      expect(host.rowHeight(4)).toBe(30);
-
-      // 确认写回：真实出站校验 → 真实 HTTP → 真实服务端登记 → 真实写前/写后检查点。
-      let operationId = "";
-      await acknowledgeCopy(container);
-      await click(findButton(container, "确认写回原表"));
-      // 一边等结果卡，一边把面板自己写下的 operationId 捕获下来（完成回执后它会被清掉）。
-      await until(() => {
-        operationId = pendingOperationId() || operationId;
-        return container.querySelector(".wps-verification-card") !== null;
-      }, `确认后应给出结果卡；实际界面：${textOf(container).slice(-400)}`);
-      await until(
-        () => container.querySelector(".wps-verification-card.verified") !== null,
-        `写入成功应给出回读核对结果；实际界面：${textOf(container).slice(-400)}`
-      );
+      await until(() => findButton(container, "确认全部变更") !== null,
+        "应自动执行并显示待审阅：" + textOf(container).slice(0, 1200));
+      const register = vi.mocked(registerWpsExecution);
+      expect(register).toHaveBeenCalledOnce();
+      const operationId = register.mock.calls[0][0].operationId;
+      const writes = host.writes();
+      expect(writes).toBeGreaterThan(0);
+      const pending = await getWpsExecutionStatus(operationId);
+      expect(pending.review?.state).toBe("pending");
+      expect(pending.result).toMatchObject({ actionCount: 3, verified: true });
+      await click(findButton(container, "确认全部变更"));
+      expect(host.writes()).toBe(writes);
 
       // 格式真的落到了原表（且行高按整行生效）。
       expect(host.cell(2, 1).bold).toBe(true);
@@ -664,6 +651,7 @@ describe.skipIf(!LEDGER)(
       // 真实服务端账本：描述里带**格式证据**（属性声明 + 格式指纹），且不含任何矩阵。
       const state = await getWpsExecutionStatus(operationId);
       expect(state.status).toBe("completed");
+      expect(state.review?.state).toBe("confirmed");
       expect(state.totalActions).toBe(3);
       expect(state.descriptor.actions.map((action) => action.type)).toEqual([
         "setFont",
@@ -689,7 +677,7 @@ describe.skipIf(!LEDGER)(
 
       // 撤销（真实 `undoWpsExecution`，属性级恢复）。
       await click(cardUndoButton(container));
-      await until(() => textOf(container).includes("已撤销并核对恢复"), "撤销后应给出核对过的恢复结果");
+      await until(() => textOf(container).includes("已撤销并恢复"), "应给出核对后的撤销结果：" + textOf(container).slice(0, 1800));
       expect(host.cell(2, 1).bold).toBe(false);
       expect(host.cell(2, 1).size).toBe(11);
       expect(host.cell(2, 1).horizontalAlignment).toBe(XL_GENERAL);
@@ -705,15 +693,10 @@ describe.skipIf(!LEDGER)(
       host = ledgerHost();
       const container = await mountPreview(oversizedPlan, "把 A1:F10 加粗");
 
-      await click(findButton(container, "生成右侧副本并排审阅"));
-      await until(() => findButton(container, "确认写回原表") !== null, "应出现「确认写回原表」");
-
-      await acknowledgeCopy(container);
-      await click(findButton(container, "确认写回原表"));
       // 面板必须如实报"登记失败、已取消写入"，而不是吞掉错误继续写。
       await until(
         () => textOf(container).includes("无法持久登记本次写入现场，已取消写入；原表未被修改。"),
-        `登记失败应给出中止说明；实际界面：${textOf(container).slice(-400)}`
+        `登记失败应给出中止说明；实际界面：${textOf(container).slice(0, 1200)}`
       );
       // 服务端的真实拒绝理由出现在界面上 —— 证明这次失败真的来自服务端账本，而非本地桩。
       expect(textOf(container)).toContain("超过 WPS 写入单元格限额");
@@ -731,7 +714,7 @@ describe.skipIf(!LEDGER)(
       expect(host.writes()).toBe(0);
       // 也不该出现任何"已写回"的结果卡。
       expect(container.querySelector(".wps-verification-card")).toBeNull();
-      expect(textOf(container)).not.toContain("已撤销并核对恢复");
+      expect(textOf(container)).not.toContain("已撤销并恢复");
     });
   }
 );

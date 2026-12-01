@@ -21,6 +21,21 @@ import {
   DEFAULT_PYTHON_CODE_LIMITS,
   type PythonCodeEvent
 } from "@excel-bro/core/pythonCodeArtifact";
+import {
+  applyThinkingStreamEvent,
+  DEFAULT_THINKING_STREAM_LIMITS,
+  type ThinkingStreamEvent
+} from "@excel-bro/core/thinkingStreamArtifact";
+
+function definedFields<T extends Record<string, unknown>>(obj: T): Partial<T> {
+  const out: Partial<T> = {};
+  for (const [key, val] of Object.entries(obj)) {
+    if (val !== undefined) {
+      (out as Record<string, unknown>)[key] = val;
+    }
+  }
+  return out;
+}
 
 /** 两条生产写回路径共用：在调用日志归并/收尾之前检查段身份。 */
 export function updateWpsActivityMessage<M extends {
@@ -36,39 +51,20 @@ export function updateWpsActivityMessage<M extends {
 export type WpsActivityUpdate = Pick<
   ActivityStep,
   "id" | "label" | "phase" | "detail" | "toolName" | "actionType" |
-  "target" | "current" | "total" | "unit" | "facts" | "note" | "pythonResult"
+  "target" | "current" | "total" | "unit" | "facts" | "note" | "trace" | "pythonResult"
 > & {
   id: string;
   label: string;
   /** Python 代码工件的**事件**（不是工件本体）：由共享层归并进已有工件。 */
   pythonCode?: PythonCodeEvent;
+  /** 实时思考流事件：由共享层按 (streamId, version) 归并进已有思考工件。 */
+  thinking?: ThinkingStreamEvent;
   operationId?: string;
   sequence?: number;
-  /**
-   * 这一步**真实**的状态。
-   *
-   * 以前这个字段不存在，`advanceWpsActivity` 一律写 `progress`，于是"完成"
-   * 在界面上根本表达不出来 —— 那是 WPS 端"步骤永远转圈、最后一步永不收尾"的根因。
-   * 缺省仍然按"刚开始"处理，但**调用方有真状态就必须传**。
-   */
   status?: TaskProgressStatus;
-  /**
-   * **生产方声明**：报出这一条更新时，这些步骤已经确实做完了。
-   *
-   * 与"看到下一步就猜上一步完成"的关键区别是**谁在做判断**：这里由生产方
-   * （执行器适配层）按它自己真实走过的顺序声明，时间线层只是照办。
-   * 时间线层不允许自己推导这件事 —— 推导出来的"完成"会写在用户看得见的界面上。
-   */
   completes?: string[];
 };
 
-/**
- * 服务端事件 → 时间线更新。
- *
- * 有 `event` 时**按事件整体派生**：阶段、状态、计数、目标、工具名、事实全部来自
- * 同一条结构化事件，不是逐字段手挑。手挑的写法已经漏过一次字段（`bridgeTool`），
- * 那种缺陷在界面上看不出原因，只能靠"整条带着"从结构上消除。
- */
 export function readonlyActivityUpdate(progress: WpsReadonlyTurnProgress): WpsActivityUpdate {
   const labels = {
     reading: "读取已授权数据",
@@ -85,15 +81,20 @@ export function readonlyActivityUpdate(progress: WpsReadonlyTurnProgress): WpsAc
       label: event.title || labels[progress.stage],
       phase: event.phase,
       status: event.status,
-      detail: event.detail ?? event.summary ?? undefined,
+      note: event.summary ?? event.trace?.summary ?? undefined,
+      detail: event.detail ?? undefined,
       toolName: event.toolName ?? undefined,
       actionType: event.actionType ?? undefined,
       target: event.target ?? undefined,
       current: event.current ?? undefined,
       total: event.total ?? undefined,
       unit: event.unit ?? undefined,
+      trace: event.trace
+        ? { ...event.trace, id: `${event.stepId}:${event.trace.kind}` }
+        : undefined,
       pythonResult: event.pythonResult ?? undefined,
       pythonCode: event.pythonCode ?? undefined,
+      thinking: event.thinking ?? undefined,
       facts: event.facts ?? undefined
     };
   }
@@ -106,6 +107,7 @@ export function readonlyActivityUpdate(progress: WpsReadonlyTurnProgress): WpsAc
       : progress.stage === "answering" ? "planning"
         : progress.stage === "calculating" ? "executing" : "preflight",
     status: progress.status,
+    note: progress.note,
     detail: progress.message,
     toolName: progress.toolName,
     target: progress.sheetName ? { sheet: progress.sheetName } : undefined,
@@ -171,17 +173,24 @@ export function startWpsActivity(update: WpsActivityUpdate, now = Date.now()): A
     status,
     completes: _completes,
     pythonCode: codeEvent,
+    thinking: thinkingEvent,
     ...step
   } = update;
   const pythonCode = codeEvent
     ? applyPythonCodeEvent(null, codeEvent, DEFAULT_PYTHON_CODE_LIMITS).artifact
     : undefined;
+  const thinking = thinkingEvent
+    ? applyThinkingStreamEvent(null, thinkingEvent, DEFAULT_THINKING_STREAM_LIMITS)
+    : undefined;
   return {
     operationId,
     sequence,
     steps: [{
-      ...step,
+      ...definedFields(step),
+      id: update.id,
+      label: update.label,
       ...(pythonCode ? { pythonCode } : {}),
+      ...(thinking ? { thinking } : {}),
       status: status ?? "started",
       elapsedMs: 0,
       startedAt: now
@@ -228,8 +237,17 @@ export function advanceWpsActivity(
   now = Date.now()
 ): ActivityLog {
   const timeline = asTimeline(log);
-  const { operationId, sequence, status, completes, pythonCode: codeEvent, ...stepUpdate } = update;
+  const {
+    operationId,
+    sequence,
+    status,
+    completes,
+    pythonCode: codeEvent,
+    thinking: thinkingEvent,
+    ...stepUpdate
+  } = update;
   const incoming = status ?? "progress";
+  const cleanUpdate = definedFields(stepUpdate);
 
   const withDeclared = (next: ActivityLog): ActivityLog => {
     if (!completes?.length) return next;
@@ -248,11 +266,10 @@ export function advanceWpsActivity(
       { operationId, stepId: update.id, sequence, status: incoming, title: update.label },
       (existing) => ({
         ...(existing ?? {}),
-        ...stepUpdate,
+        ...cleanUpdate,
         id: update.id,
+        label: update.label || existing?.label || "",
         status: incoming,
-        // 代码工件由共享层归并：同一 stepId 的"校验 → 执行 → 完成"只更新一个
-        // 工件；重放不会把同一段代码粘两遍，也不会丢掉"被执行的是哪一版"。
         pythonCode: codeEvent
           ? applyPythonCodeEvent(
               existing?.pythonCode ?? null,
@@ -260,7 +277,13 @@ export function advanceWpsActivity(
               DEFAULT_PYTHON_CODE_LIMITS
             ).artifact
           : existing?.pythonCode,
-        // 单段口径：`startedAt` 是这一段（含恢复时带来的累计）的起点。
+        thinking: thinkingEvent
+          ? applyThinkingStreamEvent(
+              existing?.thinking ?? null,
+              thinkingEvent,
+              DEFAULT_THINKING_STREAM_LIMITS
+            )
+          : existing?.thinking,
         elapsedMs: Math.max(0, now - (existing?.startedAt ?? now)),
         startedAt: existing?.startedAt ?? now
       }),
@@ -278,9 +301,28 @@ export function advanceWpsActivity(
   }
   const next: ActivityStep = {
     ...(existing ?? {}),
-    ...stepUpdate,
+    ...cleanUpdate,
     id: update.id,
+    label: update.label || existing?.label || "",
     status: incoming,
+    ...(codeEvent
+      ? {
+          pythonCode: applyPythonCodeEvent(
+            existing?.pythonCode ?? null,
+            codeEvent,
+            DEFAULT_PYTHON_CODE_LIMITS
+          ).artifact
+        }
+      : {}),
+    ...(thinkingEvent
+      ? {
+          thinking: applyThinkingStreamEvent(
+            existing?.thinking ?? null,
+            thinkingEvent,
+            DEFAULT_THINKING_STREAM_LIMITS
+          )
+        }
+      : {}),
     elapsedMs: existing && isTerminalStatus(existing.status)
       ? existing.elapsedMs : Math.max(0, now - (existing?.startedAt ?? now)),
     startedAt: isTerminalStatus(incoming) ? undefined : existing?.startedAt ?? now

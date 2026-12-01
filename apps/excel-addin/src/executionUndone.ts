@@ -32,15 +32,19 @@ function messageBelongsToWorkbook(message: ChatMessage): boolean {
  */
 export function markWorkbookExecutionUndone(
   messages: readonly ChatMessage[],
-  snapshot: { executionId?: string | undefined; planId: string }
+  snapshot: { executionId?: string | undefined; planId: string },
+  options?: { abandoned?: boolean }
 ): UndoneMarking {
+  const abandoned = options?.abandoned === true;
   // 精确匹配优先：有 executionId 的快照只标 executionId 命中的那一条。
   if (snapshot.executionId) {
     let matched = false;
     const result = messages.map((message) => {
       const hit = message.executedExecutionId === snapshot.executionId;
       if (hit) matched = true;
-      return hit ? { ...message, executionUndone: true } : message;
+      return hit
+        ? { ...message, executionUndone: true, ...(abandoned ? { executionAbandoned: true } : {}) }
+        : message;
     });
     return { messages: result, ambiguous: !matched };
   }
@@ -59,7 +63,9 @@ export function markWorkbookExecutionUndone(
   const target = candidates[0];
   return {
     messages: messages.map((message) =>
-      message === target ? { ...message, executionUndone: true } : message
+      message === target
+        ? { ...message, executionUndone: true, ...(abandoned ? { executionAbandoned: true } : {}) }
+        : message
     ),
     ambiguous: false
   };

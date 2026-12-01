@@ -1,5 +1,11 @@
 # Windows 原生双视图条
 
+## Excel 保留侧栏时的备用布局
+
+原生对比条可用时，继续使用等宽的左右外窗。Excel 找不到原生条时，原表窗格显示本次对比的唯一退出入口。前端可在本机的 select-sheet 请求中附上可见侧栏实际宽度 occupiedPaneWidthCssPx。已验证同一原簿和副本、普通视野回读未通过、且两侧仍有足够空间时，宿主为右侧窗格预留所占宽度，再平分剩余空间。重新回读两侧目标格成功才显示备用对比。未通过时返回同一审阅，原副本保留。
+
+此路径使用既有本机窗口桥，适用于未提供 TaskPaneApi 1.1 的版本。旧后端不识别该可选宽度字段，前后端须一起更新。普通 Excel 审阅侧栏若使用 TaskPaneApi 1.1，宽度请求还受实际右窗客户区的一半限制。WPS 沿用自己的窗口适配。
+
 ## 2026-11-15 WPS 后续路线
 
 WPS 按用户后续要求改为普通面板右上角固定退出：对比时收起聊天，保持同一任务挂载，已在独立新簿通过首屏、左窗单击、同副本重入后右窗单击三项。该路线不要求 `ExcelBro.ReviewStrip.Connect`，仍由原生会话桥保护授权对象与真实执行前副本；不代表原生窄条安装或草图顶部标签条已通过。退出后副本和待审阅保留。详见 [结论与证据](WPS_PANEL_COMPARISON_2026-11-15.md)。Excel 沿用下文已有实机通过结论，未重测。下文 WPS SId/组件阻断保留其历史范围。
@@ -71,9 +77,50 @@ powershell -NoProfile -File native/review-strip/register.ps1 -AssemblyPath <固�
 powershell -NoProfile -File native/review-strip/register.ps1 -AssemblyPath <同一固定候选目录>/ExcelBro.ReviewStrip.dll -HostKind Wps
 ```
 
-注册脚本只登记当前用户固定 ProgID/CLSID，LoadBehavior=0 按需加载，不重启、连接或刷新现有宿主，不修改 Office/WPS 信任设置。发现别的组件路径拥有同一类时停止。WPS 的加载项注册位置是否被当前发行版识别仍须单列验证。当前通用安装包尚未自动部署此组件，不得把常规安装完成视为本功能就绪；本次走隔离内部候选手动注册。
+注册脚本只登记当前用户固定 ProgID/CLSID，LoadBehavior=0 按需加载，不重启、连接或刷新现有宿主，不修改 Office/WPS 信任设置。发现别的组件路径拥有同一类时停止。WPS 的加载项注册位置是否被当前发行版识别仍须单列验证。
 
-更新已有本项目组件可显式传 `-UpgradeFromAssemblyPath <已核实的旧 DLL>`；必须与现有 CodeBase 精确匹配、程序集名正确，默认仍拒绝替换其他安装。应先保存登记备份。已加载的 .NET 组件不保证在同一宿主进程热更新，不能以新磁盘文件或登记代替实际实现版本/行为证据。
+**2026-11-25 补上交付链路**：此前通用安装包既不携带也不登记这个组件，「常规安装完成」与「日常入口能用原生条」之间没有联系，而缺项时宿主不报错、面板只会退回宽侧栏，等于静默降级。现在 `packaging/build_installer.ps1` 把 `build.ps1` 的产物打进 `Native\ReviewStrip\<version>\` 并附带 `register.ps1`，`install_tasks.ps1` 在安装末尾 `-Ensure`、卸载时 `-Unregister`（缺组件或缺脚本即安装失败）。运行期缺项时服务端先 `-Ensure` 再让宿主刷新：`server/app/native_review_strip_registration.py` 只做只读判定，写登记仍只有 `register.ps1` 一个入口。
+
+判据补充（本机实证）：宿主**只在启动时**按登记列出 COM 加载项，之后 `COMAddIns.Update()` 只**新增**，从不会把已消失的项补回来。所以「同一份安装、日常打开/复用进程漏载」不是会话缓存问题，而是那一刻登记不完整——宿主键、两个类的 `InprocServer32`、`CodeBase` 指向的文件三者缺一即静默少一项。`-Ensure` 只补缺项与悬空指向，指向另一份**存在**的同组件文件时保留现状；`-Unregister` 只删指向给定文件的键，别处拥有的登记整体跳过。
+
+**2026-11-25 补上「原因不许被折成一句」**：登记补齐后仍有两次面板失败，本地日志只有一行 `open → STRIP_COMPONENT_UNAVAILABLE`，界面只有「Excel 未能载入本机原生对比栏」。分段探针在同一进程读到 `Connect=True`、`Object` 有值、`ProtocolVersion=1`、`FactoryReady=True`，说明组件是好的，被吞掉的是**组件自己说的原因**。三处一起改：
+
+- 组件调用统一走 `_call_component`，从 COM 异常的 `excepinfo` 与文本里取 `STRIP_*`，命中白名单才原样上报，未命中的仍折成 `STRIP_COMPONENT_UNAVAILABLE`（不让未知码冒充已知结论）。白名单是「窗口摆放与身份」这一族：`STRIP_PAIR_NOT_LEFT_RIGHT` / `STRIP_FRAME_UNAVAILABLE` / `STRIP_OWNER_CHANGED`，前端 `safeStripCodes` 同步并各有中文原因，不再落到「未能载入」。`STRIP_INVALID_REQUEST` / `STRIP_BUTTON_CLIPPED` 仍折：前端没有对应用户可处理的动作，出现了说明请求构造或尺寸判据本身要改。
+- 失败记录不再只有 `code`：`WindowLayoutError` 可带 `detail`（`stage` / `step` / `reads` / `error` / `hresult` / `rects` / `pid`），`record_failure` 把它写进同一行 JSONL。**只落本机文件**：HTTP 响应仍是那句固定文案，坐标与句柄不出本机。理由是「折成泛化码」时 `code` 本身不含信息，不写阶段就只能靠猜。
+- 冷连接时 `addin.Connect = True` 是**异步**的，返回时 `OnConnection` 可能没跑完，紧跟着读 `Object` / `FactoryReady` 会把正常冷连接误判成组件不可用。改成有界等待（`_COMPONENT_OBJECT_SECONDS=1.5` / `_COMPONENT_FACTORY_SECONDS=1.0`），超时仍按原判据报错，不当成功。
+- 失败落 `%LOCALAPPDATA%\Excel Bro\logs\native-review-strip.jsonl`（`{utc,action,code}`，不含路径与单元格），控制台另有一行 `component=ready` / `component step=<object|protocol|factory>` / `component-call code=…`，方便区分「没就绪」与「组件拒绝」。
+
+实测（可复用脚本 `outputs/excel-daily-strip-registration-20261125/open_pair_trial.py`）：同一份代码，两窗**没并排**时 `/open` 返回 409 `STRIP_PAIR_NOT_LEFT_RIGHT`；把两窗左右各半屏后同一序列返回 `200 ready → state ready → close closed`。改前这两种情况在界面上是同一句「未能载入」。
+
+尚未闭环：用户那次面板失败的真实 `code` **还没取到** —— 运行中的后端仍是改动前启动的进程，必须重启后点一次，日志才会给出 `component-call code=`。组件侧另有一处待修（见下）。
+
+**2026-11-25 第三次点击（14:01:55）拿到真原因：`STRIP_BUTTON_CLIPPED`**
+
+```json
+{"utc":"2026-11-25T14:01:55","action":"open","code":"STRIP_COMPONENT_UNAVAILABLE",
+ "detail":{"stage":"call","code":"STRIP_BUTTON_CLIPPED",
+           "rects":{"copy":[0,0,1440,1704],"original":[1440,0,2880,1704]}}}
+```
+
+两窗是**标准左右半屏**（1440+1440，物理像素），`VerifyPair` 不是问题；组件挂条时判定「退出按钮被裁掉」。原因在 XLDESK：条挂在 `XLDESK` 里占一行，宽度就是 XLDESK 客户区宽；而**聊天窗格停靠在原表窗口内**，把 XLDESK 压窄。本机实测（`outputs/excel-daily-strip-registration-20261125/measure_strip_fit.py`，per-monitor v2，物理像素）：DPI 192，窗口全屏 2893 宽时窗格占 ≈1201、XLDESK 1678；失败时原表窗口只有 1440 宽，窗格仍占 ≈1200 ⇒ XLDESK ≈ 240。而 `StripControl.FitsContent` 要求 `caption.Right + 6 ≤ button.Left`，即宽度 ≥ 551（caption 217 + 6 + button 304 + margin 12）。240 < 551 ⇒ 必被裁。
+
+这解释了为什么脚本能过、面板必失败：脚本的两个窗口里都没有窗格。也解释了三次失败完全一致（不是竞态）。
+
+修复（`compactReviewPane.ts`）：挂条失败且 code 是 `STRIP_BUTTON_CLIPPED` 时，**先收起聊天窗格再挂一次** —— 窗格本来在挂条成功后立刻就要收起（`runNativeReviewStrip` 的 read → hide → verifyViewport），这里只是把它提前一步。其余失败仍留在面板里报错（含 `STRIP_ADDIN_NOT_DISCOVERED` 的「两侧已定位」退出），重试再失败则把窗格放回来并报「窗口太窄」。因此 `STRIP_BUTTON_CLIPPED` 也进了服务端白名单与前端 `safeStripCodes`。
+
+仍未做：组件侧对窄窗口的容错（窄时收起 caption 或缩成图标按钮）—— 那要重编 DLL 并重启宿主，单独一轮；有了前端这次的提前收起，正常面板路径不再走窄条。
+
+**组件侧遗留缺陷（已定位、未修）**：`OpenCore` 先 `DeletePanes()`、再 `VerifyPair()`，而 `session`/`state` 只在 `VerifyPair` **之后**才写。若上一次会话成功、下一次 `open` 在 `VerifyPair` 失败，`state` 仍停在 `ready`、`session` 仍是旧值，重试会直接抛 `STRIP_BUSY`，而此前的条已被删、`ReadState` 会对着不存在的东西回 `ready`。修法是把配对校验放在删条之前，并在失败分支显式复位；改 C# 要重编 DLL、重登记、重启宿主，单独一轮做。
+
+升级已有组件时，先以 `-PlanUpgrade` 只读核对旧登记、候选版本、SHA-256 和当前宿主。参数 `-ExpectedSha256` 取自已验候选证据，`-UpgradeFromAssemblyPath` 指向当前登记的同一旧 DLL。只有四个既有的当前用户 COM 类登记都对应这份旧二进制，且 Excel 和 WPS 表格已正常退出，才执行省略 `-PlanUpgrade` 的同一命令。两个宿主共用 COM 类。升级仅更新两种位数下两个类的 `Assembly` 和 `CodeBase`，保留原 `LoadBehavior` 与 Office 恢复、禁用、信任设置。写入或回读失败时尝试还原本次修改过的键，并报告任何回滚失败。保留新旧 DLL 及验收记录。
+
+```powershell
+powershell -NoProfile -File native/review-strip/register.ps1 -HostKind Excel -AssemblyPath <已验新DLL> -ExpectedSha256 <已验SHA256> -UpgradeFromAssemblyPath <当前旧DLL> -PlanUpgrade
+```
+
+升级后从普通 Excel 新簿按固定 ProgID 核对宿主实际发现、连接、`ImplementationVersion` 和两侧窄条挂载，再核对右上角单击退出回到同一次审阅。登记成功无法预判宿主发现；恢复模式继续由 Office 决定可用项。Excel 未发现原生条时，沿已校验的首屏面板退出路径处理。
+
+Windows .NET Framework 的 COM `CodeBase` 沿用 RegAsm 文件 URI 的字面空格。11 月 24 日在同一本机、同一 DLL 和同一安装路径，对照确认 `%20` 会在 Excel 连接阶段返回 `0x80070002`。修正后的 1.0.0.3 已在普通入口验证两侧窄条、单击返回同一待审阅、新进程能重新连接。升级脚本兼容旧登记的两种 URI 拼法，并在回滚时还原每个视图原来的值。[本机实测](../outputs/excel-strip-daily-103-20261124/RESULT.md)
 
 新簿路径、离线日志及原生结果统一保存在 `outputs/a1-native-run-20261114-dualview-strip/`。既有不用 computer use 的约束保持，正常面板的用户点击或本轮另行授权的实机操作完成前，三项按钮指标均记未验。不得重用 FF10、旧 E4 簿或 WPS 旧窗口。
 

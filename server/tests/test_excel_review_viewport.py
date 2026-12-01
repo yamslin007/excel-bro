@@ -67,3 +67,38 @@ def test_current_bridge_runs_alignment_only_after_owned_sheet_selection():
     request=REQUEST.model_copy(update={'copyIdentityVersion':2,'viewport':ExcelReviewViewport(focusRow=2,focusColumn=2,topRow=1,leftColumn=1)})
     service.select_copy_sheet(request)
     native.align_pair_viewport.assert_called_once_with(native.windows[SOURCE],native.windows[COPY],request.viewport)
+
+
+@pytest.mark.parametrize("condition", ["reflow", "already-fit", "ambiguous", "wrong-stage", "still-clipped"])
+def test_visible_fallback_reflows_only_for_one_owned_viewport_readback_failure(condition):
+    from server.app.excel_window_layout import ExcelWindowLayout
+    from server.tests.test_excel_window_layout import REQUEST, SOURCE, COPY, NONCE, HASH
+
+    original = WindowInfo(SOURCE, REQUEST.workbookPathHash, HASH, "Ledger", False)
+    before = WindowInfo(COPY, "", HASH, "Ledger", True, NONCE)
+    native = WindowsExcelWindows.__new__(WindowsExcelWindows)
+    native.keys = lambda: (SOURCE, COPY)
+    native.describe = {SOURCE: original, COPY: before}.get
+    native.select_pair_sheet = Mock()
+    native.position_pair = Mock()
+    receipt = {"original": {}, "copy": {}}
+    refusal = WindowLayoutError("LAYOUT_VIEWPORT_UNVERIFIED" if condition != "ambiguous" else "LAYOUT_WINDOW_CHANGED")
+    refusal.layout_stage = "viewport-binding" if condition == "wrong-stage" else "viewport-readback"
+    native.align_pair_viewport = Mock(side_effect=(
+        [receipt] if condition == "already-fit" else [refusal, refusal if condition == "still-clipped" else receipt]))
+    viewport = ExcelReviewViewport(focusRow=9, focusColumn=1, topRow=6, leftColumn=1, occupiedPaneWidthCssPx=320)
+    request = REQUEST.model_copy(update={"copyIdentityVersion": 2, "viewport": viewport})
+
+    service = ExcelWindowLayout(native)
+    if condition in ("reflow", "already-fit"):
+        assert service.select_copy_sheet(request)["viewport"] == receipt
+    else:
+        with pytest.raises(WindowLayoutError) as failure:
+            service.select_copy_sheet(request)
+        assert failure.value is refusal
+    if condition in ("reflow", "still-clipped"):
+        native.position_pair.assert_called_once_with(SOURCE, COPY, original, before, occupied_pane_width=320)
+        assert native.align_pair_viewport.call_count == 2
+    else:
+        native.position_pair.assert_not_called()
+        assert native.align_pair_viewport.call_count == 1

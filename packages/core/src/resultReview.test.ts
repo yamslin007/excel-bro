@@ -60,6 +60,23 @@ it('a failed pre-write snapshot store disables only comparison after execution, 
  expect(await review.compare('new')).toBe(false);
  expect(await review.confirm('new')).toBe(true);expect(local.execute).toHaveBeenCalledTimes(1);
 });
+it('keeps comparison diagnostics bound to the execution that could not capture its before-image', async () => {
+  const {operations, receipt} = setup();
+  const unavailable = {comparisonUnavailable: '没有执行前副本', comparisonDiagnostic: 'request-for-first-task'};
+  type Before = typeof unavailable | string;
+  const {isCurrent, mark, clearMarker, closeBefore, restore, accepted} = operations;
+  const local: ResultReviewOperations<Before, ResultReviewReceipt, string, string> = {
+    isCurrent, mark, clearMarker, closeBefore, restore, accepted,
+    prepare: async () => unavailable, execute: async () => receipt, showBefore: async () => 'copy',
+  };
+  const review = new ResultReview<Before, ResultReviewReceipt, string, string>();
+  expect(await review.start('first', local)).toBe(true);
+  expect(review.getSnapshot().comparisonDiagnostic).toBe('request-for-first-task');
+  expect(await review.confirm('first')).toBe(true);
+  expect(await review.start('next', {...local, prepare: async () => 'before'})).toBe(true);
+  expect(review.getSnapshot().comparisonUnavailable).toBeUndefined();
+  expect(review.getSnapshot().comparisonDiagnostic).toBeUndefined();
+});
 it('cleans a partial marker on settlement without re-executing the successful result',async()=>{
   for(const decision of ['confirm','discard'] as const){
     const {review,operations,clearMarker}=setup();

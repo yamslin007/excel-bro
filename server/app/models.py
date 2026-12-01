@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import base64
 import binascii
+from dataclasses import dataclass
 import json
 import re
 from datetime import datetime
@@ -160,6 +161,7 @@ class ExcelReviewViewport(BaseModel):
     focusColumn: int = Field(strict=True, ge=1, le=16384)
     topRow: int = Field(strict=True, ge=1, le=1048576)
     leftColumn: int = Field(strict=True, ge=1, le=16384)
+    occupiedPaneWidthCssPx: int | None = Field(default=None, strict=True, gt=0, le=32768)
 
     @model_validator(mode="after")
     def context_contains_focus(self):
@@ -189,7 +191,7 @@ class ExcelReviewLayoutDiagnostic(BaseModel):
                    'original-activation', 'selected-sheet-recheck', 'viewport-binding',
                    'viewport-identity', 'viewport-topology', 'viewport-sync-disable',
                    'viewport-selection', 'viewport-zoom', 'viewport-scroll',
-                   'viewport-sync-restore', 'viewport-readback', 'viewport-final-recheck', 'unknown',
+                   'viewport-sync-restore', 'viewport-readback', 'viewport-rebalance', 'viewport-final-recheck', 'unknown',
                    'suspend-document-binding', 'suspend-link-check', 'suspend-break', 'suspend-window-restore']
     exceptionType: str = Field(pattern=r'^[A-Za-z_][A-Za-z0-9_]{0,63}$')
     errorCode: int | None = Field(default=None, strict=True, ge=-(2**31), le=2**32-1)
@@ -206,7 +208,7 @@ class ExcelSavedReviewFormatDiagnostic(BaseModel):
     model_config = ConfigDict(extra='forbid')
     requestId: str = Field(pattern=r'^[a-f0-9-]{36}$')
     stage: Literal['native-initialize', 'owner-selection', 'owner-recheck', 'document-binding',
-                   'saved-state-before', 'worksheet-binding', 'saved-file-read', 'saved-state-after', 'unknown']
+                   'saved-state-before', 'worksheet-binding', 'saved-file-read', 'live-range-read', 'saved-state-after', 'unknown']
     exceptionType: str = Field(pattern=r'^[A-Za-z_][A-Za-z0-9_]{0,63}$')
     errorCode: int | None = None
     hresult: int | None = None
@@ -263,9 +265,59 @@ class NativeReviewStripCommand(BaseModel):
     session: str = Field(pattern=r"^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$")
 
 
+def _validate_sheet_names(sheets: list[str], selected: str) -> list[str]:
+    """对比表清单：1..8 张、每张 1..31 字（Excel 上限）、互不相同、`selected` 在其中。
+
+    清单是授权范围的**子集**（执行前快照里就有这些表），所以这里只校验形状；
+    「这张表能不能对比」由前端与授权集合决定，不是这一层的判断。
+    """
+    if not 1 <= len(sheets) <= 8:
+        raise ValueError('对比表清单必须是 1 到 8 张工作表。')
+    for name in sheets:
+        if not isinstance(name, str) or not name or len(name) > 31 or '\x00' in name:
+            raise ValueError('工作表名不可用。')
+    if len(set(sheets)) != len(sheets):
+        raise ValueError('对比表清单里不能有重名。')
+    if selected not in sheets:
+        raise ValueError('当前对比表不在清单里。')
+    return sheets
+
+
+class NativeReviewStripOpen(ExcelReviewLayoutPrepareRequest):
+    """`/open` 额外带本次对比的表清单（条上要显示、要能切）。
+
+    只是展示用的名字，不是范围授权：能对比哪些表由执行前快照与授权集合决定。
+    """
+    sheets: list[str] = Field(default_factory=list, max_length=8)
+    selected: str = ''
+
+    @model_validator(mode='after')
+    def _sheets(self):
+        if self.sheets:
+            _validate_sheet_names(self.sheets, self.selected)
+        elif self.selected:
+            raise ValueError('给了当前对比表却没有表清单。')
+        return self
+
+
+class NativeReviewStripConfigure(NativeReviewStripCommand):
+    """宿主回执：两侧已经切到 `selected`，把条上的选中项与禁用状态对齐。"""
+    sheets: list[str] = Field(min_length=1, max_length=8)
+    selected: str
+
+    @model_validator(mode='after')
+    def _sheets(self):
+        _validate_sheet_names(self.sheets, self.selected)
+        return self
+
+
 class NativeReviewStripSession(NativeReviewStripCommand):
     protocolVersion: Literal[1] = 1
     state: Literal['ready', 'exit_requested', 'closed', 'expired', 'unavailable']
+    # 用户在条上点了另一张表：这里给名字，切表由仍持有已核实视图的前端执行。
+    requestedSheet: str | None = None
+    # 条当前显示的是哪张表（`open`/`configure` 回执）。
+    comparisonSheet: str | None = None
 
 
 class ExcelReviewPaneMeasurement(BaseModel):
@@ -1374,14 +1426,39 @@ _QUERY_RANGE_ADDRESS = re.compile(
     r"\$?([A-Za-z]{1,3})\$?([1-9]\d*)(?::\$?([A-Za-z]{1,3})\$?([1-9]\d*))?"
 )
 _QUERY_RANGE_FORBIDDEN_SHEET_CHARS = re.compile(r"[!:/\\?*\[\]]")
+_EXPLICIT_RANGE_IN_TEXT = re.compile(
+    r"(?:(?:'[^'!:/\\?*\[\]]{1,31}'|[A-Za-z0-9_\u4e00-\u9fff-]{1,31})!\$?[A-Za-z]{1,3}\$?[1-9]\d*(?::\$?[A-Za-z]{1,3}\$?[1-9]\d*)?(?![A-Za-z0-9_]))"
+    r"|(?<![A-Za-z0-9_!])\$?[A-Za-z]{1,3}\$?[1-9]\d*:\$?[A-Za-z]{1,3}\$?[1-9]\d*(?![A-Za-z0-9_])"
+)
 
 
-def validate_query_range(value: str) -> str:
-    """校验 `A1:B5` / `来源!A1:B5` 形态的只读区域，返回去空白后的原写法。
+@dataclass(frozen=True)
+class QueryRangeRect:
+    """单个 A1 矩形区域的确定性几何解析结果（镜像 core/queryRange.ts 的 QueryRect）。"""
 
-    只接受**单个矩形**：列字母 + 行号都要写。整列（`A:A`）、整行（`1:5`）、
-    命名区域、多区域一律拒绝 —— 它们会让"区域外数据不参与计算"这条承诺失效。
-    """
+    raw: str
+    sheet: str | None
+    address: str
+    start_row: int
+    end_row: int
+    start_column: int
+    end_column: int
+
+    @property
+    def row_count(self) -> int:
+        return self.end_row - self.start_row + 1
+
+    @property
+    def column_count(self) -> int:
+        return self.end_column - self.start_column + 1
+
+    @property
+    def cell_count(self) -> int:
+        return self.row_count * self.column_count
+
+
+def parse_query_range_rect(value: str) -> QueryRangeRect:
+    """解析并校验 `A1:B5` / `来源!A1:B5` 形态的单个 A1 矩形区域及确定性格数。"""
     text = (value or "").strip()
     if not text:
         raise ValueError("区域不能为空字符串；不限定区域时请省略 range")
@@ -1397,23 +1474,61 @@ def validate_query_range(value: str) -> str:
             "区域必须是单个 A1 矩形（如 A1:B5）；整列 A:A、整行 1:5、"
             "命名区域和多区域都不支持"
         )
-    start_column = _column_number(match.group(1))
+    start_col_letters = match.group(1).upper()
+    start_column = _column_number(start_col_letters)
     start_row = int(match.group(2))
-    end_column = _column_number(match.group(3) or match.group(1))
+    end_col_letters = (match.group(3) or match.group(1)).upper()
+    end_column = _column_number(end_col_letters)
     end_row = int(match.group(4) or match.group(2))
     if end_row < start_row or end_column < start_column:
         raise ValueError("区域的结束行列不能小于起始行列")
     if end_row > QUERY_RANGE_MAX_ROW or end_column > QUERY_RANGE_MAX_COLUMN:
         raise ValueError("区域超出工作表边界")
+    sheet: str | None = None
     if len(parts) == 2:
-        sheet = parts[0].strip()
-        if len(sheet) >= 2 and sheet.startswith("'") and sheet.endswith("'"):
-            sheet = sheet[1:-1]
-        if not sheet:
+        raw_sheet = parts[0].strip()
+        if len(raw_sheet) >= 2 and raw_sheet.startswith("'") and raw_sheet.endswith("'"):
+            raw_sheet = raw_sheet[1:-1].replace("''", "'")
+        if not raw_sheet:
             raise ValueError("区域里的工作表名为空")
-        if _QUERY_RANGE_FORBIDDEN_SHEET_CHARS.search(sheet):
+        if _QUERY_RANGE_FORBIDDEN_SHEET_CHARS.search(raw_sheet):
             raise ValueError("工作表名包含不允许的字符")
-    return text
+        sheet = raw_sheet
+    canonical_address = (
+        f"{start_col_letters}{start_row}"
+        if (match.group(3) is None and match.group(4) is None)
+        else f"{start_col_letters}{start_row}:{end_col_letters}{end_row}"
+    )
+    return QueryRangeRect(
+        raw=text,
+        sheet=sheet,
+        address=canonical_address,
+        start_row=start_row,
+        end_row=end_row,
+        start_column=start_column,
+        end_column=end_column,
+    )
+
+
+def extract_explicit_query_ranges(text: str) -> list[QueryRangeRect]:
+    """从自然语言指令中提取用户显式给出的合法 A1 区域列表。"""
+    found: list[QueryRangeRect] = []
+    for match in _EXPLICIT_RANGE_IN_TEXT.finditer(text or ""):
+        token = match.group(0)
+        try:
+            found.append(parse_query_range_rect(token))
+        except ValueError:
+            continue
+    return found
+
+
+def validate_query_range(value: str) -> str:
+    """校验 `A1:B5` / `来源!A1:B5` 形态的只读区域，返回去空白后的原写法。
+
+    只接受**单个矩形**：列字母 + 行号都要写。整列（`A:A`）、整行（`1:5`）、
+    命名区域、多区域一律拒绝 —— 它们会让"区域外数据不参与计算"这条承诺失效。
+    """
+    return parse_query_range_rect(value).raw
 
 
 class CalculatedSource(BaseModel):
@@ -3206,7 +3321,7 @@ IntentCheckResponse = Annotated[
 class PlanRequest(BaseModel):
     turnId: TurnId | None = None
     # Bound before planning, independent of terminal tool arguments. Not a
-    # permission to write; execution still requires the existing confirmation.
+    # permission to write; execution still checks scope, identity and recovery.
     planningGoal: Literal["read_only", "write_preview"] | None = None
     prompt: str = Field(min_length=2, max_length=4000)
     taskContext: AgentTaskContext | None = None
@@ -3264,6 +3379,42 @@ class PlanningPauseAck(BaseModel):
     turnId: str
     # Receipt of the stop request, not proof that worker cleanup has finished.
     pauseRequested: bool
+
+
+class PlanningSourceInvalidationRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    turnId: TurnId
+    hostId: Literal["excel-office", "wps-et"]
+    expectedRevision: int = Field(ge=1)
+    workbookIdentity: str = Field(min_length=5, max_length=4000)
+    authorizedSheetNames: list[str] = Field(min_length=1, max_length=200)
+    checkpointSourceFingerprint: str = Field(min_length=1, max_length=400)
+    checkpointKey: str = Field(pattern=r"^[0-9a-f]{64}$")
+    sourceVerification: Literal["verified", "failed"]
+    sourceFingerprint: str | None = Field(default=None, min_length=1, max_length=400)
+
+    @model_validator(mode="after")
+    def validate_evidence(self) -> "PlanningSourceInvalidationRequest":
+        if not self.workbookIdentity.strip() or not self.checkpointSourceFingerprint.strip():
+            raise ValueError("来源失效通知缺少原任务归属")
+        if any(not name.strip() for name in self.authorizedSheetNames):
+            raise ValueError("授权成员不能包含空表名")
+        if self.sourceVerification == "verified" and not (self.sourceFingerprint or "").strip():
+            raise ValueError("已核实来源时必须提供来源指纹")
+        if self.sourceVerification == "failed" and self.sourceFingerprint is not None:
+            raise ValueError("读取失败时不能声称已取得来源指纹")
+        return self
+
+
+class PlanningSourceInvalidationResult(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    turnId: str
+    status: Literal["waiting_user", "failed"]
+    revision: int
+    invalidated: bool
+    code: Literal["SOURCE_CHANGED", "SOURCE_UNCHANGED", "PLANNING_CONTEXT_EVIDENCE_UNREADABLE"]
+    message: str
+    retryable: bool
 
 
 class PlanningContinueRequest(BaseModel):
@@ -3324,6 +3475,7 @@ class ExecutionTaskOrigin(BaseModel):
 
 
 class OfficeExecutionRegisterRequest(BaseModel):
+    reviewOnly: bool = False
     taskOrigin: ExecutionTaskOrigin | None = None
     operationId: str = Field(
         min_length=8,
@@ -3447,6 +3599,7 @@ class OfficeExecutionDispositionState(BaseModel):
 
 
 class OfficeExecutionStateResponse(BaseModel):
+    reviewOnly: bool = False
     taskOrigin: ExecutionTaskOrigin | None = None
     taskId: str | None = None
     parentOperationId: str | None = None
@@ -4403,8 +4556,23 @@ class PythonCodeEvent(BaseModel):
         return self
 
 
+class ThinkingStreamEvent(BaseModel):
+    """模型实时思考流增量与状态（易失展示，不进持久化账本或恢复契约）。"""
+
+    model_config = ConfigDict(extra="forbid")
+
+    streamId: str = Field(min_length=1, max_length=120)
+    stage: Literal["streaming", "completed"]
+    version: int = Field(default=1, ge=1)
+    delta: str | None = Field(default=None, max_length=4000)
+    text: str | None = Field(default=None, max_length=12000)
+    chars: int | None = Field(default=None, ge=0)
+    textRetained: bool | None = None
+    truncated: bool = False
+
+
 class TaskProgressEvent(BaseModel):
-    """由本地代码构造并校验的用户可见任务进度，不承载模型隐藏推理。"""
+    """由本地代码构造并校验的用户可见任务进度；思考流仅做易失展示，不进持久化恢复账本。"""
 
     schemaVersion: Literal[1] = 1
     operationId: TurnId
@@ -4449,6 +4617,8 @@ class TaskProgressEvent(BaseModel):
     pythonResult: LocalResultCard | None = None
     # Python 代码工件状态（代码正文 + 工件身份 + 阶段），与 pythonResult 分开。
     pythonCode: PythonCodeEvent | None = None
+    # 实时思考流增量（仅随实时 SSE 下发，落盘时脱除 delta/text）。
+    thinking: ThinkingStreamEvent | None = None
     timestamp: str = Field(min_length=1, max_length=64)
 
     @model_validator(mode="after")
@@ -4608,29 +4778,44 @@ class WpsNativeSessionCommand(BaseModel):
     operation: Literal["authorize", "prepare", "commit", "inspect", "discard", "mark", "clearMarks",
                        "showComparison", "readComparison", "hideComparison", "componentInfo",
                        "showPanelComparison", "readPanelComparison", "hidePanelComparison", "configureComparison", "recoveryStatus",
-                       "attachReview", "finishRecoveryReview"]
+                       "attachReview", "finishRecoveryReview", "verifyCalculatedResult", "prepareCalculated", "withdrawRecovery"]
     scope: WpsNativeSessionScope | None = None
     plan: AnalysisPlan | None = None
     trustedLiteral: bool = False
     sheet: str | None = Field(default=None, min_length=1, max_length=31)
     recovery: WpsNativeRecoveryLookup | None = None
     reviewKey: str | None = Field(default=None, pattern=r"^[0-9a-f]{48}$")
+    withdrawalKey: str | None = Field(default=None, pattern=r"^[0-9a-f]{64}$")
+    remainingSheets: list[WpsNativeSessionSheet] | None = Field(default=None, max_length=20)
+    reviewReceipt: str | None = Field(default=None, pattern=r"^[0-9a-f-]{36}$")
     reviewDecision: Literal['confirmed','discarded'] | None = None
+    # The planning task id for verifyCalculatedResult / prepareCalculated. It is
+    # required so the still-valid result reference can be resolved for its owning
+    # task (ownership, TTL and authorization-revision checks), never to authorize a
+    # write by itself.
+    taskId: str | None = Field(default=None, min_length=1, max_length=256)
 
     @model_validator(mode="after")
     def exact_shape(self):
         if (self.scope is not None) != (self.operation in ('authorize','attachReview')):
             raise ValueError("scope only belongs to authorize or attachReview")
-        if (self.plan is not None) != (self.operation == "prepare"):
-            raise ValueError("plan only belongs to prepare")
+        if (self.plan is not None) != (self.operation in ("prepare", "verifyCalculatedResult", "prepareCalculated")):
+            raise ValueError("plan only belongs to prepare, verifyCalculatedResult or prepareCalculated")
         if self.trustedLiteral and self.operation != "prepare":
             raise ValueError("literal only belongs to prepare")
+        if (self.taskId is not None) != (self.operation in ("verifyCalculatedResult", "prepareCalculated")):
+            raise ValueError("taskId only belongs to verifyCalculatedResult or prepareCalculated")
         if self.sheet is not None and self.operation != 'showComparison':
             raise ValueError('sheet only belongs to showComparison')
-        if (self.recovery is not None) != (self.operation in ('recoveryStatus','attachReview')):
-            raise ValueError('recovery only belongs to recoveryStatus or attachReview')
+        if (self.recovery is not None) != (self.operation in ('recoveryStatus','attachReview','withdrawRecovery')):
+            raise ValueError('recovery lookup does not match the operation')
+        for field in (self.withdrawalKey, self.remainingSheets):
+            if (field is not None) != (self.operation == 'withdrawRecovery'):
+                raise ValueError('withdrawRecovery requires its own withdrawal key and remaining sheets')
         if (self.reviewKey is not None) != (self.operation == 'attachReview'):
             raise ValueError('reviewKey only belongs to attachReview')
         if (self.reviewDecision is not None) != (self.operation == 'finishRecoveryReview'):
             raise ValueError('reviewDecision only belongs to finishRecoveryReview')
+        if self.reviewReceipt is not None and self.operation != 'inspect':
+            raise ValueError('reviewReceipt only belongs to inspect')
         return self

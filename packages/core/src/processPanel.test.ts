@@ -26,9 +26,10 @@ describe("单步消息理解的简洁展示", () => {
 });
 
 describe("processPanelExpanded", () => {
-  it("进行中和正常结束都默认收起", () => {
-    expect(processPanelExpanded({ live: true, outcome: null, userChoice: null })).toBe(false);
+  it("进行中默认展开实时环节流，正常结束与主动停止自动收拢", () => {
+    expect(processPanelExpanded({ live: true, outcome: null, userChoice: null })).toBe(true);
     expect(processPanelExpanded({ live: false, outcome: "completed", userChoice: null })).toBe(false);
+    expect(processPanelExpanded({ live: false, outcome: "cancelled", userChoice: null })).toBe(false);
   });
 
   it("等待回答让位于问题，仍允许用户主动展开", () => {
@@ -37,10 +38,10 @@ describe("processPanelExpanded", () => {
     expect(processPanelExpanded({ live: false, outcome: "awaiting_input", userChoice: null })).toBe(true);
   });
 
-  it("失败/中断/取消都不自动收起", () => {
+  it("失败/中断/告警都不自动收起", () => {
     // 反向锚点：把这条判据写成 `!live` 就会让"执行失败"只剩一行标题，
     // 用户必须自己想到去展开才知道停在哪一步。
-    for (const outcome of ["failed", "interrupted", "cancelled", "warning"]) {
+    for (const outcome of ["failed", "interrupted", "warning"]) {
       expect(processPanelExpanded({ live: false, outcome, userChoice: null })).toBe(true);
     }
   });
@@ -102,5 +103,31 @@ describe("foldedProcessLine", () => {
 
   it("空结论有兜底，不产出只有耗时的一行", () => {
     expect(foldedProcessLine({ conclusion: "   ", activeMs: 1_000 })).toBe("已结束 · 1.0s");
+  });
+});
+
+describe("Antigravity 双层运行流与流光焦点（processStepView）", () => {
+  it("单步无代码正常进行中走 lightweight，多步或含 Python 走 checklist", async () => {
+    const { liveStreamVisualMode, liveFocusSummary, isBoilerplateStepNote } = await import("./processStepView");
+    expect(liveStreamVisualMode([{ status: "progress" }], false)).toBe("lightweight");
+    expect(liveStreamVisualMode([{ status: "progress" }], true)).toBe("checklist");
+    expect(liveStreamVisualMode([{ status: "failed" }], false)).toBe("checklist");
+    expect(liveStreamVisualMode([{ status: "completed" }, { status: "progress" }], false)).toBe("checklist");
+
+    expect(isBoilerplateStepNote("先判断是否需要工作簿上下文；尚未读取字段或数据。")).toBe(true);
+    expect(isBoilerplateStepNote("正在按会员等级聚合复购金额")).toBe(false);
+
+    expect(
+      liveFocusSummary([
+        { label: "理解消息", status: "completed", note: "先判断是否需要工作簿上下文；尚未读取字段或数据。" },
+        { label: "隔离分析", status: "progress", pythonCode: { stage: "running" } }
+      ])
+    ).toBe("正在无网络隔离沙箱内执行 Python 分析…");
+
+    expect(
+      liveFocusSummary([
+        { label: "写入汇总表", status: "progress", current: 2, total: 5, unit: "actions" }
+      ])
+    ).toBe("写入汇总表（2 / 5 步）…");
   });
 });

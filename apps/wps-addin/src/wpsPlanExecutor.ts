@@ -67,7 +67,7 @@ import {
   wpsAuthorizedSourceFingerprint,
   type WpsReadAuthorization
 } from "./wpsWorkbookReader";
-import { wpsWriteVersionStatus } from "./wpsWriteVersionGate";
+import { wpsApplicationWriteVersionStatus } from "./wpsWriteVersionGate";
 import { wpsUndoReadbackTargets } from "./wpsAppliedActions";
 import {
   assertWpsVerifiedSetAlignment,
@@ -616,7 +616,7 @@ function overlaps(left: WpsPreparedAction, right: WpsPreparedAction): boolean {
 function workbookIdentity(authorization: WpsReadAuthorization): string {
   const identity = authorization.workbookFullName?.trim();
   if (!identity || !/^[A-Za-z]:\\[^\r\n]+\.xlsx$/i.test(identity)) {
-    throw new Error("WPS 写入只对已保存到本地磁盘的 .xlsx 工作簿开放。请先保存文件。");
+    throw new Error("WPS 写入需要已保存到本地磁盘的 .xlsx 工作簿。请先保存为 .xlsx，核对授权范围，再重新发起任务。原表未写入。");
   }
   return identity.toLowerCase();
 }
@@ -914,7 +914,7 @@ export function isFormatActionType(type: string): type is "setFont" | "setAlignm
 /**
  * 格式动作的预检 + 逐格/逐行快照采集。
  *
- * 与值动作不同：格式动作**不改值/公式**，但为了走通副本审阅（`stageWpsNativeComparison`
+ * 与值动作不同：格式动作**不改值/公式**，但为了记录目标区域的可信前态（执行前快照
  * 会读值矩阵与 `previewFingerprint` 比对"值没被外部改过"），这里仍采集目标区域的
  * **真实值矩阵**作为 `values`/`beforeValues`/`previewFingerprint`。值在格式动作里
  * 保持不变（`values === beforeValues`），回读与撤销的**格式维度**依据是
@@ -1002,7 +1002,7 @@ export function prepareWpsPlan(
   assertFormulaPlanReference(plan);
   if (!capabilities.wpsWrite.enabled) throw new Error("WPS 写入功能当前已由能力开关关闭。");
   const hostVersion = String(application.Version ?? "").trim();
-  if (wpsWriteVersionStatus(hostVersion) === "blocked") {
+  if (wpsApplicationWriteVersionStatus(application) === "blocked") {
     throw new Error(`当前 WPS JSAPI 版本「${hostVersion || "未知"}」尚未开放写入。`);
   }
   const workbook = wpsReadWorkbook(application);
@@ -2397,7 +2397,7 @@ export async function executeWpsPlan(
 ): Promise<WpsUndoRecord> {
   if (!capabilities.wpsWrite.enabled) throw new Error("WPS 写入功能当前已由能力开关关闭。");
   const hostVersion = String(application.Version ?? "").trim();
-  if (hostVersion !== prepared.hostVersion || wpsWriteVersionStatus(hostVersion) === "blocked") {
+  if (hostVersion !== prepared.hostVersion || wpsApplicationWriteVersionStatus(application) === "blocked") {
     throw new Error("WPS 宿主版本已变化或不在当前写入范围，未执行写入。");
   }
   assertWpsPreparedPlanUnchanged(prepared);

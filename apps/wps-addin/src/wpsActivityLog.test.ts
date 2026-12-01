@@ -301,6 +301,70 @@ describe("WPS Python 代码工件", () => {
     );
     expect(log.steps[0].pythonCode?.code).toBe("x = 1");
   });
+
+  it("WPS 同步归并实时思考流与步骤判断依据，且增量更新不冲掉已有 facts/trace", () => {
+    let log = startWpsActivity(
+      readonlyActivityUpdate({
+        turnId: "turn-wps-think",
+        stage: "answering",
+        message: "正在生成操作方案",
+        event: {
+          schemaVersion: 1,
+          operationId: "turn-wps-think",
+          sequence: 1,
+          phase: "planning",
+          stepId: "planning.model",
+          status: "started",
+          title: "正在生成操作方案",
+          summary: "正在结合已授权表结构推导方案",
+          facts: [{ label: "授权表", value: "订单表" }],
+          trace: {
+            kind: "understanding",
+            summary: "锁定订单表金额列",
+            basis: "订单表"
+          },
+          timestamp: "2026-12-01T00:00:00Z"
+        }
+      }),
+      100
+    );
+
+    log = advanceWpsActivity(
+      log,
+      readonlyActivityUpdate({
+        turnId: "turn-wps-think",
+        stage: "answering",
+        message: "正在生成操作方案",
+        event: {
+          schemaVersion: 1,
+          operationId: "turn-wps-think",
+          sequence: 2,
+          phase: "planning",
+          stepId: "planning.model",
+          status: "progress",
+          title: "正在生成操作方案",
+          thinking: {
+            streamId: "think_wps_1",
+            stage: "streaming",
+            version: 1,
+            delta: "先定位金额列在 B 列，再调用 query_table 求和。",
+            chars: 28,
+            textRetained: true,
+            truncated: false
+          },
+          timestamp: "2026-12-01T00:00:01Z"
+        }
+      }),
+      100,
+      300
+    );
+
+    expect(log.steps).toHaveLength(1);
+    expect(log.steps[0].thinking?.text).toBe("先定位金额列在 B 列，再调用 query_table 求和。");
+    expect(log.steps[0].facts).toEqual([{ label: "授权表", value: "订单表" }]);
+    expect(log.steps[0].trace?.summary).toBe("锁定订单表金额列");
+    expect(log.steps[0].note).toBe("正在结合已授权表结构推导方案");
+  });
 });
 
 describe("WPS 生产日志写回守卫", () => {

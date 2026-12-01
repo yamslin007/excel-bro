@@ -3,7 +3,7 @@
 //
 // 用法：node scripts/mutate_excel_format_compat.mjs C1|…|C18|check [restore]
 //
-// 被测机制分六处，各自打不同的判别点：
+// 保留兼容捕获、能力判定和恢复范围的守卫：
 //
 //   ── 兼容捕获/恢复 apps/excel-addin/src/excel.ts ──
 //   C1 `if (needsClear) range.clear(Excel.ClearApplyTo.formats)` 变成空操作
@@ -47,20 +47,7 @@
 //   C9 `formatDirectValueMatches` 把「未直接设置（null）」当成匹配
 //      → 打「未直接设置 ≠ 已设置成默认值」。
 //
-//   ── 副本审阅 apps/excel-addin/src/excelNativeComparison.ts ──
-//   C10 assertExcelNativeComparisonUnchanged 里删掉 copyFormatEvidence 的比对
-//      → 打「副本里的格式被改过必须在写回前被发现」。
-//
-//   ── 兼容副本投影 apps/excel-addin/src/manualReviewFile.ts ──
-//   C11 删掉 `marked.add(address)`
-//      → 打「格式动作真正改变了哪些格，要如实标出来」。
-//
-//   ── 预览阶段提示 apps/excel-addin/src/components/ExcelNativeReviewActions.tsx ──
-//   C12 不再渲染能力提示
-//      → 打「能力检测前移到预览阶段，不能等用户确认后才报笼统错误」。
-//
-// 每次只 apply/restore 一个 SEED；脚本只做 apply / restore 两件事，判据由
-// run_excel_format_compat_mutations.mjs 负责。
+
 import { readFileSync, writeFileSync } from "node:fs";
 import { createHash } from "node:crypto";
 import { fileURLToPath } from "node:url";
@@ -72,18 +59,6 @@ const LF = "\n";
 
 const EXCEL = resolve(REPO, "apps", "excel-addin", "src", "excel.ts");
 const CAPABILITY = resolve(REPO, "apps", "excel-addin", "src", "excelFormatCapability.ts");
-const COMPARISON = resolve(REPO, "apps", "excel-addin", "src", "excelNativeComparison.ts");
-const MANUAL = resolve(REPO, "apps", "excel-addin", "src", "manualReviewFile.ts");
-const COMPONENT = resolve(
-  REPO,
-  "apps",
-  "excel-addin",
-  "src",
-  "components",
-  "ExcelNativeReviewActions.tsx"
-);
-
-// 模板字面量里的 `<<>>` 是 `${` 的占位 —— 直接写 `${` 会被本脚本自己插值掉。
 const DOLLAR = "<<>>";
 
 const MUTATIONS = {
@@ -139,28 +114,6 @@ const MUTATIONS = {
     case "fontItalic":
     case "wrapText":
       return actual === expected || actual == null;`
-  },
-  C10: {
-    file: COMPARISON,
-    seed: `    if (current !== session.copyFormatEvidence) throw error("副本中的格式已变化，请重新生成审阅副本。");`,
-    mutant: `    void current;`
-  },
-  C11: {
-    file: MANUAL,
-    seed: `        if (digest(before) !== digest(after)) marked.add(address);`,
-    mutant: `        void digest(before);
-        void digest(after);`
-  },
-  C12: {
-    file: COMPONENT,
-    // 重定点记录（2026-10-16）：组件里的能力提示被压成单行（`details` 的
-    // `excel-format-capability-detail` 类名与 tone 类一并去掉），旧的多行种子失配。
-    // 只改锚、不改判别点 —— 判别点仍是「这段能力提示一个字都不渲染」（mutant 还是 `{null}`）。
-    seed: `    {formatNotice && <div className="excel-format-capability-notice" role="status">
-      <p className="excel-format-capability-summary">{formatNotice.summary}</p>
-      <details><summary>技术原因</summary><p>{formatNotice.detail}</p></details>
-    </div>}`,
-    mutant: `    {null}`
   },
   C13: {
     file: EXCEL,

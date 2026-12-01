@@ -28,7 +28,7 @@ class Cell:
     def HasFormula(self):return False
     def Select(self):pass
 
-def session_fixture():
+def session_fixture(initially_other=False):
     app=App();original=NS(Name='original',Saved=True,ReadOnly=False)
     copy=NS(Name='before',Saved=False,ReadOnly=False)
     sheet=NS(Name='Selected',Parent=original,ProtectContents=False);before=NS(Name='Selected',Parent=copy,ProtectContents=False)
@@ -40,6 +40,11 @@ def session_fixture():
         return NS(Application=app,ActiveSheet=target,Visible=True,Caption=book.Name,Activate=lambda:None,
                   VisibleRange=NS(Parent=target,Areas=Collection(1),Row=1,Column=1,Rows=NS(Count=30),Columns=NS(Count=8)))
     left,right=window(copy,before),window(original,sheet)
+    if initially_other:
+        source=NS(Name='Source',Parent=original)
+        original.Worksheets.items.append(source)
+        right.ActiveSheet=source
+        sheet.Activate=lambda:setattr(right,'ActiveSheet',sheet)
     original.Windows=Collection(right);copy.Windows=Collection(left)
     app.Workbooks=Collection(original)
     calls=[]
@@ -54,6 +59,12 @@ def session_fixture():
         {'type':'writeValues','sheet':'Selected','range':'C1','values':[[1]]}])
     session.prepare(plan,True);session.commit()
     return session,app,original,sheet,copy,before,left,right,calls,alive
+
+def test_preparation_positions_retained_target_when_source_sheet_was_active():
+    session,_,_,sheet,_,before,_,right,_,_=session_fixture(initially_other=True)
+    assert right.ActiveSheet is sheet
+    assert session.read_panel_comparison()['state']=='suspended'
+    assert sheet.cell.writes==1 and before.cell.writes==0
 
 def test_panel_enter_exit_reenter_retains_same_before_copy_and_pending_write():
     session,app,original,sheet,copy,before,left,right,calls,_=session_fixture()

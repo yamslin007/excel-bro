@@ -1,7 +1,7 @@
 import { describe, expect, it } from 'vitest';
 import capabilities from '../../../config/capabilities.json';
 import {
-  describeCopyDiscardSafety, planTempFileCleanup, reviewCopyCleanupState, reviewCopyCreationSummary, validateTempFilePath,
+  describeCopyDiscardSafety, planTempFileCleanup, reviewCopyCleanupState, validateTempFilePath,
   type ReviewCopyBusinessOutcome, type ReviewCopyCloseOutcome
 } from './reviewCopyLifecycle';
 
@@ -224,31 +224,7 @@ describe('专用临时目录的路径判据', () => {
   });
 });
 
-describe('两端共用：实际创建了什么 / 能不能自动关闭', () => {
-  it('三种副本都不是磁盘文件，且都说得出真正的关闭途径', () => {
-    for (const kind of ['excel-native', 'excel-compat', 'wps-native'] as const) {
-      const summary = reviewCopyCreationSummary(kind);
-      expect(summary.hasDiskFile).toBe(false);
-      expect(summary.created).toContain('未保存');
-      expect(summary.canClose.trim().length).toBeGreaterThan(0);
-    }
-  });
-  it('兼容副本不再宣称"不能自动关闭"，而是本机桥按身份关闭', () => {
-    const compat = reviewCopyCreationSummary('excel-compat');
-    expect(compat.canClose).toContain('本地桥');
-    expect(compat.canClose).toContain('WM_CLOSE');
-    expect(compat.canClose).not.toContain('不能自动关闭');
-    // 兼容副本读不回来 ⇒ 不许宣称"已确认没有额外修改"。
-    expect(compat.canClose).toContain('无法回读');
-    const native = reviewCopyCreationSummary('excel-native');
-    expect(native.canClose).toContain('Window.close');
-    // 原生关闭也必须先说清第三项判断。
-    expect(native.canClose).toContain('逐格回读');
-    const wps = reviewCopyCreationSummary('wps-native');
-    expect(wps.canClose).toContain('Close(false)');
-    expect(wps.canClose).toContain('extra_edits');
-    expect(wps.canClose).toContain('edits_unverified');
-  });
+describe('副本关闭限额', () => {
   it('限额来自能力配置，且只列真正被消费的项（未消费的不当已实现能力）', () => {
     expect(capabilities.reviewCopyLifecycle.closeWaitSeconds).toBeGreaterThan(0);
     expect(capabilities.reviewCopyLifecycle.closePollIntervalMs).toBeGreaterThan(0);

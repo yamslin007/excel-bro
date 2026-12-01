@@ -2,7 +2,7 @@
   "reviewMarkColors": { "fill": "#FFF3B0", "border": "#B8860B" },
   "wpsNativeSession": {
     "enabled": true,
-    "developmentOnly": true,
+    "developmentOnly": false,
     "allowedActions": ["writeValues"],
     "maxCells": 8,
     "maxTargetSheets": 8,
@@ -56,7 +56,9 @@
     "contextRows": 3,
     "contextColumns": 2,
     "maxCells": 20000,
-    "maxBytes": 8388608
+    "maxBytes": 8388608,
+    "maxLivePatternCells": 20000,
+    "maxLivePatternReads": 400
   },
   "nativeReviewStrip": {
     "heightPoints": 24,
@@ -119,6 +121,7 @@
     "maxCells": 1000,
     "chunkRows": 100,
     "verifiedVersionPrefixes": [],
+    "verifiedHosts": [{"version":"12.0","build":29158,"operatingSystem":"Windows (64-bit) NT 10.0"}],
     "developmentVersionPrefixes": [
       "12.0"
     ],
@@ -740,6 +743,18 @@
     "previewLines": 6,
     "collapseAfterLines": 24,
     "maxCopyChars": 20000
+  },
+  "thinkingStream": {
+    "maxCharsPerEvent": 4000,
+    "maxTotalChars": 12000,
+    "previewLines": 5,
+    "flushIntervalMs": 120
+  },
+  "fastRouting": {
+    "messageMaxOutputTokens": 2048,
+    "intentMaxOutputTokens": 4096,
+    "maxKeepaliveConnections": 20,
+    "keepaliveExpirySeconds": 60
   },
   "agentPlanTools": {
     "maxLiteralActions": 50,

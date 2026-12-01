@@ -20,6 +20,15 @@ sys.path.insert(0, str(source))
 os.chdir(source)
 
 if __name__ == '__main__':
+    card_version = None
+    if current.get('recoveryCardEnabled'):
+        from server.app.wps_recovery_card import WpsRecoveryCard
+        WpsRecoveryCard.verified_binary(RuntimeError)
+        os.environ['EXCEL_BRO_WPS_RECOVERY_CARD'] = '1'
+        card_version = WpsRecoveryCard.expected
+    if sys.argv[1:] == ['--check']:
+        print(json.dumps({'recoveryCardVersion': card_version}))
+        sys.exit(0)
     import uvicorn
     class UTCFormatter(logging.Formatter):
         converter = time.gmtime
@@ -32,6 +41,7 @@ if __name__ == '__main__':
     from server.app.main import app
     @app.get('/api/wps/runtime-info')
     def runtime_info():
-        return {'status':'ok','treeSha256':manifest['treeSha256'],'nativeSessionPort':8765}
+        return {'status':'ok','treeSha256':manifest['treeSha256'],'nativeSessionPort':8765,
+                'recoveryCardVersion':card_version}
     logging.info('wps_current_runtime treeSha256=%s nativeSessionPort=8765',manifest['treeSha256'])
     uvicorn.run(app, host='127.0.0.1', port=8765, loop='asyncio', workers=1, log_config=None)

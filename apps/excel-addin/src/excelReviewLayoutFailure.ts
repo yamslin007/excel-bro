@@ -6,12 +6,12 @@ const codes = new Set(['LAYOUT_SELECT_UNAVAILABLE','LAYOUT_UNAVAILABLE','LAYOUT_
   'LAYOUT_VIEWPORT_UNVERIFIED','LAYOUT_VIEWPORT_SPLIT_UNSUPPORTED',
   'LAYOUT_VIEWPORT_TARGET_MISSING','LAYOUT_VIEWPORT_TARGET_DUPLICATE',
   'LAYOUT_VIEWPORT_TOPOLOGY_CHANGED','LAYOUT_VIEWPORT_SYNC_UNVERIFIED','LAYOUT_SUSPEND_UNAVAILABLE',
-  'LAYOUT_DPI_UNAVAILABLE','LAYOUT_POSITION_UNVERIFIED','LAYOUT_ORIGINAL_PLACEMENT_MISSING']);
+  'LAYOUT_DPI_UNAVAILABLE','LAYOUT_POSITION_UNVERIFIED','LAYOUT_POSITION_FAILED','LAYOUT_ORIGINAL_PLACEMENT_MISSING']);
 const stages = new Set(['native-initialize','owner-selection','owner-recheck','sheet-selection',
   'copy-document-binding','original-document-binding','sheet-activation','original-activation',
   'selected-sheet-recheck','viewport-binding','viewport-identity','viewport-topology',
   'viewport-sync-disable','viewport-selection','viewport-zoom','viewport-scroll',
-  'viewport-sync-restore','viewport-readback','viewport-final-recheck','unknown',
+  'viewport-sync-restore','viewport-readback','viewport-rebalance','viewport-final-recheck','unknown',
   'suspend-document-binding','suspend-link-check','suspend-break','suspend-window-restore']);
 const record = (v:unknown):v is Record<string,unknown> => !!v && typeof v === 'object' && !Array.isArray(v);
 const number = (v:unknown):v is number|null => v === null || typeof v === 'number' &&

@@ -749,7 +749,7 @@ class _BridgeFakeSdk:
         return session.deliver(
             operation_id=call["operationId"],
             request_fingerprint=call["requestFingerprint"],
-            host_id="excel-office",
+            host_id=session.binding.host_id,
             workbook_name="测试.xlsx",
             source_fingerprint=self.source_fingerprint,
             result=self.delivered_result,
@@ -844,6 +844,56 @@ def test_sdk_query_table_loop_returns_typed_receipt_then_local_result(
     assert not hasattr(response.localResult, "rows")
     # 整个响应（会进聊天流/账本）不得携带来自源数据的自由文本。
     assert SENTINEL not in response.model_dump_json()
+
+
+@pytest.mark.parametrize("host_id", ["excel-office", "wps-et"])
+def test_sdk_refuses_other_tasks_live_reference_then_compiles_own(monkeypatch, tmp_path, host_id):
+    from server.app.result_submission import RESULT_REF_INVALID_MESSAGE, resolve_result_ref
+
+    task_a, task_b = "turn-first-query", "turn-next-plan"
+    query = ("query_table", {
+        "mode": "aggregate", "groupBy": ["类别"],
+        "metrics": [{"operation": "countRows", "outputName": "数量"}],
+    })
+
+    def query_ref(results):
+        return json.loads(results[0][1]["content"][0]["text"])["resultRef"]
+
+    first = _BridgeFakeSdk(
+        [lambda _: query, lambda results: ("submit_local_result", {"resultRef": query_ref(results)})],
+        task_id=task_a, delivered_result=_result(rows=[["旧", 31]]),
+    )
+    _install(monkeypatch, tmp_path, first)
+    answer = asyncio.run(claude_sdk_agent.run_sdk_plan(
+        _plan_request(turnId=task_a, hostId=host_id, planningGoal="read_only"), _connection()
+    ))
+    old_ref = answer.localResult.resultRef
+
+    def submit(ref):
+        return ("submit_result_plan", {"resultRef": ref, "target": {"sheet": "Sheet1", "range": "D1:E2"}})
+
+    def retry_with_own_result(results):
+        refused = results[1][1]
+        assert refused["is_error"] is True
+        assert refused["content"][0]["text"] == RESULT_REF_INVALID_MESSAGE
+        assert resolve_result_ref(task_a, old_ref).handle == old_ref
+        assert query_ref(results) != old_ref
+        return submit(query_ref(results))
+
+    second = _BridgeFakeSdk(
+        [lambda _: query, lambda _: submit(old_ref), retry_with_own_result],
+        task_id=task_b, delivered_result=_result(rows=[["新", 73]]),
+    )
+    _install(monkeypatch, tmp_path, second)
+    response = asyncio.run(claude_sdk_agent.run_sdk_plan(
+        _plan_request(turnId=task_b, hostId=host_id, planningGoal="write_preview"), _connection()
+    ))
+    new_ref = json.loads(second.tool_results[0]["content"][0]["text"])["resultRef"]
+    assert response.kind == "plan"
+    assert response.plan.localResultRef == new_ref
+    assert [(action.sheet, action.range, action.values) for action in response.plan.actions] == [
+        ("Sheet1", "D1:E2", [["类别", "数量"], ["新", 73]])
+    ]
 
 
 def test_sdk_registers_the_local_tools_and_prunes_host_actions(monkeypatch, tmp_path):

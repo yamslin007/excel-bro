@@ -99,9 +99,12 @@ def test_single_native_intent_continues_same_plan_once_and_only_suffix():
     worker = StaSessionWorker.__new__(StaSessionWorker)
     worker.alive, worker.execution_id, worker.diagnostic_id = alive, 'original-execution', 'test'
     card = NS(expires=time.monotonic()+600, poll=lambda: True)
+    worker.recovery_card_factory = lambda *_: card
+    worker._hold_deadline = card.expires
     assert worker._poll_recovery(session, card) is False
     assert worker.recovery_status['executionId'] == 'original-execution'
     assert worker.recovery_status['planId'] == plan.id
+    assert worker.recovery_status['resumeEntryAvailable'] is False
     assert [target.cell.writes for target in session.targets] == [1,1,1]
     assert [target.cell.value for target in session.targets] == [24,135,99]
     worker._poll_recovery(session, card)

@@ -469,16 +469,20 @@ describe("执行前副本不带入本次审阅标记", () => {
     // 以上三种都是"读数不可信"：一次都不许删（宁可副本多一圈高亮）。
     expect(deleted).toEqual([]);
     // 空句柄：读得出的本次规则照常删，但整个区域仍报"没核实干净"。
-    expect(stageWithCopyConditions({ Count: 2, Item: (index: number) => (index === 1 ? null : ours) }).reviewMarks)
+    expect(stageWithCopyConditions({
+      get Count() { return deleted.length ? 1 : 2; },
+      Item: (index: number) => (index === 1 ? null : ours)
+    }).reviewMarks)
       .toEqual({ cleared: 1, unconfirmed: 1 });
   });
 
   it("副本上的色阶规则不算\"无法核实\"：本次标记照常清掉，不产生假警报", () => {
+    let deleted = false;
     const staged = stageWithCopyConditions({
-      Count: 2,
+      get Count() { return deleted ? 1 : 2; },
       Item: (index: number) => (index === 1
         ? { Type: 3 } // xlColorScale：结构上就没有 Formula1
-        : { Type: 2, Formula1: THIS_RUN, Delete: () => {} })
+        : { Type: 2, Formula1: THIS_RUN, Delete: () => { deleted = true; } })
     });
     expect(staged.reviewMarks).toEqual({ cleared: 1, unconfirmed: 0 });
   });

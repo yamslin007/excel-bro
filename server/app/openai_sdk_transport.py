@@ -12,6 +12,7 @@ import hmac
 import json
 import secrets
 import socket
+from collections.abc import Awaitable, Callable
 from contextlib import asynccontextmanager, nullcontext
 from dataclasses import dataclass
 from typing import AsyncIterator
@@ -27,6 +28,7 @@ from starlette.routing import Route
 from .capabilities import capability_float, capability_int
 from .llm.config import ModelConnection
 from .llm.errors import LLMError, LLMHTTPStatusError, LLMResponseError, LLMTimeoutError, LLMTransportError, LLMUsageLimitError, model_usage_error_code
+from .llm.http_pool import get_shared_http_client
 from .openai_sdk_protocol import CompletionStream, ProtocolError, event, request_payload, sse
 
 
@@ -113,17 +115,23 @@ class _LocalServer(uvicorn.Server):
 
 
 @asynccontextmanager
-async def openai_sdk_transport(connection: ModelConnection):
+async def openai_sdk_transport(
+    connection: ModelConnection,
+    *,
+    on_stream_delta: Callable[[str, str], Awaitable[None]] | None = None,
+    on_turn_start: Callable[[], None] | None = None,
+    terminal_event: asyncio.Event | None = None,
+):
     endpoint = completion_url(connection.base_url)
     binding = TransportBinding("", secrets.token_urlsafe(32))
     max_request = capability_int("openaiSdkTransport", "maxRequestBytes")
     max_response = capability_int("openaiSdkTransport", "maxResponseBytes")
     max_requests = capability_int("openaiSdkTransport", "maxRequests")
+    req_timeout = httpx.Timeout(capability_float("openaiSdkTransport", "requestTimeoutSeconds"))
     count = 0
     active: set[asyncio.Task] = set()
     responses: set[httpx.Response] = set()
-    client = httpx.AsyncClient(timeout=httpx.Timeout(capability_float("openaiSdkTransport", "requestTimeoutSeconds")),
-        follow_redirects=False, trust_env=urlsplit(endpoint).hostname not in {"127.0.0.1", "localhost", "::1"})
+    client = get_shared_http_client(url=endpoint)
 
     def failure(error: LLMError, status: int = 400):
         binding.error = error
@@ -137,7 +145,6 @@ async def openai_sdk_transport(connection: ModelConnection):
         if count >= max_requests:
             return failure(LLMUsageLimitError("MODEL_TURN_LIMIT"), 429)
         count += 1
-        binding.error = None
         current = asyncio.current_task()
         active.add(current)
         upstream = None
@@ -151,14 +158,30 @@ async def openai_sdk_transport(connection: ModelConnection):
             if not isinstance(incoming, dict):
                 raise ProtocolError("模型请求必须是对象。")
             if incoming.get("stream") is not True:
+                if binding.error is not None:
+                    return JSONResponse({"type": "error", "error": {"type": "invalid_request_error", "message": str(binding.error)}}, status_code=400)
                 return failure(ProtocolError("SDK 适配通道要求流式请求。"))
+            binding.error = None
+            if terminal_event is not None and terminal_event.is_set():
+                # 终结工具已在本进程通过校验并保存结果，无需再请求上游模型生成收尾确认文本。
+                async def synthetic_end_turn():
+                    converter = CompletionStream(connection.model, [])
+                    yield sse(converter.start())
+                    for item in converter.feed({"choices": [{"index": 0, "delta": {"content": "已完成。"}, "finish_reason": None}]}):
+                        yield sse(item)
+                    for item in converter.feed({"choices": [{"index": 0, "delta": {}, "finish_reason": "stop"}]}):
+                        yield sse(item)
+                    for item in converter.end():
+                        yield sse(item)
+
+                return StreamingResponse(synthetic_end_turn(), media_type="text/event-stream", headers={"Cache-Control": "no-store"})
             payload = request_payload(incoming, connection.model,
                 max_tokens=capability_int("openaiSdkTransport", "maxOutputTokens"), supports_vision=connection.supports_vision)
             headers = {"Content-Type": "application/json", "Accept": "text/event-stream"}
             if connection.api_key:
                 headers["Authorization"] = "Bearer " + connection.api_key
             for attempt in range(3):
-                upstream = await client.send(client.build_request("POST", endpoint, json=payload, headers=headers), stream=True)
+                upstream = await client.send(client.build_request("POST", endpoint, json=payload, headers=headers, timeout=req_timeout), stream=True)
                 if upstream.is_success:
                     break
                 raw_error = await _bounded_error(upstream)
@@ -179,12 +202,32 @@ async def openai_sdk_transport(connection: ModelConnection):
                 task = asyncio.current_task()
                 active.add(task)
                 converter = CompletionStream(connection.model, payload.get("tools", []))
+                if on_turn_start is not None:
+                    on_turn_start()
                 try:
                     yield sse(converter.start())
                     if "text/event-stream" not in upstream.headers.get("content-type", ""):
                         raise ProtocolError("模型接口未按请求返回 SSE 流；请检查流式响应支持。")
                     async for chunk in completion_chunks(upstream, max_response):
+                        if on_stream_delta is not None and isinstance(chunk, dict):
+                            choices = chunk.get("choices")
+                            if isinstance(choices, list) and len(choices) == 1 and isinstance(choices[0], dict):
+                                raw_delta = choices[0].get("delta")
+                                if (
+                                    isinstance(raw_delta, dict)
+                                    and not raw_delta.get("reasoning_content")
+                                    and isinstance(raw_delta.get("reasoning"), str)
+                                    and raw_delta["reasoning"]
+                                ):
+                                    await on_stream_delta(raw_delta["reasoning"], "thinking")
                         for item in converter.feed(chunk):
+                            if on_stream_delta is not None and item.get("type") == "content_block_delta":
+                                delta_payload = item.get("delta")
+                                if isinstance(delta_payload, dict):
+                                    if delta_payload.get("type") == "thinking_delta" and isinstance(delta_payload.get("thinking"), str):
+                                        await on_stream_delta(delta_payload["thinking"], "thinking")
+                                    elif delta_payload.get("type") == "text_delta" and isinstance(delta_payload.get("text"), str):
+                                        await on_stream_delta(delta_payload["text"], "text")
                             yield sse(item)
                     for item in converter.end():
                         yield sse(item)
@@ -236,7 +279,6 @@ async def openai_sdk_transport(connection: ModelConnection):
             await asyncio.gather(*list(active), return_exceptions=True)
         for response in list(responses):
             await response.aclose()
-        await client.aclose()
         if server is not None:
             server.should_exit = True
         if server_task is not None:

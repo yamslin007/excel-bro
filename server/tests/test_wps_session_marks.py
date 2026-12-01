@@ -66,6 +66,67 @@ def test_ambiguous_partial_add_is_cleanable_without_adding_again():
     assert s.clear_review_marks()['markerCount']==0 and conditions.items==[user]
 
 
+def test_add_that_returns_null_uses_the_created_rule_and_keeps_other_rules():
+    session, plan, _, _, sheet, _ = setup()
+    conditions, user_rule = attach(sheet.cell)
+    peer_rule = conditions.Add(2, 0, '=N("EB_REVIEW_other")=0')
+    color_scale = NS(Type=3)
+    conditions.items.append(color_scale)
+    add = conditions.Add
+
+    def add_without_handle(*args):
+        add(*args)
+        return None
+
+    conditions.Add = add_without_handle
+    session.prepare(plan, True)
+    session.commit()
+    assert session.mark_review()['markerCount'] == 1
+    assert conditions.adds == 3 and sheet.cell.writes == 1
+    assert session.clear_review_marks()['markerCount'] == 0
+    assert conditions.items == [user_rule, peer_rule, color_scale]
+
+
+@pytest.mark.parametrize('fault', ['no_count', 'negative_count', 'text_count', 'fractional_count',
+                                  'null_item', 'unknown_type', 'missing_formula', 'empty_formula', 'duplicate'])
+def test_unverifiable_range_blocks_all_deletion_and_can_retry_without_rewriting(fault):
+    session, plan, *_ = fixture()
+    session.prepare(plan, True)
+    for target in session.targets:
+        attach(target.cell)
+    session.commit()
+    assert session.mark_review()['markerCount'] == 3
+    collections = [target.cell.FormatConditions for target in session.targets]
+    last = session.targets[-1].cell
+    actual = collections[-1]
+    rule = actual.items[-1]
+    count = {'no_count': None, 'negative_count': -1, 'text_count': '2', 'fractional_count': 2.5}
+    if fault in count:
+        last.FormatConditions = NS(Count=count[fault], Item=actual.Item)
+    elif fault == 'null_item':
+        last.FormatConditions = NS(Count=actual.Count, Item=lambda i: actual.Item(i) if i == 1 else None)
+    elif fault == 'unknown_type':
+        rule.Type = 99
+    elif fault in ('missing_formula', 'empty_formula'):
+        rule.Formula1 = None if fault == 'missing_formula' else ''
+    elif fault == 'duplicate':
+        actual.Add(2, 0, session.mark_formula)
+
+    with pytest.raises(NativeSessionError, match='SESSION_MARK_CHANGED'):
+        session.clear_review_marks()
+    assert [len(collection.items) for collection in collections] == [2, 2, 3 if fault == 'duplicate' else 2]
+    assert [target.cell.writes for target in session.targets] == [1, 1, 1]
+
+    last.FormatConditions = actual
+    rule.Type = 2
+    rule.Formula1 = session.mark_formula
+    if fault == 'duplicate':
+        actual.items[-1].Delete()
+    assert session.clear_review_marks()['markerCount'] == 0
+    assert [len(collection.items) for collection in collections] == [1, 1, 1]
+    assert [target.cell.writes for target in session.targets] == [1, 1, 1]
+
+
 @pytest.mark.parametrize('operation', ['mark_review', 'clear_review_marks'])
 @pytest.mark.parametrize('loss', ['replace', 'disconnect', 'reopen'])
 def test_identity_loss_rejects_all_marker_mutations_and_never_touches_replacement(operation,loss):

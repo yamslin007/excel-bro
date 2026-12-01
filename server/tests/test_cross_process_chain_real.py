@@ -46,6 +46,7 @@ from pathlib import Path
 from typing import Any
 
 import pytest
+from openpyxl.utils.cell import range_boundaries
 
 from server.app.main import app
 from server.app.models import PlanRequest
@@ -390,11 +391,13 @@ async def _run_cross_process_chain(host: HostDouble) -> dict[str, Any]:
     # ⑦ 白名单计划编译：真实 `compile_result_plan`（不预制 AnalysisPlan）。
     item = local_results.local_results.resolve(TASK_ID, result_ref)
     assert item is not None, "结果未登记进 local_results"
+    assert item.task_id == TASK_ID
     plan = compile_result_plan(
         item, plan_request, target_sheet=TARGET, target_range="A1:C8"
     )
 
     return {
+        "taskId": item.task_id,
         "handles": handles,
         "resultRef": result_ref,
         "payload": payload,
@@ -463,6 +466,28 @@ def _matrix_of(payload: dict[str, Any]) -> list[list[Any]]:
     ]
 
 
+def _assert_plan_matrix(plan, expected: list[list[Any]]) -> list[list[Any]]:
+    """Reassemble the requested A1:C8 output by address, checking every cell once."""
+    left, top, right, bottom = range_boundaries("A1:C8")
+    missing = object()
+    matrix = [[missing for _ in range(left, right + 1)] for _ in range(top, bottom + 1)]
+    assert plan.actions
+    for action in plan.actions:
+        assert action.type == "writeValues"
+        assert action.sheet == TARGET
+        x1, y1, x2, y2 = range_boundaries(action.range)
+        assert left <= x1 <= x2 <= right and top <= y1 <= y2 <= bottom
+        assert len(action.values) == y2 - y1 + 1
+        for row_index, row in enumerate(action.values, start=y1):
+            assert len(row) == x2 - x1 + 1
+            for column_index, value in enumerate(row, start=x1):
+                assert matrix[row_index - top][column_index - left] is missing, "Overlapping output cells"
+                matrix[row_index - top][column_index - left] = value
+    assert all(value is not missing for row in matrix for value in row), "Missing output cells"
+    assert matrix == expected
+    return matrix
+
+
 def test_cross_process_chain_exports_artifact_for_panel_consumers():
     """把**本次真实执行**的产物落成端上可读的工件（供面板用例消费）。
 
@@ -499,6 +524,7 @@ def test_cross_process_chain_is_one_task_not_three():
 
     result = asyncio.run(_run_cross_process_chain(host))
     payload = result["payload"]
+    assert result["taskId"] == TASK_ID
 
     # ---- 分析结果确实来自服务端真实执行（不是 mock 的固定成功）----------
     assert payload["resultRef"] == result["resultRef"]
@@ -525,15 +551,9 @@ def test_cross_process_chain_is_one_task_not_three():
 
     # ---- 白名单计划由**服务端**编译，矩阵来自这次执行 -------------------
     plan = result["plan"]
-    assert len(plan.actions) == 1
-    action = plan.actions[0]
-    assert action.type == "writeValues"
-    assert action.sheet == TARGET
     # 编译矩阵 = 1 行服务端表头 + 7 行分析产出 = 8 行 × 3 列。
-    assert action.range == "A1:C8"
-    # 计划矩阵的首行是服务端通用表头，其余 == 端上取回的全部行。
-    assert action.values[0] == list(payload["headers"])
-    assert action.values[1:] == _matrix_of(payload)
+    # 允许正式编译器按行分块，仍须恰好覆盖每个目标格且值与真实结果一致。
+    _assert_plan_matrix(plan, [list(payload["headers"]), *_matrix_of(payload)])
     assert plan.localResultRef == result["resultRef"]
     # 实际来源依赖随计划一起走（不含写入目标）。
     assert list(plan.sourceDependencySheets or []) == [MEMBERS, ORDERS]
@@ -583,6 +603,7 @@ def test_member_level_edit_changes_result_without_touching_mocks():
     host.set_level(MEMBERS, "7", "银卡")
 
     edited = asyncio.run(_run_cross_process_chain(host))
+    assert baseline["taskId"] == edited["taskId"] == TASK_ID
     summary = _summary_of(edited["payload"])
 
     # 结果真的跟着数据变了（金卡 400→300，银卡 200→300）。
@@ -593,7 +614,10 @@ def test_member_level_edit_changes_result_without_touching_mocks():
     assert _detail_of(edited["payload"])["未匹配键"][1] == "404"
 
     # 计划里的矩阵同样跟着变 —— 服务端重新编译，不是复用上一份。
-    plan_values = edited["plan"].actions[0].values
+    baseline_values = _assert_plan_matrix(baseline["plan"],
+        [list(baseline["payload"]["headers"]), *_matrix_of(baseline["payload"])])
+    plan_values = _assert_plan_matrix(edited["plan"],
+        [list(edited["payload"]["headers"]), *_matrix_of(edited["payload"])])
     # 比"语义"而不是比"字面量"：计划值经过**编译层**的空白折叠
     # （``_blank_cell_of_write`` 把分析结果里的 ``""`` 折成 ``None``），所以明细行的
     # `未匹配成员` 一列在计划里是 ``None``、在只读回执里是 ``""`` —— 同一个空白的
@@ -601,4 +625,9 @@ def test_member_level_edit_changes_result_without_touching_mocks():
     assert plan_values[1] == _matrix_of(edited["payload"])[0]
     plan_totals = {row[0]: row[1] for row in plan_values[2:5]}
     assert plan_totals == EXPECTED_LEVEL_TOTALS_AFTER_EDIT
-    assert edited["plan"].actions[0].values != baseline["plan"].actions[0].values
+    assert plan_values != baseline_values
+    assert baseline["plan"].localResultRef == baseline["resultRef"]
+    assert edited["plan"].localResultRef == edited["resultRef"]
+    assert edited["resultRef"] != baseline["resultRef"]
+    assert edited["plan"].id != baseline["plan"].id
+    assert list(edited["plan"].sourceDependencySheets or []) == [MEMBERS, ORDERS]

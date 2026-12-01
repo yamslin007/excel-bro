@@ -9,12 +9,6 @@ import {
   latestWpsUndo
 } from "./wpsPlanExecutor";
 import { wpsRecoveryDescriptor } from "./wpsExecutionLedger";
-import {
-  stageWpsNativeComparison,
-  verifyWpsNativeComparison,
-  compareCommittedWpsResultToCopy,
-  discardWpsNativeComparison
-} from "./wpsNativeComparison";
 import { describeWpsFormatAction } from "./wpsFormatCapability";
 import { buildPlanChangePreview } from "./wpsPlanChangePreview";
 
@@ -366,11 +360,9 @@ describe("格式动作组合边界 · 部分重叠区域", () => {
       { type: "setFont", sheet: "数据", range: "B2:C4", size: 16 }
     ]));
 
-    const staged = stageWpsNativeComparison(host.application, prepared);
-    // 确认前原表零写入：字号仍是初始值。
+    // 准备后原表零写入：字号仍是初始值。
     expect(host.cell(1, 1).size).toBe(10);
     expect(host.cell(3, 2).size).toBe(17);
-    expect(() => verifyWpsNativeComparison(host.application, staged)).not.toThrow();
 
     const record = await executeWpsPlan(host.application, prepared);
     expect(record.state).toBe("verified");
@@ -392,8 +384,6 @@ describe("格式动作组合边界 · 部分重叠区域", () => {
     // C1：两个动作都不覆盖 → 保持原始 12。
     expect(host.cell(1, 3).size).toBe(12);
 
-    // 提交后对照按整份计划最终状态。
-    expect(compareCommittedWpsResultToCopy(staged)).toBe("matched");
 
     // 撤销：逐格恢复原始字号（14 → 10..17 各自的原值）。
     await undoWpsExecution(host.application, record.executionId);
@@ -428,15 +418,6 @@ describe("格式动作组合边界 · 行高的真实影响范围", () => {
       { type: "resizeRange", sheet: "数据", range: "C3:C4", rowHeight: 25 }
     ]));
 
-    const staged = stageWpsNativeComparison(host.application, prepared);
-    // 审阅指纹遵循整行语义：副本里用 A 列 / C 列读同一行，读到同一份行高。
-    const copySheet = staged.copy.Worksheets.Item(1);
-    expect(copySheet.Range!("A2").Item!(1, 1).RowHeight).toBe(20);
-    expect(copySheet.Range!("C2").Item!(1, 1).RowHeight).toBe(20);
-    expect(copySheet.Range!("A3").Item!(1, 1).RowHeight).toBe(25);
-    expect(copySheet.Range!("C3").Item!(1, 1).RowHeight).toBe(25);
-    expect(() => verifyWpsNativeComparison(host.application, staged)).not.toThrow();
-
     const record = await executeWpsPlan(host.application, prepared);
     expect(record.state).toBe("verified");
 
@@ -449,7 +430,6 @@ describe("格式动作组合边界 · 行高的真实影响范围", () => {
     expect(host.readRowHeightVia(3, 1)).toBe(25); // A3
     expect(host.readRowHeightVia(3, 2)).toBe(25); // B3（不在任何动作范围，但同行）
     expect(host.readRowHeightVia(3, 3)).toBe(25); // C3
-    expect(compareCommittedWpsResultToCopy(staged)).toBe("matched");
 
     // 撤销：逆序恢复，整行回到原始行高。
     await undoWpsExecution(host.application, record.executionId);
@@ -539,23 +519,6 @@ describe("格式动作组合边界 · 外部修改", () => {
     { type: "setFont", sheet: "数据", range: "B2:C4", size: 16 }
   ]);
 
-  it("审阅后真正改动副本的声明属性 → 拒绝写回", () => {
-    const host = combinationHost();
-    const prepared = prepareWpsPlan(host.application, [1], planOf(overlapPlan()));
-    const staged = stageWpsNativeComparison(host.application, prepared);
-    // 用户在副本重叠区把 B2 的字号又改了。
-    staged.copy.Worksheets.Item(1).Range!("B2").Item!(1, 1).Font!.Size = 99;
-    expect(() => verifyWpsNativeComparison(host.application, staged)).toThrow();
-  });
-
-  it("审阅后真正改动原表的声明属性 → 拒绝写回", () => {
-    const host = combinationHost();
-    const prepared = prepareWpsPlan(host.application, [1], planOf(overlapPlan()));
-    const staged = stageWpsNativeComparison(host.application, prepared);
-    host.cell(1, 1).size = 99; // 原表 A1（在动作1范围内）被外部改动
-    expect(() => verifyWpsNativeComparison(host.application, staged)).toThrow();
-  });
-
   it("执行后修改本次涉及的属性 → 识别撤销冲突", async () => {
     const host = combinationHost();
     const prepared = prepareWpsPlan(host.application, [1], planOf(overlapPlan()));
@@ -586,7 +549,7 @@ describe("格式动作组合边界 · 外部修改", () => {
  * ------------------------------------------------------------------------- */
 
 describe("格式动作组合边界 · 值与公式保护", () => {
-  it("格式目标区域 A2:C2 内部含文本/数字/真公式：确认前原表零写入，执行与撤销后值与公式保持不变", async () => {
+  it("格式目标区域 A2:C2 内部含文本/数字/真公式：准备后原表零写入，执行与撤销后值与公式保持不变", async () => {
     const host = combinationHost();
     const prepared = prepareWpsPlan(host.application, [1], planOf([
       { type: "setFont", sheet: "数据", range: "A2:C2", bold: true, size: 18 }
@@ -594,8 +557,7 @@ describe("格式动作组合边界 · 值与公式保护", () => {
     // 目标区域**内部**就有真公式（C2）。
     expect(host.cell(2, 3).formula).toBe("=B2&\"元\"");
 
-    const staged = stageWpsNativeComparison(host.application, prepared);
-    // 确认前原表零写入：值/公式/字号全部保持初始。
+    // 准备后原表零写入：值/公式/字号全部保持初始。
     expect(host.cell(2, 1).value).toBe("甲");
     expect(host.cell(2, 2).value).toBe(100);
     expect(host.cell(2, 3).value).toBe("100元");
@@ -603,7 +565,6 @@ describe("格式动作组合边界 · 值与公式保护", () => {
     expect(host.cell(2, 1).bold).toBe(false);
     expect(host.cell(2, 1).size).toBe(13);
 
-    expect(() => verifyWpsNativeComparison(host.application, staged)).not.toThrow();
     const record = await executeWpsPlan(host.application, prepared);
     expect(record.state).toBe("verified");
 
@@ -615,7 +576,6 @@ describe("格式动作组合边界 · 值与公式保护", () => {
     expect(host.cell(2, 2).value).toBe(100);
     expect(host.cell(2, 3).value).toBe("100元");
     expect(host.cell(2, 3).formula).toBe("=B2&\"元\"");
-    expect(compareCommittedWpsResultToCopy(staged)).toBe("matched");
 
     // 撤销后：格式回到初始，值与公式仍一字不变。
     await undoWpsExecution(host.application, record.executionId);
@@ -624,18 +584,6 @@ describe("格式动作组合边界 · 值与公式保护", () => {
     expect(host.cell(2, 1).value).toBe("甲");
     expect(host.cell(2, 2).value).toBe(100);
     expect(host.cell(2, 3).value).toBe("100元");
-    expect(host.cell(2, 3).formula).toBe("=B2&\"元\"");
-  });
-
-  it("放弃副本时不碰原表（值/公式/格式全不变）", () => {
-    const host = combinationHost();
-    const prepared = prepareWpsPlan(host.application, [1], planOf([
-      { type: "setFont", sheet: "数据", range: "A2:C2", size: 18 }
-    ]));
-    const staged = stageWpsNativeComparison(host.application, prepared);
-    discardWpsNativeComparison(staged);
-    expect(host.copyClosed()).toBe(true);
-    expect(host.cell(2, 1).size).toBe(13);
     expect(host.cell(2, 3).formula).toBe("=B2&\"元\"");
   });
 });

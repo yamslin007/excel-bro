@@ -429,3 +429,76 @@ describe("未开始执行：不显示「已运行」，原因要落地", () => {
     expect(artifact.executedVersion).toBeNull();
   });
 });
+
+describe("Antigravity 式四阶段内联代码编排（stepInlinePythonDisplay）", () => {
+  it("准确统计已保留代码行数，空正文返回 null 不估算", async () => {
+    const { pythonCodeLineCount, stepInlinePythonDisplay } = await import("./pythonCodeArtifact");
+    const empty = build([{ codeId: "c", attemptId: "t", stage: "running", version: 1, chars: 120, codeRetained: false }]);
+    expect(pythonCodeLineCount(empty)).toBeNull();
+
+    const withTenLines = build([
+      {
+        codeId: "c",
+        attemptId: "t",
+        stage: "running",
+        version: 1,
+        code: Array.from({ length: 10 }, (_, i) => `x_${i} = ${i}`).join("\n"),
+        complete: true
+      }
+    ]);
+    expect(pythonCodeLineCount(withTenLines)).toBe(10);
+
+    // 阶段 ①/②：Python 步正在跑且尚无后续步骤 → 直接展开 6 行微视窗（peek）
+    expect(
+      stepInlinePythonDisplay({
+        artifact: withTenLines,
+        isCurrentStep: true,
+        hasLaterStep: false,
+        live: true
+      })
+    ).toBe("peek");
+
+    // 阶段 ③：Python 算完进入后续写表步 → 自动折成单行芯片（chip），但用户点开后尊重展开选择
+    const completed = build([
+      {
+        codeId: "c",
+        attemptId: "t",
+        stage: "analysis_completed",
+        version: 1,
+        executedVersion: 1,
+        code: "df = 1\nresult = df",
+        complete: true
+      }
+    ]);
+    expect(
+      stepInlinePythonDisplay({
+        artifact: completed,
+        isCurrentStep: false,
+        hasLaterStep: true,
+        live: true
+      })
+    ).toBe("chip");
+    expect(
+      stepInlinePythonDisplay({
+        artifact: completed,
+        isCurrentStep: false,
+        hasLaterStep: true,
+        live: true,
+        userExpanded: true
+      })
+    ).toBe("peek");
+
+    // 失败终态：即使已有后续步骤或已结束，默认仍展开保留现场
+    const failed = build([
+      { codeId: "c", attemptId: "t", stage: "execution_failed", version: 1, code: "1 / 0", complete: true }
+    ]);
+    expect(
+      stepInlinePythonDisplay({
+        artifact: failed,
+        isCurrentStep: false,
+        hasLaterStep: true,
+        live: false
+      })
+    ).toBe("peek");
+  });
+});

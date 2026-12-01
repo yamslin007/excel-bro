@@ -187,6 +187,9 @@ class ToolBridgeSession:
         ) = None,
     ) -> None:
         self.binding = binding
+        # Catalog-only requests defer source reads. Preserve the first accepted
+        # host receipt's fingerprint independently of that initial empty field.
+        self.accepted_source_fingerprint: str | None = None
         self.on_request = on_request
         # 一次桥调用的**真实结束**（成功 / 固定错误码 / 超时 / 取消）都在这里出口。
         # 以前没有任何"结束"回调，于是进度事件只有 started、没有 completed，
@@ -357,7 +360,11 @@ class ToolBridgeSession:
         if pending.fingerprint != request_fingerprint:
             raise BridgeError("conflict", "回执参数指纹与请求不一致")
 
-        if error_code is not None:
+        pinned_source = self.binding.source_fingerprint or self.accepted_source_fingerprint
+        if (error_code is None and pinned_source is not None
+                and source_fingerprint is not None and source_fingerprint != pinned_source):
+            receipt = _error_receipt("source_changed")
+        elif error_code is not None:
             receipt = _error_receipt(error_code)
         elif pending.tool == "prepare_python_data":
             receipt = self._deliver_python_datasets(
@@ -389,6 +396,11 @@ class ToolBridgeSession:
                 except ValueError:
                     receipt = _error_receipt("invalid_arguments" if result.queryRecoveryEvidence else "result_too_large")
                 else:
+                    all_null = registered.row_count > 0 and all(
+                        cell is None or cell == ""
+                        for row in registered.rows
+                        for cell in row
+                    )
                     receipt = {
                         "status": "ok",
                         "resultRef": registered.handle,
@@ -398,9 +410,12 @@ class ToolBridgeSession:
                             "columnCount": registered.column_count,
                             "complete": bool(registered.complete),
                             "truncated": not registered.complete,
+                            **({"allNull": True} if all_null else {}),
                         },
                     }
 
+        if receipt.get("status") == "ok" and source_fingerprint:
+            self.accepted_source_fingerprint = pinned_source or source_fingerprint
         self._pending.pop(operation_id, None)
         self._completed[operation_id] = _Completed(
             fingerprint=request_fingerprint, receipt=receipt

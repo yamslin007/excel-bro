@@ -249,6 +249,37 @@ def _identity(book, request, expected_names):
         raise ValueError("工作表列表发生变化，未继续删除。")
 
 
+def _collection_items(collection) -> list:
+    if hasattr(collection, "Count") and hasattr(collection, "Item"):
+        return [collection.Item(index) for index in range(1, int(collection.Count) + 1)]
+    return list(collection)
+
+
+def _same_com_object(left, right) -> bool:
+    if left is right:
+        return True
+    left_ole = getattr(left, "_oleobj_", None)
+    right_ole = getattr(right, "_oleobj_", None)
+    if left_ole is not None and right_ole is not None:
+        import pythoncom
+        return left_ole.QueryInterface(pythoncom.IID_IUnknown) == right_ole.QueryInterface(pythoncom.IID_IUnknown)
+    return False
+
+
+def _verify_restore_workbook_state(book, request, *, archive_order=None, deleted=None) -> list[str]:
+    if (not str(book.Path)
+        or canonical_path(str(book.FullName)) != canonical_path(request.workbookPath)
+        or bool(book.ReadOnly) or bool(book.ProtectStructure)
+        or int(book.FileFormat) != 51):
+        raise ValueError("原工作簿身份、只读或结构保护状态变化，未执行撤销。")
+    names = [str(sheet.Name) for sheet in _sheets(book)]
+    if archive_order is not None and deleted is not None:
+        survivors = [name for name in archive_order if name not in set(deleted)]
+        if survivors and not (set(survivors) & set(names)):
+            raise ValueError("当前工作簿的工作表结构与本次检查点不匹配，未执行撤销。")
+    return names
+
+
 class NativeWorksheetCheckpoint:
     @contextmanager
     def workbook(self, request):
@@ -272,6 +303,141 @@ class NativeWorksheetCheckpoint:
             yield matches[0]
         finally:
             pythoncom.CoUninitialize()
+
+    @contextmanager
+    def restore_workbook(self, request):
+        """为原地撤销独立定位当前打开的原工作簿，不沿用旧进程句柄，也不回退 ActiveWorkbook。"""
+        import pythoncom
+        pythoncom.CoInitialize()
+        try:
+            target = canonical_path(request.workbookPath)
+            from .excel_window_layout import WindowsExcelWindows
+            native = WindowsExcelWindows()
+            if request.host == "excel":
+                retained = self._excel_workbook(native, target)
+            else:
+                retained = self._wps_restore_workbook(native, target)
+            yield retained
+        finally:
+            pythoncom.CoUninitialize()
+
+    @staticmethod
+    def _wps_child_owner(native, child):
+        if hasattr(native, "_is_wps"):
+            return native._is_wps(child)
+        import ctypes as ct
+        from ctypes import wintypes as wt
+        from .excel_window_layout import WindowKey
+        try:
+            if not native.gui.IsWindow(child) or native.gui.GetClassName(child) != "EXCEL7":
+                return None
+            pid = native.process.GetWindowThreadProcessId(child)[1]
+            kernel = ct.WinDLL("kernel32", use_last_error=True)
+            kernel.OpenProcess.argtypes, kernel.OpenProcess.restype = [wt.DWORD, wt.BOOL, wt.DWORD], wt.HANDLE
+            kernel.CloseHandle.argtypes = [wt.HANDLE]
+            kernel.QueryFullProcessImageNameW.argtypes = [wt.HANDLE, wt.DWORD, wt.LPWSTR, ct.POINTER(wt.DWORD)]
+            handle = kernel.OpenProcess(0x1000, False, pid)
+            if not handle:
+                return None
+            try:
+                text, size = ct.create_unicode_buffer(32768), wt.DWORD(32768)
+                if not kernel.QueryFullProcessImageNameW(handle, 0, text, ct.byref(size)):
+                    return None
+                return WindowKey(child, pid) if ntpath.basename(text.value).lower() == "et.exe" else None
+            finally:
+                kernel.CloseHandle(handle)
+        except Exception:
+            return None
+
+    @classmethod
+    def _wps_restore_workbook(cls, native, target):
+        def book_path(book):
+            return canonical_path(str(book.FullName)) if str(book.Path) else ""
+
+        def inspect(window):
+            # Read the window's own Workbook and explicit Workbooks items; never ActiveWorkbook.
+            doc_book = window.ActiveSheet.Parent
+            app = window.Application
+            app_hwnd = int(app.Hwnd)
+            books = [doc_book]
+            workbooks = getattr(app, "Workbooks", None)
+            if workbooks is not None:
+                for item in _collection_items(workbooks):
+                    if not any(_same_com_object(item, seen) for seen in books):
+                        books.append(item)
+            return app_hwnd, [(book_path(item), item) for item in books]
+
+        attempts = capability_int("worksheetCheckpoint", "nativeReadAttempts")
+        for attempt in range(attempts):
+            roots = []
+            native.gui.EnumWindows(
+                lambda hwnd, _: roots.append(hwnd) if native.gui.IsWindowVisible(hwnd) else None, None)
+            unique = []
+            unavailable = False
+            for root in roots:
+                children = [root] if native.gui.GetClassName(root) == "EXCEL7" else []
+                native.gui.EnumChildWindows(
+                    root, lambda h, _: children.append(h) if native.gui.GetClassName(h) == "EXCEL7" else None, None)
+                for child in children:
+                    owner = cls._wps_child_owner(native, child)
+                    if owner is None:
+                        continue
+                    child_visible = bool(native.gui.IsWindowVisible(child))
+                    observed = native._document_window(child, inspect)
+                    if observed is None:
+                        if child_visible:
+                            unavailable = True
+                        continue
+                    if cls._wps_child_owner(native, child) != owner:
+                        raise ValueError("原工作簿窗口身份发生变化，未执行撤销。")
+                    app_hwnd, entries = observed
+                    for path, book in entries:
+                        if path != target:
+                            continue
+                        if not any(
+                            existing_owner.pid == owner.pid
+                            and existing_hwnd == app_hwnd
+                            and _same_com_object(book, existing_book)
+                            for existing_owner, existing_hwnd, existing_book in unique
+                        ):
+                            unique.append((owner, app_hwnd, book))
+            try:
+                import win32com.client
+                rot_app = win32com.client.GetActiveObject("ket.Application")
+            except Exception:
+                rot_app = None
+            if rot_app is not None and unique:
+                try:
+                    rot_hwnd = int(rot_app.Hwnd)
+                    for item in _collection_items(rot_app.Workbooks):
+                        if book_path(item) != target:
+                            continue
+                        if not any(
+                            existing_hwnd == rot_hwnd and _same_com_object(item, existing_book)
+                            for _, existing_hwnd, existing_book in unique
+                        ):
+                            raise ValueError("无法唯一定位当前 WPS 中的原工作簿，未执行撤销。")
+                except ValueError:
+                    raise
+                except Exception:
+                    unavailable = True
+            if len(unique) > 1:
+                raise ValueError("无法唯一定位当前 WPS 中的原工作簿，未执行撤销。")
+            if unavailable:
+                if attempt + 1 < attempts:
+                    time.sleep(capability_int("worksheetCheckpoint", "nativeReadRetryDelayMs") / 1000)
+                continue
+            if not unique:
+                raise ValueError("未找到已打开的原工作簿，未执行撤销。")
+            owner, app_hwnd, retained = unique[0]
+            if cls._wps_child_owner(native, owner.hwnd) != owner:
+                raise ValueError("原工作簿窗口身份发生变化，未执行撤销。")
+            if (int(retained.Application.Hwnd) != app_hwnd
+                or not str(retained.Path)
+                or canonical_path(str(retained.FullName)) != target):
+                raise ValueError("原工作簿身份发生变化，未执行撤销。")
+            return retained
+        raise ValueError("原工作簿对象暂不可读取，请稍后重试；本次未执行撤销。")
 
     @staticmethod
     def _excel_workbook(native, target):
@@ -352,11 +518,24 @@ class NativeWorksheetCheckpoint:
         pythoncom.CoInitialize()
         opened = None
         try:
-            with self.workbook(request) as original:
+            with self.restore_workbook(request) as original:
+                _verify_restore_workbook_state(original, request)
                 app = original.Application
-                security, events, alerts = app.AutomationSecurity, app.EnableEvents, app.DisplayAlerts
+                events, alerts = app.EnableEvents, app.DisplayAlerts
+                has_security = True
                 try:
-                    app.AutomationSecurity = 3
+                    security = app.AutomationSecurity
+                except Exception as exc:
+                    if request.host == "wps-et" and (
+                        isinstance(exc, AttributeError) or getattr(exc, "hresult", None) in {-2147352570, -2147352573}
+                    ):
+                        has_security = False
+                        security = None
+                    else:
+                        raise
+                try:
+                    if has_security:
+                        app.AutomationSecurity = 3
                     app.EnableEvents = False
                     app.DisplayAlerts = False
                     # UpdateLinks=0, ReadOnly=True：归档是证据，不是工作簿。
@@ -367,7 +546,7 @@ class NativeWorksheetCheckpoint:
                 finally:
                     try:
                         if opened is not None:
-                            opened.Close(SaveChanges=False)
+                            opened.Close(False)
                     finally:
                         try:
                             app.DisplayAlerts = alerts
@@ -375,7 +554,8 @@ class NativeWorksheetCheckpoint:
                             try:
                                 app.EnableEvents = events
                             finally:
-                                app.AutomationSecurity = security
+                                if has_security:
+                                    app.AutomationSecurity = security
         finally:
             pythoncom.CoUninitialize()
 
@@ -621,10 +801,11 @@ class WorksheetCheckpointService:
             already = list(stored.restoredSheets) if stored is not None else []
             try:
                 with self.native.restore_session(request, archive) as (book, archive_book):
+                    names = _verify_restore_workbook_state(
+                        book, request, archive_order=record["sheetNames"], deleted=result.deletedSheets)
                     pending = record.get("restorePendingSheet")
                     if pending:
                         uncertain = _uncertain_restore(record)
-                        names = [str(sheet.Name) for sheet in _sheets(book)]
                         _identity(book, request, names)
                         if pending in names:
                             # A copy may have succeeded before its receipt failed.

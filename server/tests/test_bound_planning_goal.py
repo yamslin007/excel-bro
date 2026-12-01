@@ -1,5 +1,6 @@
 """The goal is established before terminal submission, not by that submission."""
 import asyncio
+import json
 
 import pytest
 
@@ -42,6 +43,32 @@ def test_actual_read_only_request_can_finish():
         "submit_local_result", {"resultRef": item.handle, "planningGoal": "read_only"},
     )
     assert isinstance(response, AnswerResponse)
+
+
+@pytest.mark.parametrize("endpoint", ["/api/plan", "/api/turn", "/api/turn/stream"])
+def test_read_only_response_does_not_deliver_an_executable_edit(endpoint, monkeypatch):
+    from fastapi.testclient import TestClient
+    from server.app import main
+
+    async def plan_reply(*args, **kwargs):
+        return PlanResponse(provider="model", plan={
+            "id": "read-only-plan", "title": "拟写入", "summary": "拟将 A1 改为 123",
+            "actions": [{"type": "writeValues", "sheet": "汇总表", "range": "A1", "values": [[123]]}],
+            "acceptanceCriteria": [],
+        })
+
+    monkeypatch.setattr(main, "create_plan", plan_reply)
+    request = _request(turnId=None, planningGoal="read_only", prompt="仅预览 A1 改为 123")
+    response = TestClient(main.app).post(endpoint, json=request.model_dump(mode="json", exclude_none=True))
+    assert response.status_code == 200, response.text
+    if endpoint.endswith("/stream"):
+        result = json.loads(next(frame.split("data: ", 1)[1] for frame in response.text.split("\n\n")
+                                 if frame.startswith("event: result\n")))
+    else:
+        result = response.json()
+    assert result["kind"] == "answer"
+    assert "拟将 A1 改为 123" in result["message"]
+    assert "plan" not in result
 
 
 def test_sdk_rejects_early_answer_then_compiles_in_the_same_query(monkeypatch, tmp_path):

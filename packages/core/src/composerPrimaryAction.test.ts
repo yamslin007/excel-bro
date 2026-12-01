@@ -72,13 +72,14 @@ describe("composerPrimaryAction 六态", () => {
     expect(action.invoke).toBeNull();
   });
 
-  it("运行中有字 ⇒ 打断并补充（不是排队发送）", () => {
+  it("运行中有字 ⇒ 收为待补充（不打断当前在途任务）", () => {
     const action = composerPrimaryAction({
       ...base, taskRunning: true, controllerAlive: true, hasInput: true
     });
     expect(action.kind).toBe("send-supplement");
-    expect(action.label).toBe("打断并补充");
-    expect(action.title).toContain("不是排队发送");
+    expect(action.label).toBe("补充");
+    expect(action.invoke).toBe("supplement");
+    expect(action.title).toContain("当前任务不中断");
   });
 
   it("现场不明 ⇒ 核对，且与继续是两个不同的形态", () => {

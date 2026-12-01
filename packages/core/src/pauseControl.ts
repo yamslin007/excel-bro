@@ -53,14 +53,13 @@ export const PAUSE_UNINTERRUPTIBLE_REASON =
 export function pauseButtonState(input: PauseButtonInput): PauseButtonState {
   if (input.hasInput && input.taskRunning) {
     /*
-     * 有输入 + 有任务在跑：这个 ↑ 不是"再发一条"，而是**打断并补充**。
-     * 文案必须分开，否则用户会以为是排队发送，实际却把当前这一轮掐掉了。
+     * 有输入 + 有任务在跑：不打断当前执行，收进顶栏「待补充」队列。
      */
     return {
       kind: "send",
-      glyph: "↑",
-      label: "打断并补充",
-      title: "打断当前处理，带上这句话重新开始",
+      glyph: "补充 ↵",
+      label: "补充",
+      title: "当前任务不中断，跑完后自动补充执行",
       canPause: false,
       reason: null
     };

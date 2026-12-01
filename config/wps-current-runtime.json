@@ -1,5 +1,6 @@
 {
-  "candidateRoot": "outputs/wps-binding-trace-20261116/candidate",
-  "manifest": "outputs/wps-binding-trace-20261116/freeze/manifest.json",
-  "stateRecord": "outputs/a1-native-run-20261113-dualview-equal/run.json"
+  "candidateRoot": ".",
+  "manifest": "outputs/sdk-a1-narrow-scope-20261127/runtime-manifest.json",
+  "recoveryCardEnabled": true,
+  "stateRecord": "outputs/sdk-a1-source-terminal-20261126/daily-cutover/runtime-state.json"
 }

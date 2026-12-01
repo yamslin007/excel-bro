@@ -975,4 +975,68 @@ describe("消息流的内容列与两级行距", () => {
     // 组内间距本身仍是行距，不随组首规则变。
     expect(body(source, ".message-row")).toMatch(/margin-bottom:\s*8px/);
   });
+
+  it("澄清输入区移除冗余修改数据范围与按原话继续栏并保持 flex 弹性滚动", () => {
+    const clarificationCss = css("./components/clarificationComposer.css");
+    const appSource = css("./App.tsx");
+    const regionTail = clarificationCss.slice(clarificationCss.indexOf("/* 标题固定"));
+    expect(regionTail).toContain("display: flex;");
+    expect(regionTail).toContain("flex: 1 1 auto;");
+    expect(regionTail).toContain("max-height: none;");
+    expect(appSource).not.toContain(">修改数据范围<");
+    expect(appSource).not.toContain(">按原话继续<");
+  });
+
+  it("用户消息气泡收紧高度并将复制按钮稳妥贴靠气泡左侧（Excel / WPS 共用）", () => {
+    const appearanceCss = css("./appearance.css");
+    const conversationCss = css("./conversation.css");
+    const wpsMain = css("../../wps-addin/src/main.tsx");
+
+    const userBubbleStart = appearanceCss.lastIndexOf("html[data-eb-appearance] .chat-shell .user .message-text {");
+    expect(userBubbleStart).toBeGreaterThanOrEqual(0);
+    const userBubble = appearanceCss.slice(userBubbleStart, appearanceCss.indexOf("}", userBubbleStart));
+    expect(userBubble).toContain("padding: 6px 12px;");
+    expect(userBubble).toContain("border-radius: 11px;");
+    expect(userBubble).toContain("font-size: 13px;");
+    expect(userBubble).toContain("line-height: 1.42;");
+
+    const userReading = body(
+      conversationCss,
+      "html[data-eb-appearance] .chat-shell .conversation-message.user > .conversation-reading"
+    );
+    expect(userReading).toContain("position: relative;");
+
+    const userGrid = body(
+      conversationCss,
+      "html[data-eb-appearance] .chat-shell .conversation-message.user > .conversation-reading.has-copy-action"
+    );
+    expect(userGrid).toContain("display: grid;");
+    expect(userGrid).toContain("grid-template-columns: auto minmax(0, auto);");
+
+    expect(conversationCss).not.toContain("left: -30px;");
+    const userCopyRest = body(
+      conversationCss,
+      "html[data-eb-appearance] .chat-shell .conversation-message .message-copy-button:not(.copied),\n" +
+        "html[data-eb-appearance] .chat-shell .conversation-message.user .message-copy-button:not(.copied)"
+    );
+    expect(userCopyRest).toContain("opacity: 0.76;");
+
+    const assistantReading = body(
+      conversationCss,
+      "html[data-eb-appearance] .chat-shell .conversation-message.assistant > .conversation-reading.has-copy-action"
+    );
+    expect(assistantReading).toContain("display: flex;");
+    expect(assistantReading).toContain("flex-direction: column;");
+
+    const assistantInlineActions = body(
+      conversationCss,
+      "html[data-eb-appearance] .chat-shell .conversation-message.assistant > .conversation-reading > .conversation-inline-actions"
+    );
+    expect(assistantInlineActions).toContain("position: static;");
+    expect(assistantInlineActions).toContain("align-self: flex-end;");
+    expect(conversationCss).not.toContain("top: 6px;\n  right: 8px;");
+
+    expect(wpsMain).toContain('../../excel-addin/src/appearance.css');
+    expect(wpsMain).toContain('../../excel-addin/src/conversation.css');
+  });
 });

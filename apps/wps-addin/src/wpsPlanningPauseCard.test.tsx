@@ -75,6 +75,15 @@ vi.mock("../../excel-addin/src/api", async (importOriginal) => {
     pollSdkBridgeTool: vi.fn(gate.guardNetworkSeam(actual.pollSdkBridgeTool)),
     pausePlanningTask: vi.fn(gate.guardNetworkSeam(actual.pausePlanningTask)),
     validatePlan: vi.fn(gate.guardNetworkSeam(actual.validatePlan)),
+    notifyPlanningSourceInvalidated: vi.fn(async (req: { turnId: string; expectedRevision: number }) => ({
+      turnId: req.turnId,
+      status: "failed" as const,
+      revision: req.expectedRevision + 1,
+      invalidated: true,
+      code: "SOURCE_CHANGED" as const,
+      message: "来源数据已变化，本次任务已停止。",
+      retryable: false
+    })),
     understandMessage: vi.fn(async () => ({ kind: "needs_workbook_context", summary: "需要字段结构", provider: "model" })),
     listModels: vi.fn(),
     getModelSettings: vi.fn()
@@ -966,11 +975,12 @@ describe("继续分析的读表桥", () => {
     statusMock.mockResolvedValue({ turnId: "turn-pause-1", status: "waiting_user", revision: 12,
       lastSequence: 30, canContinue: true, pauseType: "budget", reason: null,
       sourceFingerprint: "old-source-fingerprint", sourceFingerprintSheets: ["Sheet1"],
+      sourceInvalidationKey: "chk-key-1",
       continuation: { available: true, code: null, message: "", stage: "after_tool", sourceVerificationRequired: true } });
     const { container } = await mount(panel());
     await until(() => Boolean(findButton(container, "继续分析")), "应出现继续入口");
     await act(async () => container.querySelector<HTMLButtonElement>('button[aria-label="继续任务"], [aria-label="继续分析"]')!.click());
-    await until(() => (container.textContent ?? "").includes("原任务使用的数据已经变化"), "应拒绝旧现场");
+    await until(() => (container.textContent ?? "").includes("来源数据已变化，本次任务已停止。"), "应拒绝旧现场");
     expect(continueMock).not.toHaveBeenCalled();
     expect(container.querySelector('button[aria-label="继续任务"], [aria-label="继续分析"]')).toBeNull();
     expect(findButton(container, "继续分析")).toBeNull();
@@ -1002,7 +1012,7 @@ describe("继续分析的读表桥", () => {
     statusMock.mockImplementation(async (turnId: string) => (turnId === "turn-pause-1"
       ? { turnId, status: "waiting_user", revision: 12, lastSequence: 30, canContinue: true,
           pauseType: "budget", reason: null, sourceFingerprint: "old-source-fingerprint",
-          sourceFingerprintSheets: ["Sheet1"],
+          sourceFingerprintSheets: ["Sheet1"], sourceInvalidationKey: "chk-key-1",
           continuation: { available: true, code: null, message: "", stage: "after_tool", sourceVerificationRequired: true } }
       : { turnId, status: "waiting_user", revision: 5, lastSequence: 8, canContinue: true,
           pauseType: "budget", reason: null,
@@ -1011,7 +1021,7 @@ describe("继续分析的读表桥", () => {
     const { container } = await mount(panel());
     await until(() => Boolean(container.querySelector('button[aria-label="继续任务"], [aria-label="继续分析"]')), "最新暂停任务应有继续入口");
     await act(async () => container.querySelector<HTMLButtonElement>('button[aria-label="继续任务"], [aria-label="继续分析"]')!.click());
-    await until(() => textOf(container).includes("原任务使用的数据已经变化"), "应拒绝旧现场");
+    await until(() => textOf(container).includes("来源数据已变化，本次任务已停止。"), "应拒绝旧现场");
 
     const persisted = JSON.parse(localStorage.getItem("excel-bro.wps.chat.v1") ?? "null");
     const after = persisted.conversations[0].messages as Array<{

@@ -107,7 +107,17 @@ export function redactHistoryCredentials(
       const safeTitle = redactCredentials(conversation.title ?? "");
       const messages = conversation.messages.map((message) => {
         const safe = redactCredentials(message.text ?? "");
-        return safe === message.text ? message : { ...message, text: safe };
+        const safeAudit = message.executionAuditNote !== undefined
+          ? redactCredentials(message.executionAuditNote)
+          : undefined;
+        if (safe === (message.text ?? "") && safeAudit === message.executionAuditNote) {
+          return message;
+        }
+        return {
+          ...message,
+          ...(message.text !== undefined ? { text: safe } : {}),
+          ...(safeAudit !== undefined ? { executionAuditNote: safeAudit } : {})
+        };
       });
       if (safeTitle === conversation.title && messages.every((message, index) => message === conversation.messages[index])) {
         // 整条对话无需改动时原样返回，避免每次落盘都重建整棵历史树。
@@ -156,10 +166,12 @@ export function normalizeStoredMessage(message: ChatMessage): ChatMessage {
     : undefined;
   const normalizedMessage: ChatMessage = {
     ...message,
+    text: message.role === "assistant" && message.text === LEGACY_WELCOME_TEXT ? WELCOME_TEXT : message.text,
     taskOriginLabel: restoredMessageOrigin(message),
     plan: message.plan ?? staleSourceConfirm?.plan,
     verification: normalizeStoredVerification(message.verification),
     executionUndone: message.executionUndone === true,
+    executionAbandoned: message.executionAbandoned === true,
     staleSourceConfirm,
     planningResume
   };
@@ -246,12 +258,14 @@ export function messageId(): string {
     `${Date.now()}-${Math.random().toString(16).slice(2)}`;
 }
 
+const LEGACY_WELCOME_TEXT = "你好。直接告诉我你想查询、分析或修改什么；涉及写入时，我会先给你预览。";
+const WELCOME_TEXT = "你好。你可以查询、分析或修改工作簿。明确要求的修改会在核对授权和恢复点后执行，再由你审阅。只想查看时，可以说「仅预览」。";
+
 export function welcomeMessage(): ChatMessage {
   return {
     id: messageId(),
     role: "assistant",
-    text:
-      "你好。直接告诉我你想查询、分析或修改什么；涉及写入时，我会先给你预览。",
+    text: WELCOME_TEXT,
     createdAt: new Date().toISOString()
   };
 }

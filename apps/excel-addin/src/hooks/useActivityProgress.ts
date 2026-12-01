@@ -16,11 +16,15 @@ import type {
   TaskProgressTrace,
   LocalResultCard
 } from "../contracts";
-import { PYTHON_CODE_LIMITS } from "../contracts";
+import { PYTHON_CODE_LIMITS, THINKING_STREAM_LIMITS } from "../contracts";
 import {
   applyPythonCodeEvent,
   type PythonCodeArtifact
 } from "@excel-bro/core/pythonCodeArtifact";
+import {
+  applyThinkingStreamEvent,
+  type ThinkingStreamArtifact
+} from "@excel-bro/core/thinkingStreamArtifact";
 import { recordProgressDiagnosticEvent } from "../diagnostics";
 
 /**
@@ -31,6 +35,7 @@ import { recordProgressDiagnosticEvent } from "../diagnostics";
  * "服务端以为给了全文、界面以为被截了"的假象。
  */
 const pythonCodeLimits = PYTHON_CODE_LIMITS;
+const thinkingStreamLimits = THINKING_STREAM_LIMITS;
 
 export type ActivityConnectionState =
   | "connected"
@@ -72,6 +77,8 @@ export interface ActivityStep {
    * 两者混在一起就无法回答"屏幕上这段代码是不是真的被运行过"。
    */
   pythonCode?: PythonCodeArtifact | null;
+  /** 模型实时思考流工件（状态 + 易失文本）。 */
+  thinking?: ThinkingStreamArtifact | null;
   startedAt?: number;
 }
 
@@ -592,6 +599,9 @@ export function useActivityProgress({
           const pythonCode = event.pythonCode
             ? applyPythonCodeEvent(existing?.pythonCode ?? null, event.pythonCode, pythonCodeLimits).artifact
             : existing?.pythonCode ?? null;
+          const thinking = event.thinking
+            ? applyThinkingStreamEvent(existing?.thinking ?? null, event.thinking, thinkingStreamLimits)
+            : existing?.thinking ?? null;
           return {
             id: event.stepId,
             label: event.title || fallbackSummary(event.status),
@@ -600,9 +610,9 @@ export function useActivityProgress({
             // 状态**照抄事件**。Excel 端一直是这么做的；WPS 端曾经强制写成
             // progress，两条链因此对同一份协议给出了不同结论。
             status: event.status,
-            current: event.current,
-            total: event.total,
-            unit: event.unit,
+            current: event.current ?? existing?.current,
+            total: event.total ?? existing?.total,
+            unit: event.unit ?? existing?.unit,
             note: event.summary ?? event.trace?.summary ?? existing?.note,
             detail: event.detail ?? existing?.detail,
             toolName: event.toolName ?? existing?.toolName ?? null,
@@ -612,6 +622,7 @@ export function useActivityProgress({
             trace: trace ?? existing?.trace ?? null,
             pythonResult: event.pythonResult ?? existing?.pythonResult ?? null,
             pythonCode,
+            thinking,
             startedAt: existing?.startedAt ?? now
           };
         },

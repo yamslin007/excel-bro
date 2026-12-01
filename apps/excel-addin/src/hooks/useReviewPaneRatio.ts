@@ -37,9 +37,9 @@ export function useReviewPaneRatio(scope?: ReviewPaneScope, rearm = 0) {
       if (document.visibilityState === 'hidden') { schedule(limits.reviewPaneMeasureIntervalMs); return; }
       busy = true;
       try {
-        const { workAreaWidthCssPx } = await measureLocalExcelWindow(identity!, currentScope.current!.original.name, nonce!);
+        const { workAreaWidthCssPx, clientWidthCssPx } = await measureLocalExcelWindow(identity!, currentScope.current!.original.name, nonce!);
         if (disposed) return;
-        const decision = sizing.observe(workAreaWidthCssPx, window.innerWidth);
+        const decision = sizing.observe(workAreaWidthCssPx, window.innerWidth, Math.floor(clientWidthCssPx / 2));
         manual = decision.manual;
         setNeedsResize(decision.needsResize);
         // TaskPaneApi 1.1 的 setWidth 可能被宿主静默忽略：只有实际宽度测量能清除指引。

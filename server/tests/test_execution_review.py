@@ -136,23 +136,38 @@ def _finish_office(
 ) -> dict:
     # 先走完那一个动作：`complete` 要求"全部动作已完成"，跳过这一步拿到的是 409，
     # 那不是这次要测的东西（会掩盖审阅状态本身的结论）。
+    literal_before = {
+        "actionIndex": 0, "sheet": "结果", "sheetId": "original-sheet", "range": "B2", "formulas": [[20]],
+        "scope": {"formulas": True, "numberFormat": False, "cellFormat": False, "rowHeight": False, "columnWidth": False},
+    }
+    begin = {
+        "expectedRevision": state["revision"], "ownerToken": state["ownerToken"],
+        "actionIndex": 0, "beforeSnapshot": literal_before if state.get("reviewOnly") else {"range": "结果!B2", "values": [[""]]},
+    }
+    checkpoint = {"range": "结果!B2", "values": [["111"]]}
+    if state.get("reviewOnly"):
+        foreign = {**literal_before, "sheetId": "replacement"}
+        denied = client.post(f"/api/office/executions/{operation_id}/actions/start", json={**begin, "beforeSnapshot": foreign})
+        assert denied.status_code == 409
+        checkpoint = {"ranges": [{**literal_before, "postFingerprint": "post-readback"}]}
     started = client.post(
         f"/api/office/executions/{operation_id}/actions/start",
-        json={
-            "expectedRevision": state["revision"],
-            "ownerToken": state["ownerToken"],
-            "actionIndex": 0,
-            "beforeSnapshot": {"range": "结果!B2", "values": [[""]]},
-        },
+        json=begin,
     )
     assert started.status_code == 200, started.text
+    if state.get("reviewOnly"):
+        reconciled = client.post(
+            f"/api/office/executions/{operation_id}/actions/reconcile",
+            json={"expectedRevision": started.json()["revision"], "actionIndex": 0, "outcome": "not_applied", "confirmed": True},
+        )
+        assert reconciled.status_code == 409
     completed = client.post(
         f"/api/office/executions/{operation_id}/actions/complete",
         json={
             "expectedRevision": started.json()["revision"],
             "ownerToken": state["ownerToken"],
             "actionIndex": 0,
-            "checkpoint": {"range": "结果!B2", "values": [["111"]]},
+            "checkpoint": checkpoint,
         },
     )
     assert completed.status_code == 200, completed.text
@@ -378,6 +393,81 @@ def test_pending_discovery_surfaces_unfinished_review_as_review_kind() -> None:
     assert candidate["reviewState"] == "pending"
     # 待审阅**不是**待续写：不给续跑资格。
     assert candidate["canResume"] is False
+
+    other_identity = "url:c:/backup/review.xlsx"
+    other = client.get("/api/office/executions/pending", params={"workbookIdentity": other_identity})
+    assert other.status_code == 200
+    assert other.json()["candidates"] == []
+    before = client.get(f"/api/office/executions/{OFFICE_ID}").json()
+    for decision in ("confirmed", "discarded"):
+        rejected = client.post(f"/api/office/executions/{OFFICE_ID}/review",
+                               json={"decision": decision, "workbookIdentity": other_identity})
+        assert rejected.status_code == 409
+        assert rejected.json()["detail"]["code"] == "EXECUTION_REVIEW_IDENTITY_MISMATCH"
+    assert client.get(f"/api/office/executions/{OFFICE_ID}").json() == before
+
+
+@pytest.mark.parametrize("decision", ["confirmed", "discarded", "wrong_sheet", "wrong_range", None])
+def test_literal_review_only_registration_survives_reload_without_granting_resume(decision: str | None) -> None:
+    client = TestClient(app)
+    plan = _office_plan()
+    plan["sourceFingerprintSheets"] = ["结果"]
+    plan["targetWorksheetEvidence"] = {"version": 1, "host": "excel", "workbookIdentity": OFFICE_IDENTITY,
+                                      "targets": [{"name": "结果", "id": "original-sheet"}]}
+    plan["pendingTargetEvidence"] = {
+        "version": 1, "executionId": OFFICE_ID, "planId": plan["id"], "workbookIdentity": OFFICE_IDENTITY,
+        "targets": [{"actionIndex": 0, "type": "writeValues", "sheet": "结果", "sheetId": "original-sheet",
+                     "range": "B2", "actionFingerprint": "calc:v1:12345678", "prefixes": ["calc:v1:87654321"]}],
+    }
+    registration = {"operationId": OFFICE_ID, "workbookIdentity": OFFICE_IDENTITY,
+                    "confirmed": True, "authorizedSheetNames": ["结果"], "plan": plan}
+    base = "/api/office/executions"
+    operation = f"{base}/{OFFICE_ID}"
+    assert client.post(f"{base}/register", json=registration).status_code == 422
+    response = client.post(f"{base}/register", json={**registration, "reviewOnly": True})
+    assert response.status_code == 200, response.text
+    state = response.json()
+    assert state["reviewOnly"] and state["ownerToken"] and not state["canResume"]
+    repeated = client.post(f"{base}/register", json={**registration, "reviewOnly": True}).json()
+    assert repeated["ownerToken"] is None
+    assert client.post(f"{operation}/resume", json={"expectedRevision": state["revision"], "confirmed": True}).status_code == 409
+    assert client.get(f"{base}/pending", params={"workbookIdentity": OFFICE_IDENTITY}).json()["candidates"] == []
+    result = _verified_result()
+    accepted = decision in {"confirmed", "discarded"}
+    if decision:
+        result["undoSnapshot"] = {
+            "executionId": OFFICE_ID, "planId": plan["id"], "workbookIdentity": OFFICE_IDENTITY,
+            "targetWorksheetEvidence": plan["targetWorksheetEvidence"],
+            "coverage": "full", "postStateCoverage": "complete", "completedActionCount": 1,
+            "ranges": [{"actionIndex": 0, "sheet": "结果", "sheetId": "replacement" if decision == "wrong_sheet" else "original-sheet",
+                        "range": "B3" if decision == "wrong_range" else "B2", "formulas": [[20]], "postFingerprint": "post-readback",
+                        "scope": {"formulas": True, "numberFormat": False, "cellFormat": False, "rowHeight": False, "columnWidth": False}}],
+        }
+    completed = _finish_office(client, state, result)
+    assert completed["review"]["state"] == ("pending" if accepted else "blocked")
+    reopened = TestClient(app)
+    recovered = reopened.get(operation).json()
+    assert recovered["plan"]["id"] == plan["id"]
+    assert recovered["plan"]["targetWorksheetEvidence"] == plan["targetWorksheetEvidence"]
+    assert recovered["result"] == (result if accepted else {**result, "undoSnapshot": None})
+    assert recovered["ownerToken"] is None
+    candidates = reopened.get(f"{base}/pending", params={"workbookIdentity": OFFICE_IDENTITY}).json()["candidates"]
+    assert [candidate["kind"] for candidate in candidates] == ["review"]
+    assert not candidates[0]["canResume"]
+    assert client.post(f"{base}/register", json={**registration, "reviewOnly": True}).json()["ownerToken"] is None
+    assert reopened.post(f"{operation}/resume", json={"expectedRevision": completed["revision"], "confirmed": True}).status_code == 409
+    late = reopened.post(f"{operation}/actions/start", json={
+        "expectedRevision": completed["revision"], "ownerToken": state["ownerToken"],
+        "actionIndex": 0, "beforeSnapshot": result.get("undoSnapshot", {}).get("ranges", [{}])[0],
+    })
+    assert late.status_code == 409
+    if accepted:
+        settled = reopened.post(f"{operation}/review", json={"decision": decision})
+        assert settled.status_code == 200 and settled.json()["ownerToken"] is None
+        assert reopened.get(f"{base}/pending", params={"workbookIdentity": OFFICE_IDENTITY}).json()["candidates"] == []
+        assert reopened.get(operation).json()["revision"] == completed["revision"]
+    else:
+        assert reopened.post(f"{operation}/review", json={"decision": "discarded"}).status_code == 409
 
 
 def test_completed_record_without_review_state_is_not_a_candidate() -> None:

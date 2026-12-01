@@ -52,10 +52,12 @@ export function isCompactMessageProcess(log?: {
 /**
  * 这一次渲染该不该展开详细动作区。
  *
- * 进行中、正常结束和等待回答默认收起；等待回答时问题在对话中直接展示。
- * 失败、中断、取消保留详情，因为用户需要知道"停在哪一步"。
- * 把失败原因折起来，用户看到的就只剩一行"执行失败"，
- * 然后必须自己想到去点展开。
+ * Agent 编程工具式节奏：
+ * - **进行中（`live === true`）默认展开**：走到哪一个环节就实时滑入展示哪一个环节，
+ *   配合 `PROCESS_PANEL_LIVE_HEIGHT` 限高内部自滚，不挤走输入框；
+ * - **正常完成（`completed`）或等待回答（`awaiting_input + awaitingAnswer`）自动收拢**：
+ *   退为卡片顶部一行干净足迹，把视觉焦点让给最终结果或澄清问题；
+ * - **失败、中断、取消、告警保持展开**：停在出问题的那一步，绝不把原因藏进折叠区。
  */
 export function processPanelExpanded(input: {
   live: boolean;
@@ -65,9 +67,15 @@ export function processPanelExpanded(input: {
 }): boolean {
   if (input.userChoice === "expanded") return true;
   if (input.userChoice === "collapsed") return false;
-  if (input.live) return false;
+  if (input.live) return true;
   // Waiting for an answer shows the question in the conversation, not an expanded log.
-  return input.outcome !== "completed" && !(input.outcome === "awaiting_input" && input.awaitingAnswer);
+  // Manually cancelled/stopped turns collapse to a compact 1-line summary + Retry button;
+  // failures, involuntary interruptions, and warnings stay expanded to expose diagnostics.
+  return (
+    input.outcome !== "completed" &&
+    input.outcome !== "cancelled" &&
+    !(input.outcome === "awaiting_input" && input.awaitingAnswer)
+  );
 }
 
 /**

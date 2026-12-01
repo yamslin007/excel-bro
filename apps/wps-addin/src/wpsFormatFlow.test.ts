@@ -2,12 +2,6 @@ import { describe, expect, it } from "vitest";
 import type { AnalysisPlan, CellValue } from "../../excel-addin/src/contracts";
 import type { WpsApplication, WpsRange, WpsWorkbook, WpsWorksheet } from "./wpsHost";
 import { prepareWpsPlan, executeWpsPlan, undoWpsExecution } from "./wpsPlanExecutor";
-import {
-  stageWpsNativeComparison,
-  verifyWpsNativeComparison,
-  compareCommittedWpsResultToCopy,
-  discardWpsNativeComparison
-} from "./wpsNativeComparison";
 
 /**
  * 带**值 + 公式 + 逐格格式**的完整替身宿主（Task #53 格式动作面板闭环）。
@@ -16,7 +10,7 @@ import {
  * - `Value2` / `Formula` 矩阵（`snapshot()` / 值动作 / 副本对照用）
  * - `Item(r, c)` 返回带 Font/对齐/换行/行高的单格（格式动作逐格采集/写回用）
  *
- * 这样 `stageWpsNativeComparison`（真实审阅逻辑）才能对一个格式动作计划走完
+ * 这样 `executeWpsPlan`（真实执行器）才能对格式计划走完
  * 副本审阅 → 确认 → 写回 → 回读 → 撤销的完整链路，而不是被"格式动作没有值矩阵"
  * 挡住。
  */
@@ -331,27 +325,22 @@ function formatPlan(actions: AnalysisPlan["actions"]): AnalysisPlan {
   };
 }
 
-describe("WPS 格式动作面板闭环（副本审阅 → 确认 → 写回 → 回读 → 撤销）", () => {
-  it("阻断点 1：格式动作走副本审阅，值/公式不变，副本只改格式，写回后逐格回读、撤销恢复", async () => {
+describe("WPS 格式动作面板闭环（执行 → 回读 → 撤销）", () => {
+  it("阻断点 1：格式动作逐格回读和撤销，保留值与公式", async () => {
     const host = formatFlowHost();
     const prepared = prepareWpsPlan(host.application, [1], formatPlan([
       { type: "setFont", sheet: "数据", range: "A2:B3", bold: true }
     ]));
-    // 审阅副本：原表零写入、副本只改格式不改值/公式。
-    const staged = stageWpsNativeComparison(host.application, prepared);
     expect(host.cell(2, 1).bold).toBe(false); // 原表未加粗
     expect(host.cell(2, 1).value).toBe("甲");  // 原表值未变
     expect(host.cell(2, 3).formula).toBe("=A2&\"元\""); // 原表公式未变
 
-    verifyWpsNativeComparison(host.application, staged);
     // 写回原表。
     const record = await executeWpsPlan(host.application, prepared);
     expect(record.state).toBe("verified");
     expect(host.cell(2, 1).bold).toBe(true);   // 加粗生效
     expect(host.cell(2, 1).value).toBe("甲");  // 值不变
     expect(host.cell(2, 3).formula).toBe("=A2&\"元\""); // 公式不变
-    // 与副本对照一致。
-    expect(compareCommittedWpsResultToCopy(staged)).toBe("matched");
 
     // 撤销：逐格回到不加粗，值/公式不变。
     await undoWpsExecution(host.application, record.executionId);
@@ -407,47 +396,19 @@ describe("WPS 格式动作面板闭环（副本审阅 → 确认 → 写回 → 
     expect(host.cell(2, 1).wrapText).toBe(false);
   });
 
-  it("格式动作副本审阅后原表零写入，放弃副本不碰原表", () => {
-    const host = formatFlowHost();
-    const prepared = prepareWpsPlan(host.application, [1], formatPlan([
-      { type: "setFont", sheet: "数据", range: "A2:B3", bold: true }
-    ]));
-    const staged = stageWpsNativeComparison(host.application, prepared);
-    expect(host.cell(2, 1).bold).toBe(false);
-    discardWpsNativeComparison(staged);
-    expect(host.copyClosed()).toBe(true);
-    expect(host.cell(2, 1).bold).toBe(false);
-  });
 });
 
-/**
- * Task #53 收口：组合状态 —— 确认/提交后对照/撤销都要按**整份计划的最终状态**
- * 判断，不能拿"逐动作中间快照"当计划产出。
- *
- * 两条独立的组合错误：
- * 1. 副本审阅逐动作存中间格式快照，确认与提交后对照却拿最终状态比中间快照：
- *    同区域"加粗→居中"会在确认阶段被误报成"副本在生成对照后发生变化"。
- * 2. 撤销前逐动作要求"本动作声明的目标值仍成立"：同属性后续覆盖（字号先 12/13→14
- *    再 14→16）时，第一步声明的 14 早已被第二步覆盖成 16，按目标值判会误报冲突。
- *    应按**最终恢复影响范围**（本次动作声明过的属性，现场是否仍等于计划产出的最终
- *    格式）检查冲突，再**逆序**恢复。
- */
 describe("WPS 格式动作组合状态（Task #53 收口：中间态 vs 最终状态）", () => {
-  it("同区域「加粗→居中」完整走 stage→verify→execute→compare→undo，不被逐动作中间快照误报", async () => {
+  it("同区域「加粗→居中」执行后可按最终状态撤销", async () => {
     const host = formatFlowHost();
     const prepared = prepareWpsPlan(host.application, [1], formatPlan([
       { type: "setFont", sheet: "数据", range: "A2:B3", bold: true },
       { type: "setAlignment", sheet: "数据", range: "A2:B3", horizontal: "center" }
     ]));
-    const staged = stageWpsNativeComparison(host.application, prepared);
-    // 确认阶段比的是"整份计划最终状态"，不是逐动作中间快照 —— 不得误报。
-    expect(() => verifyWpsNativeComparison(host.application, staged)).not.toThrow();
     const record = await executeWpsPlan(host.application, prepared);
     expect(record.state).toBe("verified");
     expect(host.cell(2, 1).bold).toBe(true);
     expect(host.cell(2, 1).horizontalAlignment).toBe(-4108); // xlCenter
-    // 提交后对照同样按最终状态。
-    expect(compareCommittedWpsResultToCopy(staged)).toBe("matched");
     await undoWpsExecution(host.application, record.executionId);
     expect(host.cell(2, 1).bold).toBe(false);
     expect(host.cell(2, 1).horizontalAlignment).toBe(1); // xlGeneral
@@ -462,38 +423,14 @@ describe("WPS 格式动作组合状态（Task #53 收口：中间态 vs 最终�
       { type: "setFont", sheet: "数据", range: "A2:A3", size: 14 },
       { type: "setFont", sheet: "数据", range: "A2:A3", size: 16 }
     ]));
-    const staged = stageWpsNativeComparison(host.application, prepared);
-    expect(() => verifyWpsNativeComparison(host.application, staged)).not.toThrow();
     const record = await executeWpsPlan(host.application, prepared);
     expect(record.state).toBe("verified");
     expect(host.cell(2, 1).size).toBe(16);
     expect(host.cell(3, 1).size).toBe(16);
-    expect(compareCommittedWpsResultToCopy(staged)).toBe("matched");
     // 撤销按最终恢复影响范围检查冲突（第一步声明的 14 已被覆盖成 16，不算冲突），逆序恢复。
     await undoWpsExecution(host.application, record.executionId);
     expect(host.cell(2, 1).size).toBe(12);
     expect(host.cell(3, 1).size).toBe(13);
-  });
-
-  it("审阅后真正改动副本 → 仍拒绝写回", () => {
-    const host = formatFlowHost();
-    const prepared = prepareWpsPlan(host.application, [1], formatPlan([
-      { type: "setFont", sheet: "数据", range: "A2:B3", bold: true }
-    ]));
-    const staged = stageWpsNativeComparison(host.application, prepared);
-    // 用户在副本里手动把 A2 的加粗去掉。
-    staged.copy.Worksheets.Item(1).Range!("A2").Item!(1, 1).Font!.Bold = false;
-    expect(() => verifyWpsNativeComparison(host.application, staged)).toThrow();
-  });
-
-  it("审阅后真正改动原表 → 仍拒绝写回", () => {
-    const host = formatFlowHost();
-    const prepared = prepareWpsPlan(host.application, [1], formatPlan([
-      { type: "setFont", sheet: "数据", range: "A2:B3", bold: true }
-    ]));
-    const staged = stageWpsNativeComparison(host.application, prepared);
-    host.cell(2, 1).bold = true; // 原表被外部改动（本次声明的属性）
-    expect(() => verifyWpsNativeComparison(host.application, staged)).toThrow();
   });
 
   it("执行后修改其他属性（非本次声明），撤销只恢复声明属性、保留其余修改", async () => {

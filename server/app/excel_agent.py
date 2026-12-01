@@ -2748,6 +2748,24 @@ async def run_excel_agent(
                 if finish_reason in {"length", "content_filter"}:
                     # Do not execute even syntactically valid calls from an incomplete response.
                     message = {"role": "assistant", "content": "", "_incomplete": finish_reason}
+                elif on_event is not None:
+                    from .thinking_stream import ThinkingStreamEmitter, extract_non_streaming_thinking
+
+                    extracted_thinking = extract_non_streaming_thinking(message)
+                    if extracted_thinking:
+                        step_title = (
+                            "正在生成操作方案"
+                            if turn_index == 0
+                            else f"正在修正操作方案（第 {turn_index + 1} 轮）"
+                        )
+                        emitter = ThinkingStreamEmitter(
+                            stream_id=f"think_{model_step_id}",
+                            step_id=model_step_id,
+                            title=step_title,
+                            on_event=on_event,
+                        )
+                        await emitter.push(extracted_thinking, kind="thinking")
+                        await emitter.finish()
             assistant_message = dict(message)
             assistant_message.setdefault("role", "assistant")
             # 缺陷 1：run_python_analysis 的原始代码先捕获到受控内存（本轮执行

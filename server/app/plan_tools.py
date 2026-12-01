@@ -129,6 +129,51 @@ def _compile_range_edit(request: PlanRequest, args: RangeEdit) -> dict[str, Any]
     return action
 
 
+def _short_scalar(value: Any, limit: int = 24) -> str:
+    if value is None or value == "":
+        return "空值"
+    text = str(value).replace("\r", " ").replace("\n", " ").strip()
+    if not text:
+        return "空值"
+    return text if len(text) <= limit else f"{text[:limit - 1]}…"
+
+
+def _describe_single_compiled_action(action: dict[str, Any]) -> str:
+    sheet_raw = str(action.get("sheet") or "")
+    sheet = sheet_raw if len(sheet_raw) <= 24 else f"{sheet_raw[:23]}…"
+    rng = str(action.get("range") or "")
+    kind = action.get("type")
+    if kind == "clearRange":
+        return f"清空「{sheet}」{rng}"
+    if kind == "writeFormulas":
+        formulas = action.get("formulas") or [[""]]
+        rows = len(formulas)
+        cols = len(formulas[0]) if rows else 0
+        sample = _short_scalar(formulas[0][0] if rows and cols else "", 24)
+        return (
+            f"向「{sheet}」{rng} 写入公式 {sample}"
+            if rows * cols <= 1
+            else f"向「{sheet}」{rng} 写入公式 {sample}（{rows * cols} 格）"
+        )
+    if kind == "writeValues":
+        values = action.get("values") or [[None]]
+        rows = len(values)
+        cols = len(values[0]) if rows else 0
+        sample = _short_scalar(values[0][0] if rows and cols else None, 22)
+        return (
+            f"向「{sheet}」{rng} 写入 {sample}"
+            if rows * cols <= 1
+            else f"向「{sheet}」{rng} 写入 {sample}（{rows * cols} 格）"
+        )
+    return f"修改「{sheet}」{rng}"
+
+
+def _describe_compiled_plan_title(actions: list[dict[str, Any]]) -> str:
+    first = _describe_single_compiled_action(actions[0])
+    title = first if len(actions) == 1 else f"{first} 等 {len(actions)} 步写入"
+    return title if len(title) <= 96 else f"{title[:95]}…"
+
+
 def compile_plan_tool(request: PlanRequest, name: str, arguments: dict[str, Any]) -> PlanResponse:
     from .excel_agent import _enforce_action_capabilities
     literal_origin = False
@@ -149,7 +194,7 @@ def compile_plan_tool(request: PlanRequest, name: str, arguments: dict[str, Any]
         args = RangeEdit.model_validate(arguments)
         actions = [_compile_range_edit(request, args)]
         literal_origin = args.operation == "writeValues"
-        title = "按指定区域生成编辑计划"
+        title = _describe_compiled_plan_title(actions)
     elif name == "plan_literal_edits":
         batch = LiteralEdits.model_validate(arguments)
         if len(batch.edits) > capability_int("agentPlanTools", "maxLiteralActions"):
@@ -159,7 +204,7 @@ def compile_plan_tool(request: PlanRequest, name: str, arguments: dict[str, Any]
         if sum(len(action["values"]) * len(action["values"][0]) for action in actions) > capability_int("agentPlanTools", "maxLiteralCells"):
             raise ValueError("range_too_large：全部字面写入区域的单元格总数超过限额。")
         literal_origin = True
-        title = "按顺序写入指定常量"
+        title = _describe_compiled_plan_title(actions)
     else:
         raise ValueError("unknown_plan_compiler")
     plan = AnalysisPlan.model_validate({

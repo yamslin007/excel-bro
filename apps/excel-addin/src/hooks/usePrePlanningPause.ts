@@ -47,8 +47,12 @@ export function usePrePlanningPause<T>(contextKey: string) {
         error: "暂时无法核实原需求；请稍后重试。未写入工作表。" } : item));
     } finally { claimed.current.delete(id); }
   };
+  const discard = (id: string) => {
+    claimed.current.delete(id);
+    publish(live.current.filter((item) => item.id !== id && item.messageId !== id));
+  };
   // Imperative dispatch can run before React renders publish(). Never route
   // another request using the old render's list of already consumed entries.
   const pendingEntries = () => live.current.filter((entry) => !claimed.current.has(entry.id));
-  return { entries, pendingEntries, remember, restart };
+  return { entries, pendingEntries, remember, restart, discard };
 }

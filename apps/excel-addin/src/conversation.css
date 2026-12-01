@@ -1,19 +1,129 @@
 /* Conversation presentation shared by Excel and WPS. Surfaces belong to replies,
    while progress, questions and receipts are sections of the reply, not cards. */
 html[data-eb-appearance] .chat-shell .conversation-message {
-  margin-bottom: 12px;
+  margin-bottom: 6px;
   flex-direction: column;
   align-items: stretch;
 }
 html[data-eb-appearance] .chat-shell .conversation-message.user { align-items: flex-end; }
 html[data-eb-appearance] .chat-shell .conversation-actions {
-  width: 100%;
-  margin-top: 6px;
+  width: auto;
+  margin-top: 0;
   background: transparent;
-  padding: 0 2px;
+  padding: 0;
+}
+html[data-eb-appearance] .chat-shell .conversation-message.assistant > .conversation-reading.has-copy-action {
+  display: flex;
+  flex-direction: column;
+}
+html[data-eb-appearance] .chat-shell .conversation-message.assistant > .conversation-reading > .conversation-inline-actions {
+  position: static;
+  top: auto;
+  right: auto;
+  z-index: auto;
+  display: flex;
+  align-items: center;
+  justify-content: flex-end;
+  align-self: flex-end;
+  margin-top: 6px;
+  opacity: 1;
+}
+html[data-eb-appearance] .chat-shell .conversation-message.system > .conversation-reading.has-copy-action {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px;
+}
+html[data-eb-appearance] .chat-shell .conversation-message.system > .conversation-reading > .conversation-inline-actions {
+  position: static;
+  top: auto;
+  right: auto;
+  z-index: auto;
+  display: flex;
+  align-items: center;
+  justify-content: flex-end;
+  margin-top: 0;
+  opacity: 1;
+}
+html[data-eb-appearance] .chat-shell .conversation-message.user > .conversation-reading {
+  position: relative;
+  max-width: 86%;
+}
+html[data-eb-appearance] .chat-shell .conversation-message.user > .conversation-reading.has-copy-action {
+  display: grid;
+  grid-template-columns: auto minmax(0, auto);
+  align-items: center;
+  justify-items: end;
+  column-gap: 6px;
+  row-gap: 6px;
+}
+html[data-eb-appearance] .chat-shell .conversation-message.user > .conversation-reading.has-copy-action > .message-text {
+  grid-column: 2;
+  grid-row: 1;
+  min-width: 0;
+  max-width: 100%;
+}
+html[data-eb-appearance] .chat-shell .conversation-message.user > .conversation-reading.has-copy-action > :not(.conversation-inline-actions):not(.message-text) {
+  grid-column: 2;
+  justify-self: end;
+}
+html[data-eb-appearance] .chat-shell .conversation-message.user > .conversation-reading > .conversation-inline-actions {
+  position: static;
+  top: auto;
+  right: auto;
+  left: auto;
+  transform: none;
+  grid-column: 1;
+  grid-row: 1;
+  z-index: auto;
+  display: flex;
+  align-items: center;
+  justify-content: flex-end;
+  opacity: 1;
+}
+html[data-eb-appearance] .chat-shell .conversation-message .message-copy-button {
+  min-width: 24px;
+  height: 24px;
+  padding: 0 6px;
+  border-radius: 999px;
+  corner-shape: round;
+  border: 1px solid rgba(15, 23, 42, 0.12);
+  background: rgba(255, 255, 255, 0.9);
+  color: var(--color-text-secondary);
+  box-shadow: 0 1px 4px rgba(15, 23, 42, 0.08);
+}
+html[data-eb-appearance] .chat-shell .conversation-message.user .message-copy-button {
+  min-width: 26px;
+  height: 26px;
+  border-color: rgba(255, 255, 255, 0.78);
+  box-shadow: 0 2px 6px rgba(15, 23, 42, 0.1);
+}
+html[data-eb-appearance="dark"] .chat-shell .conversation-message .message-copy-button {
+  border-color: var(--color-border);
+  background: var(--appearance-reading-bg);
+}
+html[data-eb-appearance] .chat-shell .conversation-message .message-copy-button:not(.copied),
+html[data-eb-appearance] .chat-shell .conversation-message.user .message-copy-button:not(.copied) {
+  opacity: 0.76;
+}
+html[data-eb-appearance] .chat-shell .conversation-message:hover .message-copy-button,
+html[data-eb-appearance] .chat-shell .conversation-message:focus-within .message-copy-button,
+html[data-eb-appearance] .chat-shell .conversation-message .message-copy-button:hover,
+html[data-eb-appearance] .chat-shell .conversation-message .message-copy-button:focus-visible {
+  opacity: 1;
+  background: var(--color-background);
+  color: var(--color-brand-text);
+  border-color: var(--color-brand-bg);
+}
+html[data-eb-appearance] .chat-shell .conversation-message .message-copy-button.copied {
+  opacity: 1;
+  padding: 0 8px;
+  background: var(--color-brand-bg);
+  color: var(--color-brand-text);
+  border-color: var(--color-brand-bg);
 }
 html[data-eb-appearance] .chat-shell .conversation-message[data-group="start"]:not(:first-child) {
-  padding-top: 18px;
+  padding-top: 4px;
 }
 html[data-eb-appearance] .chat-shell .conversation-message.system { justify-content: flex-start; }
 html[data-eb-appearance] .chat-shell .conversation-message:not(.user) > .conversation-reading,
@@ -23,7 +133,7 @@ html[data-eb-appearance] .chat-shell .conversation-message:not(.user) > .convers
   width: 100%;
   max-width: 100%;
   flex: 1 1 0;
-  padding: 10px 14px;
+  padding: 9px 12px;
   background: transparent;
   border: 0;
   border-radius: 10px;
@@ -45,16 +155,22 @@ html[data-eb-appearance] .chat-shell .conversation-message:not(.user) :is(.messa
   border-radius: 0;
   box-shadow: none;
   padding: 0;
-  margin: 8px 0;
+  margin: 6px 0;
   backdrop-filter: none;
   -webkit-backdrop-filter: none;
   text-shadow: none;
 }
+html[data-eb-appearance] .chat-shell .conversation-message:not(.user) > .conversation-reading > :first-child {
+  margin-top: 0;
+}
+html[data-eb-appearance] .chat-shell .conversation-message:not(.user) > .conversation-reading > :last-child {
+  margin-bottom: 0;
+}
 html[data-eb-appearance] .chat-shell .conversation-message:not(.user) .message-text {
   color: var(--color-text-primary);
   text-align: left;
-  font-size: 15px;
-  line-height: 1.8;
+  font-size: 14px;
+  line-height: 1.56;
 }
 html[data-eb-appearance] .chat-shell .conversation-message .message-author {
   background: transparent;

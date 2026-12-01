@@ -64,6 +64,8 @@ class MultiSheetLiteralSession(BoundLiteralSession):
         return result
 
     def _write_progress(self):
+        if not self.targets:
+            return super()._write_progress()
         return WpsNativeWriteProgress(
             totalActions=len(self.targets),
             verifiedActions=self.verified_actions,
@@ -181,6 +183,8 @@ class MultiSheetLiteralSession(BoundLiteralSession):
         raise NativeSessionError('SESSION_EXPIRED')
 
     def _verify_write_boundary(self) -> None:
+        if not self.targets:
+            return super()._verify_write_boundary()
         self._verify_copy()
         for index, target in enumerate(self.targets):
             if index < self.verified_actions:

@@ -8,31 +8,7 @@ import { getWpsApplication } from "./wpsHost";
 import type { AnalysisPlan, CellValue } from "../../excel-addin/src/contracts";
 import type { WpsApplication, WpsRange, WpsWorkbook, WpsWorksheet } from "./wpsHost";
 
-/**
- * WPS 面板**点击**证据（Task #53 收口）。
- *
- * 与 `wpsFormatFlow.test.ts` 的区别：那是**模块集成证据**（直接调
- * `stageWpsNativeComparison` / `executeWpsPlan` / `undoWpsExecution`）。这里是
- * **真实面板组件**点击证据：挂真实 `<WpsAgentPanel/>`，走真实入口按钮
- * （"生成右侧副本并排审阅" → "确认写回原表" → "撤销本次执行"）。
- *
- * **模拟范围（不得笼统写成"仅替身宿主"）** —— 本文件替身了三层：
- * 1. **宿主**：`./wpsHost` 的 `getWpsApplication`（有状态替身宿主，含值/公式/逐格格式/原生副本）。
- * 2. **模型规划**：`./wpsReadonlyAgent` 的 `runWpsReadonlyTurn`（固定返回计划，不跑真实模型）
- *    与 `api.understandMessage`。
- * 3. **计划校验 + 服务端执行账本接口**：`api.validatePlan`（直接回传）与
- *    `api.registerWpsExecution` / `getWpsExecutionStatus` / `startWpsAction` /
- *    `completeWpsAction` / `suspendWpsExecution` / `claimWpsExecutionResume` /
- *    `reconcileWpsActionReceipt` / `finishWpsExecution`（内存替身，不落真实账本）。
- *
- * **保留的真实部分（本文件的证据价值所在）**：真实 React 面板组件 `<WpsAgentPanel/>`
- * ＋真实审阅模块 `./wpsNativeComparison` ＋真实执行模块 `./wpsPlanExecutor`（含真实的
- * `stageWpsNativeComparison` / `verifyWpsNativeComparison` / `executeWpsPlan` /
- * `undoWpsExecution`）。与 `WpsAgentPanel.test.tsx` 刻意不同：那边为了测"两次确认"
- * 状态机把审阅模块整体替身，会把审阅接线一起藏掉。
- *
- * **不升级口径**：本文件**不能**当作真实模型、真实服务端或真实客户端证据。
- */
+/** Real panel, format executor and post-write review, with synthetic host and API responses. */
 
 vi.mock("../../excel-addin/src/api", async (importOriginal) => {
   const actual = await importOriginal<typeof import("../../excel-addin/src/api")>();
@@ -194,7 +170,7 @@ function textOf(container: HTMLElement): string {
 function findButton(container: HTMLElement, name: string): HTMLButtonElement | null {
   return (
     Array.from(container.querySelectorAll("button")).find(
-      (item) => (item.textContent ?? "").trim() === name
+      (item) => (item.textContent ?? "").trim() === name || item.getAttribute("aria-label") === name
     ) ?? null
   );
 }
@@ -219,13 +195,6 @@ function cardUndoButton(container: HTMLElement): HTMLButtonElement | null {
  * 写回入口在勾选前是**禁用**的（确认框是真闸），所以走完写回链路前必须先勾这里；
  * 直接点按钮会被拦下、原表一格不写。
  */
-async function acknowledgeCopy(container: HTMLElement): Promise<void> {
-  const review = container.querySelector<HTMLElement>(".wps-native-review-status");
-  const checkbox = review?.querySelector<HTMLInputElement>('input[type="checkbox"]') ?? null;
-  if (!checkbox) throw new Error("审阅卡里应有「我已核对副本」确认项");
-  if (!checkbox.checked) await click(checkbox);
-}
-
 async function type(element: HTMLTextAreaElement | null, value: string): Promise<void> {
   if (!element) throw new Error("没有找到输入框");
   const setter = Object.getOwnPropertyDescriptor(

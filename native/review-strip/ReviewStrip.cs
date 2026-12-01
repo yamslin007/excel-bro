@@ -7,7 +7,7 @@ using System.Text;
 using System.Windows.Forms;
 using Office = Microsoft.Office.Core;
 
-[assembly: System.Reflection.AssemblyVersion("1.0.0.2")]
+[assembly: System.Reflection.AssemblyVersion("1.0.0.4")]
 [assembly: System.Runtime.CompilerServices.InternalsVisibleTo("ControlTests")]
 [assembly: ComVisible(false)]
 
@@ -21,6 +21,7 @@ namespace ExcelBro.NativeReview
         bool FactoryReady { get; }
         string OpenComparison(object beforeWindow, object afterWindow, string nonce, int heightPoints, int leaseSeconds);
         string ReadState(string nonce);
+        string ConfigureSheets(string nonce, string names, int selected);
         void CloseComparison(string nonce);
         string ImplementationVersion { get; }
     }
@@ -47,6 +48,8 @@ namespace ExcelBro.NativeReview
         private string session, state = "closed";
         private object beforeWindow, afterWindow;
         private string beforeIdentity, afterIdentity;
+        private string[] sheets = new string[0];
+        private int selectedSheet, requestedSheet = -1;
         private int leaseSeconds;
         private long expires;
         private Timer timer;
@@ -140,6 +143,7 @@ namespace ExcelBro.NativeReview
                 throw new ArgumentException("STRIP_INVALID_REQUEST");
             if (session != null && state != "closed" && state != "expired" && state != "unavailable") throw new InvalidOperationException("STRIP_BUSY");
             DeletePanes();
+            sheets = new string[0]; selectedSheet = 0; requestedSheet = -1;
             beforeWindow = before; afterWindow = after;
             beforeIdentity = Identity(before); afterIdentity = Identity(after);
             VerifyPair();
@@ -182,7 +186,53 @@ namespace ExcelBro.NativeReview
                 catch { state = "unavailable"; DeletePanes(); }
             }
             expires = Stopwatch.GetTimestamp() + (long)leaseSeconds * Stopwatch.Frequency;
+            // 用户点了上一张/下一张/下拉里的表：把目标序号交回宿主，**不自己切**。
+            // 切表要两侧同时换并逐项复核（`select_copy_sheet` 那条链），组件只会画条。
+            // 请求在宿主回执（`ConfigureSheets` 的 selected 等于它）之前一直挂着。
+            if (state == "ready" && requestedSheet >= 0) return "navigate:" + requestedSheet.ToString(System.Globalization.CultureInfo.InvariantCulture);
             return state;
+        }
+        /**
+         * 宿主回执：确认两侧已经切到 `selected`，并给出本次对比的完整表清单。
+         *
+         * `names` 用长度前缀编码（`"<len>:<name>"` 连写）而不是 SafeArray：跨 COM 传数组
+         * 在双接口上要额外的 VARIANT 约定，长度前缀是两端都能一眼校验的定长格式，
+         * 解析器本身也有用例（`SheetNames.Parse`）。
+         */
+        public string ConfigureSheets(string nonce, string names, int selected)
+        {
+            return OnUI(delegate { return ConfigureCore(nonce, names, selected); });
+        }
+        private string ConfigureCore(string nonce, string names, int selected)
+        {
+            if (nonce != session) throw new InvalidOperationException("STRIP_SESSION_MISMATCH");
+            if (state != "ready") throw new InvalidOperationException("STRIP_NOT_READY");
+            var incoming = SheetNames.Parse(names);
+            if (selected < 0 || selected >= incoming.Length) throw new ArgumentException("STRIP_INVALID_REQUEST");
+            // 清单在一次会话里不许换：换表 ≠ 换清单。
+            if (sheets.Length > 0 && !SheetNames.Same(sheets, incoming)) throw new ArgumentException("STRIP_INVALID_REQUEST");
+            // 只接受对「用户刚点的那张」的回执；其它回执是旧的，不许把请求抹掉。
+            if (requestedSheet >= 0 && selected != requestedSheet) throw new ArgumentException("STRIP_INVALID_REQUEST");
+            VerifyPair();
+            var previous = sheets; var previousSelected = selectedSheet;
+            sheets = incoming; selectedSheet = selected;
+            if (afterControl != null) afterControl.ConfigureSheets(sheets, selected, RequestSheet);
+            if (afterControl != null && !afterControl.FitsContent)
+            {
+                sheets = previous; selectedSheet = previousSelected;
+                if (afterControl != null) afterControl.ConfigureSheets(sheets, previousSelected, RequestSheet);
+                throw new InvalidOperationException("STRIP_BUTTON_CLIPPED");
+            }
+            requestedSheet = -1;
+            return state;
+        }
+        private void RequestSheet(int index)
+        {
+            if (state != "ready" || requestedSheet >= 0) return;
+            if (index < 0 || index >= sheets.Length || index == selectedSheet) return;
+            requestedSheet = index;
+            // 停在上一次已核实的表上，等宿主回执；期间导航全部禁用。
+            if (afterControl != null) afterControl.SetNavigationPending(true);
         }
         public void CloseComparison(string nonce)
         {
@@ -213,8 +263,18 @@ namespace ExcelBro.NativeReview
     {
         private readonly Label caption;
         private readonly ExitButton button;
+        private readonly ComboBox picker;
+        private readonly Button previous, next;
+        private readonly Label counter;
         private readonly IntPtr nativeParent;
         private Action exit;
+        // **不要用 `Control.Visible` 做布局判据**：父控件隐藏时 WinForms 报的是"有效可见性"，
+        // 于是布局在「条还没显示」的那一刻会把按钮当成不存在的，位置留在 (0,0)。
+        private bool hasExit, hasNavigation;
+        private Action<int> request;
+        private string[] sheets = new string[0];
+        private int selected;
+        private bool syncing;
         public StripControl() : this(IntPtr.Zero) { }
         internal StripControl(IntPtr parent)
         {
@@ -227,7 +287,22 @@ namespace ExcelBro.NativeReview
                 BackColor = Color.FromArgb(33,100,65), ForeColor = Color.White, TabIndex = 0, UseVisualStyleBackColor = false };
             button.FlatAppearance.BorderSize = 0;
             button.Click += delegate { if (button.Enabled && exit != null) { button.Enabled = false; exit(); } };
+            // 多表任务里，对比的是哪一张要能当场换 —— 与 WPS 条同一套顺序：
+            // [表名 ▾] [‹] [i / n] [›] [退出双视图]，全部靠右排。
+            picker = new ComboBox { DropDownStyle = ComboBoxStyle.DropDownList, AccessibleName = "对比工作表",
+                TabIndex = 1, Visible = false, FlatStyle = FlatStyle.Flat };
+            previous = new Button { Text = "‹", AccessibleName = "上一张工作表", TabIndex = 2, Visible = false, FlatStyle = FlatStyle.Flat };
+            counter = new Label { TextAlign = ContentAlignment.MiddleCenter, Visible = false };
+            next = new Button { Text = "›", AccessibleName = "下一张工作表", TabIndex = 3, Visible = false, FlatStyle = FlatStyle.Flat };
+            picker.SelectedIndexChanged += delegate
+            {
+                if (syncing || request == null || picker.SelectedIndex < 0) return;
+                request(picker.SelectedIndex);
+            };
+            previous.Click += delegate { if (request != null && selected > 0) request(selected - 1); };
+            next.Click += delegate { if (request != null && selected + 1 < sheets.Length) request(selected + 1); };
             Controls.Add(caption); Controls.Add(button);
+            Controls.Add(picker); Controls.Add(previous); Controls.Add(counter); Controls.Add(next);
             Resize += delegate { PlaceControls(); };
             Configure(false, null);
         }
@@ -253,21 +328,109 @@ namespace ExcelBro.NativeReview
         {
             caption.Text = after ? "修改后 · 原工作簿" : "修改前 · 执行前副本";
             caption.Font = new Font(Font, FontStyle.Bold);
+            // 导航只属于右条（原表那一侧）：左条永远只有标题。
+            hasExit = after; hasNavigation = hasExit && sheets.Length > 1;
+            picker.Visible = previous.Visible = counter.Visible = next.Visible = hasNavigation;
             button.Visible = after; button.Enabled = true; exit = action; PlaceControls();
         }
+        [ComVisible(false)] public void ConfigureSheets(string[] names, int selectedIndex, Action<int> requestSheet)
+        {
+            syncing = true;
+            try
+            {
+                sheets = names ?? new string[0]; selected = selectedIndex; request = requestSheet;
+                hasNavigation = hasExit && sheets.Length > 1;
+                picker.Visible = previous.Visible = counter.Visible = next.Visible = hasNavigation;
+                if (hasNavigation)
+                {
+                    if (picker.Items.Count != sheets.Length)
+                    {
+                        picker.Items.Clear();
+                        foreach (var name in sheets) picker.Items.Add(name);
+                    }
+                    for (int i = 0; i < sheets.Length; i++)
+                        if (!string.Equals(Convert.ToString(picker.Items[i]), sheets[i], StringComparison.Ordinal)) picker.Items[i] = sheets[i];
+                    picker.SelectedIndex = Math.Min(Math.Max(0, selected), sheets.Length - 1);
+                    counter.Text = (selected + 1).ToString(System.Globalization.CultureInfo.InvariantCulture) + " / " +
+                        sheets.Length.ToString(System.Globalization.CultureInfo.InvariantCulture);
+                }
+            }
+            finally { syncing = false; }
+            SetNavigationPending(false);
+            PlaceControls();
+        }
+        [ComVisible(false)] public void SetNavigationPending(bool pending)
+        {
+            bool many = hasNavigation;
+            if (pending)
+            {
+                // 用户点了新的一格，但两侧还没切过去：显示回到已核实的那张，全部禁用。
+                syncing = true;
+                try { if (picker.SelectedIndex != selected) picker.SelectedIndex = selected; } finally { syncing = false; }
+            }
+            picker.Enabled = many && !pending;
+            previous.Enabled = many && !pending && selected > 0;
+            next.Enabled = many && !pending && selected + 1 < sheets.Length;
+        }
         [ComVisible(false)] public void SetReturning() { button.Enabled = false; button.Text = "正在返回审阅…"; }
+        /** 靠右排的控件，**从右往左**给出：退出、下一张、位置、上一张、表名下拉。
+         *
+         * 判据一律读 `hasExit`/`hasNavigation` 这两个显式标志，不读 `Control.Visible`：
+         * 父控件还没显示时 WinForms 报的是有效可见性，会把已经设好的按钮当成不存在。
+         */
+        private Control[] RightControls()
+        {
+            var list = new System.Collections.Generic.List<Control>();
+            if (hasExit) list.Add(button);
+            if (hasNavigation) { list.Add(next); list.Add(counter); list.Add(previous); list.Add(picker); }
+            return list.ToArray();
+        }
+        private static int BaseWidth(Control control)
+        {
+            if (control == null) return 0;
+            switch (control.AccessibleName)
+            {
+                case "退出双视图": return 152;
+                case "对比工作表": return 90;
+                case "下一张工作表": return 58;
+                case "上一张工作表": return 58;
+                default: return 42; // 位置计数「i / n」
+            }
+        }
         private void PlaceControls()
         {
             float scale;
             using (var graphics = CreateGraphics()) scale = graphics.DpiX / 96f;
             int margin = Math.Max(6, (int)Math.Ceiling(6 * scale));
-            int width = (int)Math.Ceiling(152 * scale), height = (int)Math.Ceiling(26 * scale);
+            int height = (int)Math.Ceiling(26 * scale);
+            int tall = Math.Max(height, ClientSize.Height - margin);
+            int top = margin / 2;
             caption.Location = new Point(margin, Math.Max(0, (ClientSize.Height - caption.Height) / 2));
-            button.SetBounds(Math.Max(0, ClientSize.Width - width - margin), margin / 2, width, Math.Max(height, ClientSize.Height - margin));
+            int right = ClientSize.Width - margin;
+            foreach (var control in RightControls())
+            {
+                int controlWidth = (int)Math.Ceiling(BaseWidth(control) * scale);
+                right -= controlWidth;
+                control.SetBounds(Math.Max(0, right), top, controlWidth,
+                    control == button ? tall : Math.Max(height, (int)Math.Ceiling(24 * scale)));
+                right -= Math.Max(3, margin / 2);
+            }
         }
-        [ComVisible(false)] public bool FitsContent { get { return ClientSize.Width > 0 && ClientSize.Height > 0 &&
-            caption.Bottom <= ClientSize.Height && caption.Right <= ClientSize.Width &&
-            (!button.Visible || (button.Bottom <= ClientSize.Height && button.Right <= ClientSize.Width && caption.Right + 6 <= button.Left)); } }
+        [ComVisible(false)] public bool FitsContent
+        {
+            get
+            {
+                if (ClientSize.Width <= 0 || ClientSize.Height <= 0) return false;
+                if (caption.Bottom > ClientSize.Height || caption.Right > ClientSize.Width) return false;
+                int left = ClientSize.Width;
+                foreach (var control in RightControls())
+                {
+                    if (control.Bottom > ClientSize.Height || control.Right > ClientSize.Width || control.Left < 0) return false;
+                    left = Math.Min(left, control.Left);
+                }
+                return caption.Right + 6 <= left;
+            }
+        }
     }
     internal sealed class ExitButton : Button
     {
@@ -276,6 +439,58 @@ namespace ExcelBro.NativeReview
             // MA_ACTIVATE, never MA_ACTIVATEANDEAT: the activating click remains a click.
             if (m.Msg == 0x21) { m.Result = new IntPtr(1); return; }
             base.WndProc(ref m);
+        }
+    }
+    /** 表清单的线上格式：`"<len>:<name>"` 连写（`5:汇总表7:会员表6:订单表`）。
+     *
+     * 不用 SafeArray 传数组：双接口上要额外的 VARIANT 约定，出错时的 HRESULT 又说不清
+     * 是哪一段；长度前缀是两端都能一眼校验的定长格式，解析器本身也有用例。
+     * 上限与 Excel 一致：最多 8 张、每张 1..31 个字符、不许重名。
+     */
+    [ComVisible(false)] public static class SheetNames
+    {
+        public const int Maximum = 8;
+        public const int MaximumLength = 31;
+        public static string[] Parse(string packet)
+        {
+            if (string.IsNullOrEmpty(packet)) throw new ArgumentException("STRIP_INVALID_REQUEST");
+            var names = new System.Collections.Generic.List<string>();
+            int index = 0;
+            while (index < packet.Length)
+            {
+                int colon = packet.IndexOf(':', index);
+                if (colon <= index || colon - index > 2) throw new ArgumentException("STRIP_INVALID_REQUEST");
+                int length;
+                if (!int.TryParse(packet.Substring(index, colon - index), out length) ||
+                    length < 1 || length > MaximumLength) throw new ArgumentException("STRIP_INVALID_REQUEST");
+                if (colon + 1 + length > packet.Length) throw new ArgumentException("STRIP_INVALID_REQUEST");
+                string name = packet.Substring(colon + 1, length);
+                if (name.IndexOf('\0') >= 0) throw new ArgumentException("STRIP_INVALID_REQUEST");
+                foreach (var existing in names)
+                    if (string.Equals(existing, name, StringComparison.Ordinal)) throw new ArgumentException("STRIP_INVALID_REQUEST");
+                names.Add(name);
+                if (names.Count > Maximum) throw new ArgumentException("STRIP_INVALID_REQUEST");
+                index = colon + 1 + length;
+            }
+            if (names.Count == 0) throw new ArgumentException("STRIP_INVALID_REQUEST");
+            return names.ToArray();
+        }
+        public static string Encode(string[] names)
+        {
+            var text = new StringBuilder();
+            foreach (var name in names)
+            {
+                if (string.IsNullOrEmpty(name) || name.Length > MaximumLength) throw new ArgumentException("STRIP_INVALID_REQUEST");
+                text.Append(name.Length.ToString(System.Globalization.CultureInfo.InvariantCulture)).Append(':').Append(name);
+            }
+            return text.ToString();
+        }
+        public static bool Same(string[] left, string[] right)
+        {
+            if (left == null || right == null || left.Length != right.Length) return false;
+            for (int i = 0; i < left.Length; i++)
+                if (!string.Equals(left[i], right[i], StringComparison.Ordinal)) return false;
+            return true;
         }
     }
     [ComVisible(false)] public static class ComparisonGeometry

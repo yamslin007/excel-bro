@@ -562,3 +562,61 @@ export {
   nextFocusSeq,
   createFocusEnvelope
 } from "./focusProtocol";
+
+// 窄侧栏信息架构与三级渐进披露共享判据（Excel / WPS 共用）
+export type {
+  ProcessLiveTone,
+  ProcessStepLike,
+  DeterminateProcessProgress,
+  ProcessStreamVisualMode
+} from "./processStepView";
+export {
+  liveProcessActivityTone,
+  liveDeterminateProgress,
+  stepHasAuditDetails,
+  shouldAutoExpandStepAudit,
+  summarizeScopeSchemaNote,
+  liveStreamVisualMode,
+  isBoilerplateStepNote,
+  liveFocusSummary
+} from "./processStepView";
+
+export type { LocalResultDisplayMode } from "./localResultLayout";
+export {
+  classifyLocalResultDisplay,
+  resolveResultContextHeading,
+  resolveScalarMetricHeading,
+  isNumericResultCell,
+  formatLocalResultClipboardText
+} from "./localResultLayout";
+
+export type {
+  QueuedSupplement,
+  QueuedSupplementDecision
+} from "./queuedSupplement";
+export {
+  enqueueSupplement,
+  pullSupplementIntoDraft,
+  decideQueuedSupplementDispatch
+} from "./queuedSupplement";
+
+export type {
+  ExecutionReceiptTone,
+  CompactExecutionChangeHeadline,
+  ReadablePlanActionLike,
+  ReadablePlanPresentation,
+  ExecutionReceiptProse,
+  MergeableActivityLogLike
+} from "./executionReceiptView";
+export {
+  describeConcretePlanAction,
+  formatReadablePlanTitle,
+  shouldSuppressDuplicatePlanText,
+  buildExecutionReceiptProse,
+  buildCompactExecutionChangeHeadline,
+  shouldAutoExpandExecutionReceiptDetails,
+  mergeTurnActivityLogs
+} from "./executionReceiptView";
+
+export type { ClarificationMessageSurfaceMode } from "./clarificationSurfaceMode";
+export { clarificationMessageSurfaceMode } from "./clarificationSurfaceMode";

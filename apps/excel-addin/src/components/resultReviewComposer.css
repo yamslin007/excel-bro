@@ -4,6 +4,18 @@
   min-width: 0; max-height: min(340px, 46vh); gap: 6px;
 }
 .result-review-heading { flex: 0 0 auto; display: flex; align-items: center; justify-content: space-between; gap: 8px; min-width: 0; }
+.result-review-inline-summary {
+  flex: 0 0 auto;
+  margin: 0;
+  padding: 5px 8px;
+  border-radius: var(--radius-sm, 8px);
+  background: var(--color-surface, #f5f6f5);
+  color: var(--color-text-primary, #1e293b);
+  font-size: 13px;
+  font-weight: 500;
+  line-height: 1.4;
+  overflow-wrap: anywhere;
+}
 .result-review-picker-toggle { border: 0; padding: 4px; background: transparent; color: var(--color-brand-text, #2f6b47); font: inherit; font-size: 12px; cursor: pointer; white-space: nowrap; }
 .result-review-picker-toggle:disabled { opacity: .5; cursor: default; }
 .result-review-picker-toggle:focus-visible, .review-sheet-search-clear:focus-visible { outline: 2px solid var(--color-brand-text, #2f6b47); outline-offset: 2px; }

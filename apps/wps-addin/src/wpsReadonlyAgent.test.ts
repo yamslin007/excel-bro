@@ -370,18 +370,20 @@ describe("WPS readonly agent", () => {
     expect(readSheets).not.toHaveBeenCalled();
   });
 
-  it("returns a model-generated write plan for guarded preview and confirmation", async () => {
+  it.each(['write_preview','read_only'] as const)("only delivers an executable WPS plan for a write goal (%s)", async planningGoal => {
+    const prompt = planningGoal === 'read_only' ? '仅预览删除当前工作表会发生什么' : '删除当前工作表';
     const result = await runWpsReadonlyTurn(
       {
         application: makeApplication(),
         selectedSheetIndexes: [1],
-        prompt: "删除当前工作表"
+        prompt
       },
       {
         checkIntent: vi.fn(async () => ({
           kind: "proceed" as const,
           summary: "删除工作表",
-          confirmedPrompt: "删除当前工作表",
+          confirmedPrompt: prompt,
+          planningGoal,
           provider: "model" as const
         })),
         executeQuery: vi.fn(),
@@ -407,12 +409,12 @@ describe("WPS readonly agent", () => {
       }
     );
 
-    expect(result).toEqual(expect.objectContaining({
-      kind: "plan",
-      plan: expect.objectContaining({ id: "p1" }),
-      // 规划身份必须带出来：断线后先拿它查真实状态，而不是重发一遍需求。
-      turnId: "turn-plan-1"
-    }));
+    if (planningGoal === 'read_only') {
+      expect(result).toMatchObject({kind:'answer', turnId:'turn-plan-1', message:expect.stringContaining('工作簿未写入')});
+      expect(result).not.toHaveProperty('plan');
+    } else {
+      expect(result).toMatchObject({kind:'plan', turnId:'turn-plan-1', plan:{id:'p1'}});
+    }
   });
 
   describe("本地计算的列映射规则", () => {

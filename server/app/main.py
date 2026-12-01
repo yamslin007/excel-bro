@@ -15,6 +15,7 @@ from datetime import datetime
 from pathlib import Path
 from typing import Any, AsyncIterator
 
+from anyio import CancelScope
 from dotenv import load_dotenv
 from fastapi import FastAPI, HTTPException, Request, Response
 from fastapi.concurrency import run_in_threadpool
@@ -125,6 +126,8 @@ from .models import (
     PlanningContinuation,
     PlanningContinueRequest,
     PlanningPauseAck,
+    PlanningSourceInvalidationRequest,
+    PlanningSourceInvalidationResult,
     PlanValidateRequest,
     QueryIncompleteReason,
     QueryTruncation,
@@ -335,9 +338,12 @@ async def measure_excel_review_pane(payload: ExcelReviewLayoutPrepareRequest, re
 
 
 @app.post('/api/office/review-layout/source-format', response_model=ExcelSavedReviewFormat)
+@app.post('/api/office/review-layout/live-format', response_model=ExcelSavedReviewFormat)
 async def saved_excel_review_format(payload: ExcelSavedReviewFormatRequest, request: Request):
     _review_layout_origin(request)
     try:
+        if request.url.path.endswith('/live-format'):
+            return await run_in_threadpool(excel_window_layout.saved_review_format, payload, live=True)
         return await run_in_threadpool(excel_window_layout.saved_review_format, payload)
     except Exception as exc:
         code = exc.code if isinstance(exc, WindowLayoutError) else 'FORMAT_UNAVAILABLE'
@@ -1165,6 +1171,14 @@ async def get_capabilities() -> dict[str, object]:
     return capabilities()
 
 
+def _respect_read_only_goal(request: PlanRequest, response: AssistantResponse) -> AssistantResponse:
+    if request.planningGoal == "read_only" and response.kind in ("plan", "local_plan_rule"):
+        summary = response.plan.summary if response.kind == "plan" else response.summary
+        return AnswerResponse(message=f"{summary[:3600]}\n\n本轮按只读请求处理，工作簿未写入。".strip(),
+                              provider=response.provider)
+    return response
+
+
 @app.post("/api/turn", response_model=TurnResponse)
 async def turn(request: TurnRequest, http_request: Request = None) -> TurnResponse:
     turn_id = request.turnId or f"turn-{uuid.uuid4().hex}"
@@ -1183,10 +1197,11 @@ async def turn(request: TurnRequest, http_request: Request = None) -> TurnRespon
             async with state.completion_lock:
                 cached = turn_registry.cached_completion(turn_id, request)
                 if cached is not None:
-                    return cached.model_copy(update={"turnId": turn_id})
+                    return _respect_read_only_goal(request, cached).model_copy(update={"turnId": turn_id})
                 response = await create_plan(
                     request, tool_cache=state.tool_cache
                 )
+                response = _respect_read_only_goal(request, response)
                 turn_registry.record_completion(turn_id, request, response)
         return response.model_copy(update={"turnId": turn_id})
     except (
@@ -1210,24 +1225,32 @@ def _sse_frame(event: str, data: dict[str, Any]) -> str:
 
 
 def _withhold_python_code(event: dict[str, Any]) -> dict[str, Any]:
-    """把代码正文从**要落盘的那份**事件里摘掉，只留工件身份与状态。
+    """把代码正文与实时思考流正文从**要落盘的那份**事件里摘掉，只留身份与状态。
 
-    代码不进持久化现场是仓库既有边界（模型生成的代码只在任务内存短期存在）。
-    但"代码块要显示真实状态"同样是真的需求 —— 两者不冲突：内存里的这一帧带着
-    正文发给正在连接的客户端，账本里那一份只留 `codeId/attemptId/stage/version/
-    chars`。重连/恢复轮次拿到的是"状态在、正文没了"，界面前端据 `codeRetained`
-    如实说明，而不是凭标题假装代码还在。
+    代码与模型思考过程都不进持久化现场（只在实时 SSE 期间供当前连接展示，不作为
+    恢复契约或已验证事实）。账本里只留状态与字符规模，重连/恢复轮次按
+    `codeRetained` / `textRetained` 如实呈现。
     """
-    code = event.get("pythonCode")
-    if not isinstance(code, dict):
-        return event
-    stripped = {
-        key: value
-        for key, value in code.items()
-        if key not in ("code", "delta")
-    }
-    stripped["codeRetained"] = False
-    return {**event, "pythonCode": stripped}
+    result = event
+    code = result.get("pythonCode")
+    if isinstance(code, dict):
+        stripped_code = {
+            key: value
+            for key, value in code.items()
+            if key not in ("code", "delta")
+        }
+        stripped_code["codeRetained"] = False
+        result = {**result, "pythonCode": stripped_code}
+    thinking = result.get("thinking")
+    if isinstance(thinking, dict):
+        stripped_thinking = {
+            key: value
+            for key, value in thinking.items()
+            if key not in ("text", "delta")
+        }
+        stripped_thinking["textRetained"] = False
+        result = {**result, "thinking": stripped_thinking}
+    return result
 
 
 def _log_task_progress(event: TaskProgressEvent) -> None:
@@ -1265,6 +1288,7 @@ _active_planning_tasks: set[str] = set()
 _planning_task_handles: dict[str, asyncio.Task[AssistantResponse]] = {}
 _planning_stop_requests: set[str] = set()
 _active_planning_tasks_lock = asyncio.Lock()
+_MANUAL_PLANNING_PAUSE_REASON = "已暂停本轮规划，当前进度已保存。"
 
 
 def _scan_registered_work_directories() -> list[ManagedDirectoryRecord]:
@@ -1835,7 +1859,10 @@ _WPS_FORMAT_ACTION_PROPERTIES: dict[str, frozenset[str]] = {
 
 
 def _office_request_fingerprint(request: OfficeExecutionRegisterRequest) -> str:
-    payload = request.model_dump(mode="json", exclude={"operationId", "confirmed"})
+    excluded = {"operationId", "confirmed"}
+    if not request.reviewOnly:
+        excluded.add("reviewOnly")  # Preserve fingerprints for existing resumable records.
+    payload = request.model_dump(mode="json", exclude=excluded)
     encoded = json.dumps(
         payload, ensure_ascii=False, sort_keys=True, separators=(",", ":")
     ).encode("utf-8")
@@ -1844,6 +1871,13 @@ def _office_request_fingerprint(request: OfficeExecutionRegisterRequest) -> str:
 
 def _validate_office_recovery_plan(request: OfficeExecutionRegisterRequest) -> None:
     authorized = {name.casefold() for name in request.authorizedSheetNames}
+    if request.reviewOnly and (
+        not request.plan.actions or any(action.type != "writeValues" for action in request.plan.actions)
+        or request.plan.localResultRef or request.plan.calculatedResultEvidence
+        or request.allowedExternalFiles or not request.plan.targetWorksheetEvidence
+        or not request.plan.pendingTargetEvidence
+    ):
+        raise service_error(422, "OFFICE_REVIEW_ONLY_PLAN_INVALID", "仅审阅登记需要原计划的固定值及完整的写前目标绑定。", retryable=False)
     # 读写重叠看的是**实际来源依赖**（端上的确定性读取/工具执行记录），不是指纹
     # 覆盖范围：指纹范围取的是本次授权范围，含写入目标，拿它判重叠会把所有正常
     # 计划都拒掉。没有"本机读过谁"的可信记账时退回指纹范围 —— 也就是既有的保守
@@ -1893,7 +1927,7 @@ def _validate_office_recovery_plan(request: OfficeExecutionRegisterRequest) -> N
                 f"第 {index + 1} 步目标工作表「{action.sheet}」不在本次授权范围内。",
                 retryable=False,
             )
-        if action.sheet.casefold() in source_sheets:
+        if not request.reviewOnly and action.sheet.casefold() in source_sheets:
             raise service_error(
                 422,
                 "OFFICE_RECOVERY_SOURCE_TARGET_OVERLAP",
@@ -1913,7 +1947,9 @@ def _office_state_payload(
     record: OfficeExecutionRecord, *, include_owner: bool = False
 ) -> OfficeExecutionStateResponse:
     authorized = record.authorization.get("authorizedSheetNames", [])
+    review_only = record.authorization.get("reviewOnly") is True
     return OfficeExecutionStateResponse(
+        reviewOnly=review_only,
         taskOrigin=record.authorization.get("taskOrigin"),
         taskId=record.task_id,
         parentOperationId=record.parent_operation_id,
@@ -1933,9 +1969,9 @@ def _office_state_payload(
         checkpoint=record.checkpoint,
         result=record.result,
         error=record.error,
-        canResume=not record.successor_operation_id and record.status in {"running", "failed", "needs_reconciliation"},
-        requiresReconciliation=record.in_flight_action_index is not None,
-        ownerToken=record.owner_token if include_owner else None,
+        canResume=not review_only and not record.successor_operation_id and record.status in {"running", "failed", "needs_reconciliation"},
+        requiresReconciliation=not review_only and record.in_flight_action_index is not None,
+        ownerToken=(record.owner_token or None) if include_owner else None,
         # 处置留痕只读投影（2026-10-31）：重开窗格要靠它判断"这次执行的撤销入口是不是
         # 已经被用掉了"。以前接口不回这两列，界面只能凭"账本还没完成"重建入口 ——
         # 用户撤销过之后又收到一次同样的按钮，点了也只会被写后指纹挡下。
@@ -2418,6 +2454,16 @@ def _stamp_planning_context(
     sheet_names = [sheet.name for sheet in workbook.worksheets]
     if not sheet_names:
         return None
+    source_fingerprint = workbook.sourceFingerprint
+    source_sheets = list(workbook.sourceFingerprintSheets or [])
+    bridge = task_tool_bridge.session(turn_id)
+    if not source_fingerprint and bridge is not None and bridge.binding.matches(
+        host_id=request.hostId or "excel-office", workbook_name=workbook.name,
+        workbook_identity=identity.strip(),
+    ):
+        source_fingerprint = bridge.accepted_source_fingerprint
+        if source_fingerprint:
+            source_sheets = sheet_names
     context = planning_context.build_context(
         turn_id=turn_id,
         executor_id=_folder_operation_ledger.executor_id,
@@ -2428,8 +2474,8 @@ def _stamp_planning_context(
         confirmations=list(payload.get("confirmations") or []),
         target_identity=identity.strip(),
         authorized_sheet_names=sheet_names,
-        source_fingerprint=workbook.sourceFingerprint,
-        source_fingerprint_sheets=list(workbook.sourceFingerprintSheets or []),
+        source_fingerprint=source_fingerprint,
+        source_fingerprint_sheets=source_sheets,
         result_refs=list(payload.get("resultRefs") or []),
         completed_tools=[
             str(item.get("tool") if isinstance(item, dict) else item)
@@ -2575,6 +2621,12 @@ def _reverify_continuation_target(
     return None
 
 
+def _planning_checkpoint_key(checkpoint: dict[str, Any]) -> str:
+    # Identity of the existing checkpoint, including its task. No write grant.
+    return hashlib.sha256(json.dumps(checkpoint, ensure_ascii=False, sort_keys=True,
+                                    separators=(",", ":")).encode("utf-8")).hexdigest()
+
+
 def _planning_pause_payload(
     record: PlanningTaskRecord,
     *,
@@ -2583,6 +2635,7 @@ def _planning_pause_payload(
     maximum_extensions = capability_int("taskRecovery", "planningMaxExtensions")
     hard_seconds = capability_float("taskRecovery", "planningHardWallTimeSeconds")
     extension_seconds = capability_float("taskRecovery", "planningExtensionSeconds")
+    manual_pause = record.pause_reason == _MANUAL_PLANNING_PAUSE_REASON
     within_hard_limit = record.active_elapsed_seconds < hard_seconds
     model_error = bool(
         record.error
@@ -2597,7 +2650,7 @@ def _planning_pause_payload(
         and record.active_elapsed_seconds >= hard_seconds
     )
     requires_extension = (
-        record.status == "waiting_user" and not model_error and not budget_exhausted
+        record.status == "waiting_user" and not manual_pause and not model_error and not budget_exhausted
     )
     settings = model_settings_view()
     raw_connections = settings.get("connections", [])
@@ -2653,7 +2706,7 @@ def _planning_pause_payload(
         ),
         "activeElapsedSeconds": record.active_elapsed_seconds,
         "approvedWallTimeSeconds": record.approved_wall_time_seconds,
-        "extensionSeconds": min(
+        "extensionSeconds": 0.0 if manual_pause else min(
             extension_seconds,
             max(hard_seconds - record.approved_wall_time_seconds, 0.0),
         ),
@@ -2668,8 +2721,12 @@ def _planning_pause_payload(
         and record.checkpoint is not None
         and bool(available_connections),
         "availableModelConnections": available_connections,
-        "sourceFingerprint": workbook_snapshot.get("sourceFingerprint"),
-        "sourceFingerprintSheets": workbook_snapshot.get("sourceFingerprintSheets", []),
+        "sourceFingerprint": (continuation.get("record") or {}).get("sourceFingerprint")
+        or workbook_snapshot.get("sourceFingerprint"),
+        "sourceFingerprintSheets": (continuation.get("record") or {}).get("sourceFingerprintSheets")
+        or workbook_snapshot.get("sourceFingerprintSheets", []),
+        "sourceInvalidationKey": _planning_checkpoint_key(record.checkpoint)
+        if continuation.get("record") and record.checkpoint else None,
         # 「继续分析」的事实来源：是否可继续、为什么不能、停在哪个阶段。
         # 这三项由共享契约 + 执行账本算出，客户端不得自行推断。
         "continuation": PlanningContinuation(
@@ -2682,6 +2739,29 @@ def _planning_pause_payload(
     }
 
 
+def _persist_planning_pause(
+    record: PlanningTaskRecord,
+    checkpoint: dict[str, Any] | None,
+    elapsed: float,
+    *,
+    reason: str,
+) -> PlanningTaskRecord:
+    if checkpoint is None:
+        return _folder_operation_ledger.finish_planning_task(
+            record.turn_id,
+            status="failed",
+            error={
+                "status": 409,
+                "code": planning_context.CODE_MISSING,
+                "message": "本轮已停止，但没有可核对的规划现场，请重新发起需求。",
+                "retryable": False,
+            },
+        )
+    return _folder_operation_ledger.pause_planning_task(
+        record.turn_id, checkpoint, active_elapsed_seconds=elapsed, reason=reason,
+    )
+
+
 async def _planning_task_stream(
     request: PlanRequest,
     record: PlanningTaskRecord,
@@ -2692,6 +2772,24 @@ async def _planning_task_stream(
     turn_id = record.turn_id
     state = turn_registry.touch(turn_id)
     task: asyncio.Task[AssistantResponse] | None = None
+    current_record = record
+    started_at: float | None = None
+
+    def settle_explicit_pause() -> None:
+        nonlocal current_record
+        if (turn_id not in _planning_stop_requests or current_record.status != "running"
+                or (task is not None and not task.cancelled())):
+            return
+        elapsed = record.active_elapsed_seconds
+        if started_at is not None:
+            elapsed += time.monotonic() - started_at
+        current_record = _persist_planning_pause(
+            current_record,
+            current_record.checkpoint,
+            max(elapsed, current_record.active_elapsed_seconds),
+            reason=_MANUAL_PLANNING_PAUSE_REASON,
+        )
+
     async with state.completion_lock:
         if not activity_reserved:
             async with _active_planning_tasks_lock:
@@ -2715,7 +2813,6 @@ async def _planning_task_stream(
 
             queue: asyncio.Queue[dict[str, Any]] = asyncio.Queue()
             event_sequence = record.last_sequence
-            current_record = record
 
             async def on_event(event: dict[str, Any]) -> None:
                 nonlocal event_sequence, current_record
@@ -2743,6 +2840,7 @@ async def _planning_task_stream(
                     "bridgeTool": event.get("bridgeTool"),
                     "pythonResult": event.get("pythonResult"),
                     "pythonCode": event.get("pythonCode"),
+                    "thinking": event.get("thinking"),
                     "timestamp": datetime.now().astimezone().isoformat(),
                 }
                 validated = TaskProgressEvent.model_validate(payload)
@@ -2782,6 +2880,7 @@ async def _planning_task_stream(
                     active_elapsed_seconds=elapsed,
                 )
 
+            started_at = time.monotonic()
             task = asyncio.create_task(
                 create_plan(
                     request,
@@ -2801,18 +2900,33 @@ async def _planning_task_stream(
                 task.cancel()
             while True:
                 drain = asyncio.ensure_future(queue.get())
-                done, _pending = await asyncio.wait(
-                    {drain, task}, return_when=asyncio.FIRST_COMPLETED
-                )
+                try:
+                    done, _pending = await asyncio.wait(
+                        {drain, task}, return_when=asyncio.FIRST_COMPLETED
+                    )
+                finally:
+                    if not drain.done():
+                        drain.cancel()
                 if drain in done:
                     yield _sse_frame("step", drain.result())
                     continue
-                drain.cancel()
                 break
             while not queue.empty():
                 yield _sse_frame("step", queue.get_nowait())
             try:
                 response = await task
+            except asyncio.CancelledError:
+                # A cancelled stream still propagates cancellation. Only a stopped
+                # SDK child with an explicit pause request produces a pause frame.
+                parent = asyncio.current_task()
+                if (parent is not None and parent.cancelling()) or turn_id not in _planning_stop_requests:
+                    raise
+                settle_explicit_pause()
+                if current_record.status == "waiting_user":
+                    yield _sse_frame("paused", _planning_pause_payload(current_record))
+                else:
+                    yield _sse_frame("error", current_record.error)
+                return
             except AgentBudgetPause as pause:
                 loop_state = pause.checkpoint.get("loopState")
                 elapsed = (
@@ -2826,27 +2940,18 @@ async def _planning_task_stream(
                     _stamp_planning_context(turn_id, request, current_record, pause.checkpoint)
                     or current_record.checkpoint
                 )
-                if paused_checkpoint is None:
-                    # 没有任何可核对现场：如实收尾为失败，不给一个永远点不通的"继续"。
-                    failure = {
-                        "status": 409,
-                        "code": planning_context.CODE_MISSING,
-                        "message": "本轮已停止，但没有可核对的规划现场，请重新发起需求。",
-                        "retryable": False,
-                    }
-                    current_record = _folder_operation_ledger.finish_planning_task(
-                        turn_id, status="failed", error=failure
-                    )
-                    yield _sse_frame("error", failure)
-                    return
-                current_record = _folder_operation_ledger.pause_planning_task(
-                    turn_id,
+                current_record = _persist_planning_pause(
+                    current_record,
                     paused_checkpoint,
-                    active_elapsed_seconds=elapsed,
+                    elapsed,
                     reason="本轮处理时间已用完，当前进度已安全保存。",
                 )
-                yield _sse_frame("paused", _planning_pause_payload(current_record))
+                if current_record.status == "waiting_user":
+                    yield _sse_frame("paused", _planning_pause_payload(current_record))
+                else:
+                    yield _sse_frame("error", current_record.error)
                 return
+            response = _respect_read_only_goal(request, response)
             result = response.model_copy(update={"turnId": turn_id})
             current_record = _folder_operation_ledger.finish_planning_task(
                 turn_id,
@@ -2936,21 +3041,22 @@ async def _planning_task_stream(
             # model request is still running.  Do not release the active-task fence
             # until that child task has actually stopped; otherwise a reconnect can
             # resume the same checkpoint concurrently with the orphaned request.
-            if task is not None and not task.done():
-                if not task.cancelling():
-                    task.cancel()
+            with CancelScope(shield=True):
                 try:
-                    await task
-                except asyncio.CancelledError:
-                    pass
-                except Exception:
-                    logger.exception(
-                        "断开规划流时等待后台任务停止失败 turn_id=%s", turn_id
-                    )
-            async with _active_planning_tasks_lock:
-                _active_planning_tasks.discard(turn_id)
-                _planning_task_handles.pop(turn_id, None)
-                _planning_stop_requests.discard(turn_id)
+                    if task is not None and not task.done():
+                        if not task.cancelling():
+                            task.cancel()
+                        outcome, = await asyncio.gather(task, return_exceptions=True)
+                        if isinstance(outcome, Exception):
+                            logger.error(
+                                "断开规划流时等待后台任务停止失败 turn_id=%s", turn_id, exc_info=outcome
+                            )
+                    settle_explicit_pause()
+                finally:
+                    async with _active_planning_tasks_lock:
+                        _active_planning_tasks.discard(turn_id)
+                        _planning_task_handles.pop(turn_id, None)
+                        _planning_stop_requests.discard(turn_id)
 
 
 @app.post("/api/turn/stream")
@@ -3085,14 +3191,19 @@ async def pause_planning_task(turn_id: str) -> PlanningPauseAck:
     The active fence stays until cleanup finishes. Checkpoint availability is
     still decided by the status endpoint, never by this acknowledgement.
     """
-    if _folder_operation_ledger.planning_task(turn_id) is None:
-        raise service_error(404, "PLANNING_TASK_NOT_FOUND", "没有找到原任务。", retryable=False)
     async with _active_planning_tasks_lock:
-        requested = turn_id in _active_planning_tasks
+        record = _folder_operation_ledger.planning_task(turn_id)
+        if record is None:
+            raise service_error(404, "PLANNING_TASK_NOT_FOUND", "没有找到原任务。", retryable=False)
+        task = _planning_task_handles.get(turn_id)
+        requested = (
+            record.status == "running"
+            and turn_id in _active_planning_tasks
+            and (turn_id in _planning_stop_requests or task is None or not task.done())
+        )
         if requested:
             first_request = turn_id not in _planning_stop_requests
             _planning_stop_requests.add(turn_id)
-            task = _planning_task_handles.get(turn_id)
             if first_request and task is not None and not task.done():
                 task.cancel()
     return PlanningPauseAck(turnId=turn_id, pauseRequested=requested)
@@ -3142,6 +3253,56 @@ async def planning_task_events(turn_id: str, afterSequence: int = 0) -> dict[str
     }
 
 
+_SOURCE_CHANGED_TASK_STOPPED = "来源数据已变化，本次任务已停止。"
+
+
+@app.post("/api/turn/source-invalidated", response_model=PlanningSourceInvalidationResult)
+async def invalidate_planning_source(
+    payload: PlanningSourceInvalidationRequest, request: Request,
+) -> PlanningSourceInvalidationResult:
+    _bridge_local_guard(request)
+    origins = EXCEL_ORIGINS if payload.hostId == "excel-office" else WPS_DEV_ORIGINS
+    if request.headers.get("origin") not in origins:
+        raise service_error(403, "BRIDGE_FORBIDDEN", "失效通知不属于本次宿主入口。", retryable=False)
+    async with _active_planning_tasks_lock:
+        record = _folder_operation_ledger.planning_task(payload.turnId)
+        if record is None:
+            raise service_error(404, "PLANNING_TASK_NOT_FOUND", "未找到原任务。", retryable=False)
+        if payload.turnId in _active_planning_tasks:
+            raise service_error(409, "PLANNING_TASK_STILL_RUNNING", "任务仍在处理，未修改其状态。", retryable=True)
+        if (record.request.get("hostId") or "excel-office") != payload.hostId:
+            raise service_error(409, "PLANNING_CONTEXT_TARGET_CHANGED", "通知与原任务宿主不一致。", retryable=False)
+        verdict = planning_context.validate(record.checkpoint, turn_id=payload.turnId, revision=record.revision)
+        if not verdict.ok or verdict.record is None:
+            raise service_error(409, verdict.code or planning_context.CODE_INVALID, verdict.message(), retryable=False)
+        context = verdict.record
+        if _planning_checkpoint_key(record.checkpoint) != payload.checkpointKey:
+            raise service_error(409, "PLANNING_CONTEXT_TASK_MISMATCH", "通知不属于本次暂停检查点。", retryable=False)
+        if context.get("sourceFingerprint") != payload.checkpointSourceFingerprint:
+            raise service_error(409, "PLANNING_CONTEXT_STALE_REVISION", "通知不属于原暂停检查点。", retryable=False)
+        changed = _reverify_continuation_target(payload, context)
+        if changed not in {None, planning_context.CODE_SOURCE_CHANGED, planning_context.CODE_EVIDENCE_UNREADABLE}:
+            raise service_error(409, changed, planning_context.MESSAGES.get(changed, "未核实原任务归属。"), retryable=False)
+        duplicate = (record.status == "failed" and record.error and record.error.get("code") == "SOURCE_CHANGED"
+                     and record.revision == payload.expectedRevision + 1)
+        if not duplicate and (record.status != "waiting_user" or record.revision != payload.expectedRevision):
+            raise service_error(409, "PLANNING_CONTEXT_STALE_REVISION", "原任务状态已变化，未修改其状态。", retryable=False)
+        if changed != planning_context.CODE_SOURCE_CHANGED:
+            if duplicate:
+                raise service_error(409, "PLANNING_CONTEXT_STALE_REVISION", "原任务已停止。", retryable=False)
+            return PlanningSourceInvalidationResult(turnId=payload.turnId, status="waiting_user", revision=record.revision,
+                invalidated=False, code="PLANNING_CONTEXT_EVIDENCE_UNREADABLE" if changed else "SOURCE_UNCHANGED",
+                message="暂时无法读取来源，原任务保持暂停，可重试。" if changed else "来源未变化，原任务保持暂停。", retryable=True)
+        try:
+            record = _folder_operation_ledger.invalidate_planning_source(payload.turnId,
+                expected_revision=payload.expectedRevision, expected_checkpoint=record.checkpoint,
+                error={"status": 409, "code": "SOURCE_CHANGED", "message": _SOURCE_CHANGED_TASK_STOPPED, "retryable": False})
+        except RuntimeError as error:
+            raise service_error(409, "PLANNING_CONTEXT_STALE_REVISION", "原任务状态已变化，未修改其状态。", retryable=False) from error
+    return PlanningSourceInvalidationResult(turnId=payload.turnId, status="failed", revision=record.revision,
+        invalidated=True, code="SOURCE_CHANGED", message=_SOURCE_CHANGED_TASK_STOPPED, retryable=False)
+
+
 @app.post("/api/turn/continue/stream")
 async def planning_task_continue_stream(
     request: PlanningContinueRequest,
@@ -3189,6 +3350,7 @@ async def planning_task_continue_stream(
     extension_seconds = (
         capability_float("taskRecovery", "planningExtensionSeconds")
         if existing.status == "waiting_user"
+        and existing.pause_reason != _MANUAL_PLANNING_PAUSE_REASON
         and not (
             existing.error
             and str(existing.error.get("code", "")).startswith("MODEL_")
@@ -3359,6 +3521,7 @@ async def register_office_execution(
             authorization={
                 "authorizedSheetNames": request.authorizedSheetNames,
                 "allowedExternalFiles": request.allowedExternalFiles,
+                **({"reviewOnly": True} if request.reviewOnly else {}),
                 **({"taskOrigin":request.taskOrigin.model_dump()} if request.taskOrigin else {}),
             },
             workbook_identity=request.workbookIdentity,
@@ -3366,7 +3529,7 @@ async def register_office_execution(
         )
     except Exception as error:
         raise _office_conflict(error) from error
-    return _office_state_payload(record, include_owner=record.status == "running")
+    return _office_state_payload(record, include_owner=record.status == "running" and (not request.reviewOnly or _created))
 
 
 @app.get(
@@ -5213,7 +5376,7 @@ async def generate_native_formula(request: GenerateFormulaRequest) -> GenerateFo
 )
 async def plan(request: PlanRequest) -> AssistantResponse:
     try:
-        return await create_plan(request)
+        return _respect_read_only_goal(request, await create_plan(request))
     except (
         LLMConnectError,
         LLMHTTPStatusError,

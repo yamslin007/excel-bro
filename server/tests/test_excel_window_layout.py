@@ -6,7 +6,7 @@ from types import SimpleNamespace
 import pytest
 from fastapi.testclient import TestClient
 
-from server.app.excel_window_layout import CopyCloseReceipt, ExcelWindowLayout, WindowInfo, WindowKey, WindowLayoutError, WindowsExcelWindows, path_hash
+from server.app.excel_window_layout import CopyCloseReceipt, ExcelWindowLayout, WindowInfo, WindowKey, WindowLayoutError, WindowsExcelWindows, _review_strip_member, path_hash
 from server.app.models import ExcelReviewCopyCloseRequest, ExcelReviewLayoutPrepareRequest, ExcelReviewLayoutResult
 import server.app.main as main
 
@@ -1128,3 +1128,52 @@ def test_suspend_missing_dpi_context_has_no_window_mutations(monkeypatch):
     assert error.value.code == 'LAYOUT_DPI_UNAVAILABLE'
     backend.gui.ShowWindow.assert_not_called()
     backend.gui.SetWindowPlacement.assert_not_called()
+
+
+def test_review_strip_member_reports_an_old_component_instead_of_a_generic_failure():
+    """旧组件缺 `ConfigureSheets`：属性访问本身就抛，而且抛在 `_call_component` 之外。
+
+    不拦这一步，AttributeError 会变成 HTTP 500「无法与本机对比栏服务完成通信」——
+    真因（组件版本旧）在面板上根本看不出来，只能靠翻 access log 猜。
+    """
+    class Old:
+        pass
+    with pytest.raises(WindowLayoutError) as error:
+        _review_strip_member(Old(), 'ConfigureSheets')
+    assert error.value.code == 'STRIP_COMPONENT_OUTDATED'
+    assert error.value.detail['member'] == 'ConfigureSheets'
+    # 报错必须说出「升到哪一版」，否则用户只能去翻文档。
+    assert error.value.detail['required'] == '1.0.0.4'
+
+
+def test_review_strip_member_maps_com_missing_member_but_keeps_other_failures():
+    class ComMissing:
+        @property
+        def ConfigureSheets(self):
+            failure = RuntimeError('member not found')
+            failure.hresult = -2147352573
+            raise failure
+    with pytest.raises(WindowLayoutError) as error:
+        _review_strip_member(ComMissing(), 'ConfigureSheets')
+    assert error.value.code == 'STRIP_COMPONENT_OUTDATED'
+
+    class Broken:
+        @property
+        def ConfigureSheets(self):
+            raise RuntimeError('rpc failed')
+    # 其它失败不能被说成「组件过旧」：那会把一次临时故障变成让人去重装组件。
+    with pytest.raises(RuntimeError) as other:
+        _review_strip_member(Broken(), 'ConfigureSheets')
+    assert 'rpc failed' in str(other.value)
+
+    class Current:
+        def ConfigureSheets(self, *args):
+            return 'ready'
+    assert _review_strip_member(Current(), 'ConfigureSheets')('nonce', '1:a', 0) == 'ready'
+
+    class NotAMethod:
+        ConfigureSheets = None
+    # 成员在但不是可调用的：同样是「这个组件不提供这个动作」，不是通信问题。
+    with pytest.raises(WindowLayoutError) as missing:
+        _review_strip_member(NotAMethod(), 'ConfigureSheets')
+    assert missing.value.code == 'STRIP_COMPONENT_OUTDATED'

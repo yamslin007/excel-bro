@@ -26,8 +26,8 @@ def _label(text: str, size: int) -> bytes:
 
 class WpsRecoveryCard(WpsInstanceComponent):
     receiver_class = 'ExcelBro.WpsRecoveryCard.Receiver.v1'
-    expected = 3
-    relative_binary = 'native/wps-recovery-card/build/v3/ExcelBro.WpsRecoveryCard.xll'
+    expected = 4
+    relative_binary = 'native/wps-recovery-card/build/v4/ExcelBro.WpsRecoveryCard.xll'
 
     def __init__(self, session, error):
         super().__init__(session.application, error)

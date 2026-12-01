@@ -45,20 +45,61 @@ export function selectedTargetSheetNames(target: AuthorizedTarget): string[] {
 /** Local UI state only: needing consent is not a failed identity check. */
 export type TargetNoticeReason = Exclude<TargetCheck, "same"> | "confirmation_required";
 
-/** An early change detector, NOT a replacement for execution/clarification identity proofs. */
-export function checkAuthorizedTarget(bound: AuthorizedTarget, current: AuthorizedTarget | null): TargetCheck {
+/**
+ * 仅核对两个目标是否属于**同一本已核实身份的工作簿文件**（不比较具体选中的工作表）。
+ * - 双方均有稳定路径身份 `fileKey` → 比对 `fileKey`；
+ * - 无稳定路径身份（未保存簿）→ 必须同时持有同一宿主文档对象引用 `fileRef`。
+ */
+export function checkAuthorizedWorkbookFile(
+  bound: AuthorizedTarget,
+  current: AuthorizedTarget | null
+): "same_file" | "file_changed" | "unavailable" {
   if (!current) return "unavailable";
   if (bound.fileKey && current.fileKey) {
-    if (bound.fileKey !== current.fileKey) return "file_changed";
-  } else if (bound.fileKey !== current.fileKey || !bound.fileRef || bound.fileRef !== current.fileRef) {
-    // New host wrapper / missing identity is absence of evidence, not proof of a changed file.
+    return bound.fileKey === current.fileKey ? "same_file" : "file_changed";
+  }
+  if (bound.fileKey !== current.fileKey || !bound.fileRef || bound.fileRef !== current.fileRef) {
     return "unavailable";
   }
+  return "same_file";
+}
+
+/**
+ * 判断同一工作簿内的工作表切换是否可直接静默放行并同步基线（不弹二次确认框）：
+ * 1. 当前已提交口径必须为「跟随当前（`followActiveSheet === true`）」—— 固定多表模式（`manual`）
+ *    下切换活动表本来就不改变 `selected`（返回 `same`），一旦 `selected` 变化必然是外部删表/重排，
+ *    绝不能静默收窄或串位；
+ * 2. 工作簿文件身份必须严格为 `same_file`（换工作簿或身份丢失一律拒绝）；
+ * 3. 当前选中的每张表都必须真实存在于当前工作簿目录中（被删表 `missing:...` 一律拒绝）。
+ */
+export function canSeamlessSheetTransition(input: {
+  bound: AuthorizedTarget;
+  current: AuthorizedTarget | null;
+  followActiveSheet: boolean;
+}): boolean {
+  const { bound, current, followActiveSheet } = input;
+  if (!followActiveSheet) return false;
+  if (!current || checkAuthorizedWorkbookFile(bound, current) !== "same_file") {
+    return false;
+  }
+  if (current.selected.length === 0) return false;
+  const existingIds = new Set(current.sheets.map((sheet) => sheet.id));
+  if (current.selected.some((id) => !existingIds.has(id))) {
+    return false;
+  }
+  return true;
+}
+
+/** An early change detector, NOT a replacement for execution/clarification identity proofs. */
+export function checkAuthorizedTarget(bound: AuthorizedTarget, current: AuthorizedTarget | null): TargetCheck {
+  const fileCheck = checkAuthorizedWorkbookFile(bound, current);
+  if (fileCheck === "unavailable") return "unavailable";
+  if (fileCheck === "file_changed") return "file_changed";
   const selected = canonicalTargetSelection(bound.selected);
-  if (JSON.stringify(selected) !== JSON.stringify(canonicalTargetSelection(current.selected))) return "scope_changed";
+  if (JSON.stringify(selected) !== JSON.stringify(canonicalTargetSelection(current!.selected))) return "scope_changed";
   for (const id of selected) {
     const before = bound.sheets.find((sheet) => sheet.id === id);
-    const after = current.sheets.find((sheet) => sheet.id === id);
+    const after = current!.sheets.find((sheet) => sheet.id === id);
     if (!before || !after || before.name !== after.name) return "scope_changed";
   }
   return "same";

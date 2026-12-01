@@ -9,6 +9,10 @@ import uuid
 from .capabilities import capabilities
 
 
+_NON_FORMULA_RULE_TYPES = frozenset((3, 4, 5, 6, 7, 9, 10, 11, 12, 13, 14))
+_EXPRESSION_RULE_TYPE = 2
+
+
 class SessionReviewMarks:
     def _mark_cells(self):
         targets = getattr(self, 'targets', ())
@@ -27,12 +31,25 @@ class SessionReviewMarks:
     def _mark_rules(self, cell):
         self._mark_guard()
         conditions = cell.FormatConditions
+        count = conditions.Count
+        if type(count) is not int or count < 0:
+            raise self._mark_error('SESSION_MARK_CHANGED')
         owned = []
-        for i in range(1, int(conditions.Count) + 1):
+        for i in range(1, count + 1):
             rule = conditions.Item(i)
-            if int(rule.Type) != 2:
+            kind = getattr(rule, 'Type', None)
+            if type(kind) is not int:
+                raise self._mark_error('SESSION_MARK_CHANGED')
+            if kind in _NON_FORMULA_RULE_TYPES:
                 continue
-            if str(rule.Formula1) == self.mark_formula:
+            if kind not in (1, _EXPRESSION_RULE_TYPE, 8):
+                raise self._mark_error('SESSION_MARK_CHANGED')
+            formula = getattr(rule, 'Formula1', None)
+            if not isinstance(formula, str) or not formula.strip():
+                raise self._mark_error('SESSION_MARK_CHANGED')
+            if formula == self.mark_formula:
+                if kind != _EXPRESSION_RULE_TYPE:
+                    raise self._mark_error('SESSION_MARK_CHANGED')
                 owned.append(rule)
         self._mark_guard()
         return owned
@@ -86,7 +103,7 @@ class SessionReviewMarks:
             conditions = cell.FormatConditions
             self._mark_guard()
             # Operator is ignored for xlExpression. No second Add on null/throw.
-            conditions.Add(2, 0, self.mark_formula)
+            conditions.Add(_EXPRESSION_RULE_TYPE, 0, self.mark_formula)
             matches = self._mark_rules(cell)
             if len(matches) != 1:
                 raise self._mark_error('SESSION_MARK_CHANGED')
@@ -113,8 +130,14 @@ class SessionReviewMarks:
         if not getattr(self, 'mark_formula', None):
             return {'state': 'marks_cleared', 'markerCount': 0}
         # Check all ranges first. Never touch rules merely sharing a prefix.
-        owned = [(cell, rule) for cell in self._mark_cells() for rule in self._mark_rules(cell)]
-        for cell, rule in owned:
+        marked_cells = []
+        for cell in self._mark_cells():
+            count = len(self._mark_rules(cell))
+            if count > 1:
+                raise self._mark_error('SESSION_MARK_CHANGED')
+            if count == 1:
+                marked_cells.append(cell)
+        for cell in marked_cells:
             self._owned_mark(cell).Delete()
             self._mark_guard()
         result = self._mark_receipt('marks_cleared')

@@ -3,7 +3,6 @@
  * **新增守卫**真的有判别力（细节见 `scripts/mutate_wps_format_closed_loop.mjs`）。
  *
  * 被测机制分三处，测试文件各打各自的判别点：
- *   - 阻断点 1（副本审阅格式分派）  ← apps/wps-addin/src/wpsFormatFlow.test.ts（阻断点 1 用例）
  *   - 阻断点 2（属性级恢复 / 同区域多格式动作） ← wpsFormatFlow.test.ts（阻断点 2 + 多动作组合用例）
  *   - 阻断点 3（多格缺 Item 拒绝）  ← wpsFormatFlow.test.ts（阻断点 3 用例）
  *
@@ -11,7 +10,7 @@
  * 1. 未变异时基线 GREEN（退出码 0 + 有效测试摘要 + 用例数达标）；
  * 2. 每个变异 apply 后其目标用例必须变红（退出码非 0 且**有测试摘要**）；
  * 3. restore 后**被改的那个文件**逐字节一致（sha256 比对）；
- * 4. 全部还原后复跑全绿，且三个文件最终都与基线一致。
+ * 4. 全部还原后复跑全绿，且监测文件最终都与基线一致。
  *
  * 起手另有前置状态闸（`check`）：文件停在上一次被中断的变异态时当场退出。
  *
@@ -31,7 +30,7 @@ const vitest = resolve(repoRoot, "node_modules", "vitest", "vitest.mjs");
 
 const FLOW_SPEC = {
   name: "vitest:wps/wpsFormatFlow",
-  minTests: 10,
+  minTests: 7,
   command: process.execPath,
   args: [vitest, "run", "--config", "vite.config.ts", "src/wpsFormatFlow.test.ts"],
   cwd: wpsDir
@@ -45,33 +44,22 @@ const PANEL_SPEC = {
 };
 const BOUNDARY_SPEC = {
   name: "vitest:wps/wpsFormatCombinationBoundary",
-  minTests: 11,
+  minTests: 8,
   command: process.execPath,
   args: [vitest, "run", "--config", "vite.config.ts", "src/wpsFormatCombinationBoundary.test.ts"],
   cwd: wpsDir
 };
 
-/**
- * 每个变异要跑哪些用例：
- * - 模块集成证据（`wpsFormatFlow.test.ts`）覆盖六个变异；
- * - **面板点击证据**（`WpsAgentPanelFormatReview.test.tsx`，真实审阅 + 真实执行）
- *   额外盖 M1（副本格式应用）与 M5（最终状态），证明面板链路真的落到这些机制上；
- * - **组合边界证据**（`wpsFormatCombinationBoundary.test.ts`，行级行高宿主）
- *   盖 M7（冲突检测整行语义）与 M8（恢复范围含行高）。
- */
 const MUTATIONS = [
-  { id: "M1", specs: [FLOW_SPEC, PANEL_SPEC] },
   { id: "M2", specs: [FLOW_SPEC] },
   { id: "M3", specs: [FLOW_SPEC] },
   { id: "M4", specs: [FLOW_SPEC] },
-  { id: "M5", specs: [FLOW_SPEC, PANEL_SPEC] },
   { id: "M6", specs: [FLOW_SPEC] },
   { id: "M7", specs: [BOUNDARY_SPEC] },
   { id: "M8", specs: [BOUNDARY_SPEC] }
 ];
 
 const WATCHED = [
-  resolve(wpsDir, "src", "wpsNativeComparison.ts"),
   resolve(wpsDir, "src", "wpsPlanExecutor.ts"),
   resolve(wpsDir, "src", "wpsFormatSnapshot.ts")
 ];

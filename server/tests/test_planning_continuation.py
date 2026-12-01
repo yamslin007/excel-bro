@@ -32,6 +32,145 @@ IDENTITY = "url:https://example.invalid/a0-continuation.xlsx"
 SOURCE_FINGERPRINT = "sha256:a0-source"
 
 
+def _source_notice(pause, host="excel-office", **overrides):
+    return {"turnId": pause["turnId"], "hostId": host, "expectedRevision": pause["revision"],
+            "workbookIdentity": IDENTITY, "authorizedSheetNames": [SHEET],
+            "checkpointKey": pause["sourceInvalidationKey"],
+            "checkpointSourceFingerprint": SOURCE_FINGERPRINT, "sourceVerification": "verified",
+            "sourceFingerprint": "sha256:edited-source", **overrides}
+
+
+@pytest.mark.parametrize("host,origin", [("excel-office", "https://localhost:3000"), ("wps-et", "http://127.0.0.1:3988")])
+def test_source_invalidation_terminal_is_durable_idempotent_and_task_scoped(monkeypatch, host, origin):
+    from server.app.task_ledger import FolderOperationLedger
+    resumed = _install_pausing_planner(monkeypatch)
+    client = TestClient(app, base_url="http://127.0.0.1", client=("127.0.0.1", 30001), headers={"Origin": origin})
+    def pause(tid):
+        q = _payload(tid); q["hostId"] = host
+        response = client.post("/api/turn/stream", json=q)
+        return next(value for name, value in _parse_sse(response.text) if name == "paused")
+    first, other = pause("turn-source-terminal"), pause("turn-source-independent")
+    ledger = main_module._folder_operation_ledger
+    other_before = ledger.planning_task(other["turnId"])
+    notice = _source_notice(first, host)
+    # Identical workbook/scope/source is not enough: the checkpoint identifies its task.
+    wrong_task = client.post("/api/turn/source-invalidated", json={**notice, "turnId":other["turnId"]})
+    assert wrong_task.status_code == 409
+    assert ledger.planning_task(other["turnId"]) == other_before
+    response = client.post("/api/turn/source-invalidated", json=notice)
+    assert response.status_code == 200, response.text
+    assert response.json()["invalidated"] and response.json()["code"] == "SOURCE_CHANGED"
+    stopped = ledger.planning_task(first["turnId"])
+    assert stopped.status == "failed" and stopped.revision == first["revision"] + 1
+    assert stopped.error["message"] == "来源数据已变化，本次任务已停止。"
+    for _ in range(2):
+        assert client.post("/api/turn/source-invalidated", json=notice).json() == response.json()
+        assert ledger.planning_task(first["turnId"]) == stopped
+    reopened = FolderOperationLedger(lambda: ledger._path())
+    assert reopened.planning_task(first["turnId"]) == stopped
+    status = client.get(f"/api/turn/{first['turnId']}/status").json()
+    assert status["status"] == "failed" and not status["canContinue"]
+    assert status["error"]["code"] == "SOURCE_CHANGED"
+    assert client.post("/api/turn/continue/stream", json=_continue_body(first, "stopped-must-not-resume")).status_code == 409
+    assert ledger.planning_task(first["turnId"]) == stopped
+    continued = client.post("/api/turn/continue/stream", json=_continue_body(other, "independent-may-continue"))
+    assert continued.status_code == 200, continued.text
+    assert ledger.planning_task(other["turnId"]).status == "completed"
+    assert len(resumed) == 3  # two original pauses, only the unaffected task resumes
+    assert not ledger.has_execution_for_task(first["turnId"])
+    assert not ledger.has_execution_for_task(other["turnId"])
+
+
+@pytest.mark.parametrize("host,origin", [("excel-office", "https://localhost:3000"), ("wps-et", "http://127.0.0.1:3988")])
+def test_source_invalidation_unreadable_and_equal_source_remain_retryable(monkeypatch, host, origin):
+    _install_pausing_planner(monkeypatch)
+    client = TestClient(app, base_url="http://127.0.0.1", client=("127.0.0.1",30002), headers={"Origin":origin})
+    q = _payload("turn-source-unreadable"); q["hostId"] = host
+    pause = next(v for n,v in _parse_sse(client.post("/api/turn/stream",json=q).text) if n == "paused")
+    before = main_module._folder_operation_ledger.planning_task(pause["turnId"])
+    for evidence in [{"sourceVerification":"failed","sourceFingerprint":None}, {"sourceFingerprint":SOURCE_FINGERPRINT}]:
+        response = client.post("/api/turn/source-invalidated",json=_source_notice(pause,host,**evidence))
+        assert response.status_code == 200, response.text
+        assert response.json()["status"] == "waiting_user" and not response.json()["invalidated"]
+        assert response.json()["retryable"]
+        assert main_module._folder_operation_ledger.planning_task(pause["turnId"]) == before
+
+
+@pytest.mark.parametrize("change", [
+    {"workbookIdentity":"url:https://example.invalid/another.xlsx"},
+    {"authorizedSheetNames":["别的表"]}, {"expectedRevision":10000},
+    {"checkpointSourceFingerprint":"different-checkpoint-source"}, {"checkpointKey":"0"*64},
+    {"hostId":"wps-et"},
+])
+def test_source_invalidation_mismatched_evidence_cannot_change_ledger(monkeypatch, change):
+    _install_pausing_planner(monkeypatch)
+    client = TestClient(app,base_url="http://127.0.0.1",client=("127.0.0.1",30003),headers={"Origin":"https://localhost:3000"})
+    pause = _pause(client,"turn-source-mismatch")
+    before = main_module._folder_operation_ledger.planning_task(pause["turnId"])
+    response = client.post("/api/turn/source-invalidated",json=_source_notice(pause,**change))
+    assert response.status_code in (403,409)
+    assert main_module._folder_operation_ledger.planning_task(pause["turnId"]) == before
+
+
+@pytest.mark.parametrize("settled", ["completed", "cancelled", "failed", "running"])
+def test_late_source_notice_does_not_overwrite_new_state(monkeypatch, settled):
+    _install_pausing_planner(monkeypatch)
+    client = TestClient(app,base_url="http://127.0.0.1",client=("127.0.0.1",30004),headers={"Origin":"https://localhost:3000"})
+    pause = _pause(client,"turn-source-late")
+    ledger = main_module._folder_operation_ledger
+    claimed, _ = ledger.claim_planning_continuation(pause["turnId"],expected_revision=pause["revision"],
+        request_id="new-owner-before-late", extension_seconds=0,maximum_extensions=4,hard_wall_time_seconds=1800)
+    if settled != "running":
+        ledger.finish_planning_task(pause["turnId"],status=settled,
+            result={"kind":"answer","message":"new result"} if settled=="completed" else None,
+            error={"code":"NEW_FAILURE","message":"new state"} if settled=="failed" else None)
+    before = ledger.planning_task(pause["turnId"])
+    response = client.post("/api/turn/source-invalidated",json=_source_notice(pause))
+    assert response.status_code == 409
+    assert ledger.planning_task(pause["turnId"]) == before
+
+
+def test_source_invalidation_cas_closes_check_to_write_race(monkeypatch):
+    _install_pausing_planner(monkeypatch)
+    client = TestClient(app,base_url="http://127.0.0.1",client=("127.0.0.1",30005),headers={"Origin":"https://localhost:3000"})
+    pause = _pause(client,"turn-source-cas-race")
+    ledger = main_module._folder_operation_ledger
+    original = ledger.invalidate_planning_source
+    newer = []
+    def raced(*args, **kwargs):
+        row,_ = ledger.claim_planning_continuation(pause["turnId"],expected_revision=pause["revision"],
+            request_id="claim-between-validation-and-cas",extension_seconds=0,maximum_extensions=4,hard_wall_time_seconds=1800)
+        newer.append(row)
+        return original(*args,**kwargs)
+    monkeypatch.setattr(ledger,"invalidate_planning_source",raced)
+    response = client.post("/api/turn/source-invalidated",json=_source_notice(pause))
+    assert response.status_code == 409
+    assert ledger.planning_task(pause["turnId"]) == newer[0]
+    assert newer[0].status == "running"
+    with sqlite3.connect(ledger._path()) as db:
+        assert db.execute('select count(*) from office_executions').fetchone()[0] == 0
+        assert db.execute('select count(*) from office_host_writes').fetchone()[0] == 0
+
+
+def test_simultaneous_source_notifications_commit_one_terminal_revision(monkeypatch):
+    from concurrent.futures import ThreadPoolExecutor
+    from threading import Barrier
+    from server.app.task_ledger import FolderOperationLedger
+    _install_pausing_planner(monkeypatch)
+    pause = _pause(TestClient(app),"turn-source-concurrent")
+    ledger = main_module._folder_operation_ledger
+    checkpoint = ledger.planning_task(pause["turnId"]).checkpoint
+    barrier = Barrier(2)
+    def invalidate(_):
+        isolated = FolderOperationLedger(lambda:ledger._path())
+        barrier.wait(timeout=5)
+        return isolated.invalidate_planning_source(pause["turnId"],expected_revision=pause["revision"],
+            expected_checkpoint=checkpoint,error={"code":"SOURCE_CHANGED","message":"来源数据已变化，本次任务已停止。","retryable":False})
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        first,second = list(pool.map(invalidate,range(2)))
+    assert first == second and first.status == "failed" and first.revision == pause["revision"]+1
+
+
 @pytest.fixture(autouse=True)
 def isolate_app_state(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
     """每个用例一份账本：任务身份、检查点、执行记录都不跨用例泄漏。"""

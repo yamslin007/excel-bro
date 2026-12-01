@@ -20,6 +20,50 @@ function ConvertTo-PowerShellLiteral {
     return "'" + $Value.Replace("'", "''") + "'"
 }
 
+function Read-Utf8Text {
+    param([Parameter(Mandatory = $true)][string]$Path)
+
+    return [IO.File]::ReadAllText(
+        $Path,
+        [Text.UTF8Encoding]::new($false)
+    )
+}
+
+function Get-ManifestIdentity {
+    param([Parameter(Mandatory = $true)][string]$ManifestPath)
+
+    [xml]$manifestXml = Read-Utf8Text -Path $ManifestPath
+    $idText = [string]$manifestXml.OfficeApp.Id
+    $versionText = [string]$manifestXml.OfficeApp.Version
+    if ([string]::IsNullOrWhiteSpace($idText) -or [string]::IsNullOrWhiteSpace($versionText)) {
+        throw "加载项清单缺少 Id 或 Version：$ManifestPath"
+    }
+    return [pscustomobject]@{
+        Id      = [guid]$idText
+        IdText  = $idText
+        Version = $versionText
+    }
+}
+
+function Write-InstallTaskLog {
+    param(
+        [Parameter(Mandatory = $true)][string]$LogPath,
+        [Parameter(Mandatory = $true)][string]$Message
+    )
+
+    try {
+        $timestamp = [DateTimeOffset]::Now.ToString("yyyy-MM-dd HH:mm:ss.fff zzz")
+        [IO.File]::AppendAllText(
+            $LogPath,
+            "$timestamp  $Message$([Environment]::NewLine)",
+            [Text.UTF8Encoding]::new($false)
+        )
+    }
+    catch {
+        # Logging must never mask the real install/uninstall outcome.
+    }
+}
+
 function Resolve-ValidatedInstallDir {
     param([Parameter(Mandatory = $true)][string]$Candidate)
 
@@ -200,6 +244,61 @@ public static class ExcelBroForeground {
 }
 '@
 
+function New-LocalhostCertificate {
+    param(
+        [Parameter(Mandatory = $true)][string]$Directory,
+        [Parameter(Mandatory = $true)][string]$Executable
+    )
+
+    if ((Test-Path -LiteralPath $Directory) -and
+        ((Get-Item -LiteralPath $Directory -Force).Attributes -band [IO.FileAttributes]::ReparsePoint)) {
+        throw "证书目录不能是重解析点：$Directory"
+    }
+    $sid = [Security.Principal.WindowsIdentity]::GetCurrent().User
+    $acl = [Security.AccessControl.DirectorySecurity]::new()
+    $acl.SetAccessRuleProtection($true, $false)
+    $rule = [Security.AccessControl.FileSystemAccessRule]::new(
+        $sid, "FullControl", "ContainerInherit,ObjectInherit", "None", "Allow"
+    )
+    $acl.AddAccessRule($rule)
+    $directoryInfo = [IO.DirectoryInfo]::new($Directory)
+    if ($PSVersionTable.PSEdition -eq "Core") {
+        if ($directoryInfo.Exists) {
+            [IO.FileSystemAclExtensions]::SetAccessControl($directoryInfo, $acl)
+        } else {
+            [IO.FileSystemAclExtensions]::Create($directoryInfo, $acl)
+        }
+    } elseif ($directoryInfo.Exists) {
+        $directoryInfo.SetAccessControl($acl)
+    } else {
+        $directoryInfo.Create($acl)
+    }
+
+    $generator = Start-Process -FilePath $Executable `
+        -ArgumentList "--create-localhost-certificate" `
+        -WindowStyle Hidden -Wait -PassThru
+    if ($generator.ExitCode -ne 0) {
+        throw "本机 localhost 证书生成失败，退出代码：$($generator.ExitCode)"
+    }
+    foreach ($name in ("localhost.cer", "localhost.crt", "localhost.key")) {
+        if (-not (Test-Path -LiteralPath (Join-Path $Directory $name) -PathType Leaf)) {
+            throw "本机 localhost 证书文件缺失：$name"
+        }
+    }
+    # A same-volume move can retain ACLs from the generation directory.
+    $keyAcl = [Security.AccessControl.FileSecurity]::new()
+    $keyAcl.SetAccessRuleProtection($true, $false)
+    $keyAcl.AddAccessRule([Security.AccessControl.FileSystemAccessRule]::new(
+        $sid, "FullControl", "Allow"
+    ))
+    $keyInfo = [IO.FileInfo]::new((Join-Path $Directory "localhost.key"))
+    if ($PSVersionTable.PSEdition -eq "Core") {
+        [IO.FileSystemAclExtensions]::SetAccessControl($keyInfo, $keyAcl)
+    } else {
+        $keyInfo.SetAccessControl($keyAcl)
+    }
+}
+
 function Install-RootCertificate {
     param([Parameter(Mandatory = $true)][string]$CertificatePath)
 
@@ -217,6 +316,7 @@ function Install-RootCertificate {
     $powerShell = [PowerShell]::Create()
     $powerShell.AddScript({
         param($StorePath, $Subject, $Thumbprint)
+        $ErrorActionPreference = "Stop"
         $cert = [Security.Cryptography.X509Certificates.X509Certificate2]::new(
             $StorePath
         )
@@ -229,6 +329,9 @@ function Install-RootCertificate {
         )
         try {
             $rootStore.Add($cert)
+            if (-not ($rootStore.Certificates | Where-Object Thumbprint -eq $Thumbprint)) {
+                throw "当前用户的 localhost 证书未获得信任。"
+            }
             foreach ($existing in @($rootStore.Certificates)) {
                 if (
                     $existing.Subject -eq $Subject -and
@@ -327,13 +430,9 @@ function Start-ExcelBroRuntime {
 function Register-ExcelBroAddin {
     param([Parameter(Mandatory = $true)][string]$ManifestPath)
 
-    $manifestText = [IO.File]::ReadAllText(
-        $ManifestPath,
-        [Text.UTF8Encoding]::new($false)
-    )
-    [xml]$manifestXml = $manifestText
-    $manifestId = [string]$manifestXml.OfficeApp.Id
-    $manifestVersion = [string]$manifestXml.OfficeApp.Version
+    $manifest = Get-ManifestIdentity -ManifestPath $ManifestPath
+    $manifestId = $manifest.IdText
+    $manifestVersion = $manifest.Version
 
     $storeId = "\\$env:COMPUTERNAME\$shareName"
     $storeIdJson = $storeId.Replace("\", "\\")
@@ -415,21 +514,127 @@ function Get-WefProviderHash {
     ).Replace('/', '_')
 }
 
+# 原生对比条是 COM 加载项：宿主只在启动时按当前用户的登记列出它，登记不全就
+# 静默少一项（面板随后只能走「未加载原生对比栏」的备用路径）。安装必须把组件
+# 和登记一起交付，卸载必须撤掉指向本目录的登记 —— 两件事都只走 register.ps1。
+function Get-ReviewStripComponent {
+    param([Parameter(Mandatory = $true)][string]$InstallDir)
+
+    $root = Join-Path $InstallDir "Native\ReviewStrip"
+    if (-not (Test-Path -LiteralPath $root -PathType Container)) {
+        return $null
+    }
+    $candidates = @(
+        Get-ChildItem -LiteralPath $root -Directory -ErrorAction SilentlyContinue |
+            Sort-Object -Property @{ Expression = { [Version]$_.Name } } -Descending
+    )
+    foreach ($candidate in $candidates) {
+        $dll = Join-Path $candidate.FullName "ExcelBro.ReviewStrip.dll"
+        if (Test-Path -LiteralPath $dll -PathType Leaf) {
+            return $dll
+        }
+    }
+    return $null
+}
+
+function Invoke-ReviewStripRegistration {
+    param(
+        [Parameter(Mandatory = $true)][string]$InstallDir,
+        [Parameter(Mandatory = $true)][ValidateSet("Ensure", "Unregister")][string]$Mode
+    )
+
+    $component = Get-ReviewStripComponent -InstallDir $InstallDir
+    $script = Join-Path $InstallDir "native\review-strip\register.ps1"
+    if (-not $component) {
+        throw "安装文件不完整：缺少原生对比条组件 ExcelBro.ReviewStrip.dll"
+    }
+    if (-not (Test-Path -LiteralPath $script -PathType Leaf)) {
+        throw "安装文件不完整：缺少原生对比条登记脚本 register.ps1"
+    }
+
+    $arguments = @(
+        "-NoProfile", "-ExecutionPolicy", "Bypass", "-File", "`"$script`"",
+        "-AssemblyPath", "`"$component`"", "-HostKind", "Excel"
+    )
+    if ($Mode -eq "Unregister") {
+        $arguments += "-Unregister"
+    }
+    else {
+        $arguments += "-Ensure"
+    }
+    $output = & "$env:SystemRoot\System32\WindowsPowerShell\v1.0\powershell.exe" @arguments 2>&1
+    if ($LASTEXITCODE -ne 0) {
+        throw "原生对比条登记失败（$Mode），退出代码：$LASTEXITCODE。$($output -join ' ')"
+    }
+    if ($Mode -eq "Ensure" -and ($output -join "`n") -notmatch '"State":\s*"(complete|repaired)"') {
+        throw "原生对比条登记未完成：$($output -join ' ')"
+    }
+}
+
+function Invoke-WpsRegistration {
+    param(
+        [Parameter(Mandatory = $true)][string]$Executable,
+        [Parameter(Mandatory = $true)][ValidateSet("Register", "Unregister")][string]$Mode
+    )
+    $command = if ($Mode -eq "Register") { "--register-wps" } else { "--unregister-wps" }
+    # The runtime journals only this install's WPS entry. Uninstall restores the
+    # previous entry only while the current entry still belongs to this install.
+    $process = Start-Process -FilePath $Executable `
+        -ArgumentList @($command, ('"' + $env:USERPROFILE + '"')) `
+        -WindowStyle Hidden -Wait -PassThru
+    if ($process.ExitCode -ne 0) {
+        throw "WPS 加载项登记未完成（$Mode），退出代码：$($process.ExitCode)。原有登记未被强制覆盖。"
+    }
+}
+
+function Remove-DeveloperFunctionCache {
+    param([string]$CacheRoot, [guid]$ManifestId)
+
+    # Excel retains a separate installation record for each source of the same
+    # add-in. The old Registry record survives removing the sideload value.
+    $records = Join-Path $CacheRoot "v*\Registry\*\$ManifestId\properties.json"
+    foreach ($file in Get-ChildItem -Path $records -File -ErrorAction SilentlyContinue) {
+        $dir = $file.Directory
+        # A redirected cache must never turn this into cleanup outside WEF.
+        $parent = $dir
+        while ($parent -and -not ($parent.Attributes -band [IO.FileAttributes]::ReparsePoint)) {
+            if ($parent.FullName -eq $CacheRoot) { break }
+            $parent = $parent.Parent
+        }
+        if (-not $parent -or $parent.FullName -ne $CacheRoot -or
+            ($parent.Attributes -band [IO.FileAttributes]::ReparsePoint)) { continue }
+        try {
+            $rawJson = [IO.File]::ReadAllText(
+                $file.FullName,
+                [Text.UTF8Encoding]::new($false)
+            )
+            $fields = (($rawJson | ConvertFrom-Json).addinid -split '\|')
+        } catch { continue }
+        if ($fields.Count -lt 5 -or $fields[1] -ne $ManifestId.ToString() -or
+            $fields[3] -ne '5' -or $fields[4] -ne 'developer') { continue }
+        foreach ($name in 'metadata.json.link', 'javascript.js.link', 'properties.json') {
+            $item = Join-Path $dir.FullName $name
+            if ([IO.File]::Exists($item)) { [IO.File]::Delete($item) }
+        }
+        if (-not (Get-ChildItem -LiteralPath $dir.FullName -Force)) { [IO.Directory]::Delete($dir.FullName) }
+    }
+}
+
 function Remove-StaleWefState {
+    param([guid]$ManifestId)
     $wefRoot = "HKCU:\Software\Microsoft\Office\16.0\WEF"
     $cacheRoot = Join-Path `
         $env:LOCALAPPDATA `
         "Microsoft\Office\16.0\WEF\{96F651A8-A028-49B0-BA44-B9088B0ACC78}"
 
-    # 功能区（AppCommands）只由共享文件夹 (TrustedCatalog) 的「已添加」状态
-    # 驱动；旧的开发者旁加载直连（Wef\Developer）不会生成功能区，还会把同一
-    # 清单 Id 抢占过去。这里连根移除，让 Excel 只走共享文件夹路径。
     $developerKey = Join-Path $wefRoot "Developer"
-    if (Test-Path $developerKey) {
-        Remove-Item -Path $developerKey -Recurse -Force
+    if ((Test-Path $developerKey) -and
+        (Get-Item -LiteralPath $developerKey).GetValueNames() -contains $ManifestId.ToString()) {
+        Remove-ItemProperty -LiteralPath $developerKey -Name $ManifestId.ToString()
     }
+    Remove-DeveloperFunctionCache -CacheRoot (Join-Path $env:LOCALAPPDATA 'Microsoft\Office\16.0\WEF\CustomFunctions') -ManifestId $ManifestId
 
-    $stalePrefixes = @("developer", "\\localhost\", "\\127.0.0.1\")
+    $legacyProviders = @('developer', "\\localhost\$shareName", "\\127.0.0.1\$shareName")
     $providersRoot = Join-Path $wefRoot "Providers"
     if (Test-Path $providersRoot) {
         foreach ($provider in Get-ChildItem $providersRoot) {
@@ -437,28 +642,25 @@ function Remove-StaleWefState {
                 -Path $provider.PSPath `
                 -Name "UniqueId" `
                 -ErrorAction SilentlyContinue).UniqueId
-            if ([string]::IsNullOrWhiteSpace($uniqueId)) {
-                continue
-            }
-            $stale = $false
-            foreach ($prefix in $stalePrefixes) {
-                if ($uniqueId.StartsWith(
-                    $prefix,
-                    [StringComparison]::OrdinalIgnoreCase
-                )) {
-                    $stale = $true
-                    break
+            if ($uniqueId -notin $legacyProviders) { continue }
+            $states = Join-Path $provider.PSPath 'AppStates'
+            if (Test-Path -LiteralPath $states) {
+                foreach ($name in (Get-Item -LiteralPath $states).GetValueNames()) {
+                    if ($name -like "${ManifestId}_*") {
+                        Remove-ItemProperty -LiteralPath $states -Name $name
+                    }
                 }
             }
-            if (-not $stale) {
-                continue
-            }
-            Remove-Item -Path $provider.PSPath -Recurse -Force
 
             $hash = Get-WefProviderHash $uniqueId
             $cacheDir = Join-Path $cacheRoot $hash
-            if (Test-Path -LiteralPath $cacheDir) {
-                Remove-Item -LiteralPath $cacheDir -Recurse -Force
+            if ((Test-Path -LiteralPath $cacheDir) -and
+                -not ((Get-Item -LiteralPath $cacheDir).Attributes -band [IO.FileAttributes]::ReparsePoint)) {
+                foreach ($folder in Get-ChildItem -LiteralPath $cacheDir -Directory -Attributes !ReparsePoint) {
+                    foreach ($entry in Get-ChildItem -LiteralPath $folder.FullName -File -Filter "${ManifestId}_*") {
+                        [IO.File]::Delete($entry.FullName)
+                    }
+                }
             }
         }
     }
@@ -468,35 +670,114 @@ $resolvedInstallDir = Resolve-ValidatedInstallDir $InstallDir
 $catalogDir = Join-Path $resolvedInstallDir "catalog"
 $manifestPath = Join-Path $catalogDir $manifestName
 $executablePath = Join-Path $resolvedInstallDir $executableName
-$certificatePath = Join-Path $resolvedInstallDir "localhost.cer"
+$certificateDirectory = Join-Path $resolvedInstallDir "tls"
+$certificatePath = Join-Path $certificateDirectory "localhost.cer"
+$installLogPath = Join-Path $resolvedInstallDir "install-tasks.log"
 
 if ($Action -eq "Install") {
-    foreach ($requiredPath in (
-        $manifestPath,
-        $executablePath,
-        $certificatePath
-    )) {
-        if (-not (Test-Path -LiteralPath $requiredPath)) {
-            throw "安装文件不完整：$requiredPath"
-        }
+    try {
+        [IO.File]::WriteAllText($installLogPath, "", [Text.UTF8Encoding]::new($false))
+    }
+    catch {
+        # Best-effort reset of previous install log.
     }
 
+    $currentStep = "validate-files"
     $shareCreated = $false
+    $reviewStripEnsured = $false
+    $wpsRegistered = $false
+    $certInstalled = $false
     try {
+        Write-InstallTaskLog -LogPath $installLogPath -Message "STEP $currentStep"
+        foreach ($requiredPath in (
+            $manifestPath,
+            $executablePath
+        )) {
+            if (-not (Test-Path -LiteralPath $requiredPath)) {
+                throw "安装文件不完整：$requiredPath"
+            }
+        }
+
+        $currentStep = "parse-manifest"
+        Write-InstallTaskLog -LogPath $installLogPath -Message "STEP $currentStep"
+        $manifestId = (Get-ManifestIdentity -ManifestPath $manifestPath).Id
+
+        $currentStep = "stop-runtime"
+        Write-InstallTaskLog -LogPath $installLogPath -Message "STEP $currentStep"
         Stop-ExcelBroRuntime
+
+        $currentStep = "create-smb-share"
+        Write-InstallTaskLog -LogPath $installLogPath -Message "STEP $currentStep"
         Invoke-ElevatedShareAction -ShareAction Install -CatalogDir $catalogDir
         $shareCreated = $true
-        Remove-StaleWefState
+
+        $currentStep = "clean-stale-wef"
+        Write-InstallTaskLog -LogPath $installLogPath -Message "STEP $currentStep"
+        Remove-StaleWefState -ManifestId $manifestId
+
+        $currentStep = "register-excel-addin"
+        Write-InstallTaskLog -LogPath $installLogPath -Message "STEP $currentStep"
         Register-ExcelBroAddin $manifestPath
+
+        $currentStep = "ensure-review-strip"
+        Write-InstallTaskLog -LogPath $installLogPath -Message "STEP $currentStep"
+        Invoke-ReviewStripRegistration -InstallDir $resolvedInstallDir -Mode Ensure
+        $reviewStripEnsured = $true
+
+        $currentStep = "register-wps"
+        Write-InstallTaskLog -LogPath $installLogPath -Message "STEP $currentStep"
+        Invoke-WpsRegistration -Executable $executablePath -Mode Register
+        $wpsRegistered = $true
+
+        $currentStep = "generate-localhost-cert"
+        Write-InstallTaskLog -LogPath $installLogPath -Message "STEP $currentStep"
+        New-LocalhostCertificate -Directory $certificateDirectory -Executable $executablePath
+
+        $currentStep = "trust-localhost-cert"
+        Write-InstallTaskLog -LogPath $installLogPath -Message "STEP $currentStep"
         Install-RootCertificate $certificatePath
+        $certInstalled = $true
+
+        $currentStep = "remove-legacy-install"
+        Write-InstallTaskLog -LogPath $installLogPath -Message "STEP $currentStep"
         Remove-LegacyInstall $resolvedInstallDir
+
+        $currentStep = "start-runtime"
+        Write-InstallTaskLog -LogPath $installLogPath -Message "STEP $currentStep"
         Start-ExcelBroRuntime `
             -Executable $executablePath `
             -WorkingDirectory $resolvedInstallDir
+
+        Write-InstallTaskLog -LogPath $installLogPath -Message "OK install-complete"
     }
     catch {
+        $reason = ($_.Exception.Message -replace "[\r\n]+", " ").Trim()
+        Write-InstallTaskLog -LogPath $installLogPath -Message "ERROR [$currentStep] $reason"
         Stop-ExcelBroRuntime -ErrorAction SilentlyContinue
-        Remove-RootCertificates
+        if ($wpsRegistered) {
+            try {
+                Invoke-WpsRegistration -Executable $executablePath -Mode Unregister
+            }
+            catch {
+                # Preserve the original installation error and the WPS journal.
+            }
+        }
+        if ($certInstalled) {
+            try {
+                Remove-RootCertificates
+            }
+            catch {
+                # Preserve the original installation error.
+            }
+        }
+        if ($reviewStripEnsured) {
+            try {
+                Invoke-ReviewStripRegistration -InstallDir $resolvedInstallDir -Mode Unregister
+            }
+            catch {
+                # Preserve the original installation error.
+            }
+        }
         if ($shareCreated) {
             try {
                 Invoke-ElevatedShareAction `
@@ -513,11 +794,16 @@ if ($Action -eq "Install") {
 else {
     try {
         Stop-ExcelBroRuntime
+        Invoke-WpsRegistration -Executable $executablePath -Mode Unregister
         Invoke-ElevatedShareAction `
             -ShareAction Uninstall `
             -CatalogDir $catalogDir
+        Invoke-ReviewStripRegistration -InstallDir $resolvedInstallDir -Mode Unregister
         Remove-RootCertificates
         Remove-LegacyInstall $resolvedInstallDir
+        if ([IO.File]::Exists($installLogPath)) {
+            [IO.File]::Delete($installLogPath)
+        }
     }
     catch {
         if (Test-Path -LiteralPath $executablePath) {

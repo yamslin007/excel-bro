@@ -24,6 +24,11 @@ model-connections.json
 # 反向变异脚本的取证产物（日志、摘要），不进版本库
 .tmp-mutations/
 .workbuddy/
+.workbuddy-ai/
+.claude/
+/007/
+/wps-file/
+/claude-agent-sdk-python/
 
 # Local acceptance scratch scripts, snapshots and pytest run directories.
 /.tmp-*

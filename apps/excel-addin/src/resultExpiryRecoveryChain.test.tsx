@@ -493,9 +493,9 @@ describe.skipIf(!A1_E2)("A1-E2 消费侧：恢复后的计划在真实 <App/> �
 
     const confirm = await waitFor(() => {
       const found = [...view.container.querySelectorAll("button")].find(
-        (c) => c.textContent === "确认变更"
+        (c) => c.textContent === "确认全部变更" || c.textContent === "确认变更"
       ) as HTMLButtonElement | undefined;
-      if (!found) throw new Error("计划到达后没有进入待确认状态");
+      if (!found) throw new Error("计划到达后没有进入待审阅状态");
       return found;
     }, { timeout: 15_000 });
 
@@ -507,9 +507,12 @@ describe.skipIf(!A1_E2)("A1-E2 消费侧：恢复后的计划在真实 <App/> �
     await waitFor(() => expect(host.cell(TARGET, "A1")).toBe(action.values[0][0]), {
       timeout: 4000
     });
-    expect(host.matrix(TARGET, action.range).map((row) => row.map(foldBlank))).toEqual(
-      action.values
-    );
+    for (const expectedAction of PLAN.actions) {
+      expect(expectedAction.sheet).toBe(TARGET);
+      expect(host.matrix(TARGET, expectedAction.range).map((row) => row.map(foldBlank))).toEqual(
+        expectedAction.values.map((row) => row.map(foldBlank))
+      );
+    }
     // 只写目标表；两张来源表一格未变（撤销前也不许动）。
     expect(host.matrix(MEMBERS, "A1:C6")).toEqual(MEMBER_ROWS);
     expect(host.matrix(ORDERS, "A1:B5")).toEqual(ORDER_ROWS);
@@ -519,7 +522,9 @@ describe.skipIf(!A1_E2)("A1-E2 消费侧：恢复后的计划在真实 <App/> �
     fireEvent.click(confirm);
     await waitFor(() =>
       expect(
-        [...view.container.querySelectorAll("button")].some((c) => c.textContent === "确认变更")
+        [...view.container.querySelectorAll("button")].some(
+          (c) => c.textContent === "确认全部变更" || c.textContent === "确认变更"
+        )
       ).toBe(false)
     );
     expect(host.originalWrites()).toHaveLength(writesAfterExecution);
@@ -532,9 +537,11 @@ describe.skipIf(!A1_E2)("A1-E2 消费侧：恢复后的计划在真实 <App/> �
     expect(undoButton!.disabled).toBe(false);
     fireEvent.click(undoButton!);
     await waitFor(() => expect(view.container.textContent).toContain("已撤销上一次执行"));
-    expect(host.matrix(TARGET, action.range)).toEqual(
-      action.values.map((row) => row.map(() => ""))
-    );
+    for (const expectedAction of PLAN.actions) {
+      expect(host.matrix(TARGET, expectedAction.range).map((row) => row.map(foldBlank))).toEqual(
+        expectedAction.values.map((row) => row.map(() => null))
+      );
+    }
     expect(host.matrix(MEMBERS, "A1:C6")).toEqual(MEMBER_ROWS);
     expect(host.matrix(ORDERS, "A1:B5")).toEqual(ORDER_ROWS);
   });

@@ -7,7 +7,7 @@ import { captureWpsObjectIdentity, verifyWpsObjectIdentity } from "./wpsObjectId
 import { wpsConfirmationTargetKey } from "./wpsClarificationTargetConfirmation";
 import { checkAuthorizedTarget } from "@excel-bro/core/authorizedTarget";
 import { admissionItem, type ScopeAdmissionReport, type ScopeAdmissionReason } from "@excel-bro/core/scopeAdmission";
-import { wpsWriteVersionStatus } from "./wpsWriteVersionGate";
+import { wpsApplicationWriteVersionStatus } from "./wpsWriteVersionGate";
 import type { TargetStableIdGrade } from "@excel-bro/core/targetDiagnostics";
 import capabilities from "../../../config/capabilities.json";
 
@@ -15,8 +15,7 @@ import capabilities from "../../../config/capabilities.json";
  * 这是不是**本次审阅**的副本（只用于识别角色，绝不构成授权）。
  *
  * 判据收敛到 `wpsResultReviewTarget` 的绑定：创建时登记的完整身份 + 未保存 +
- * 单表 + 与原表并存。旧实现挂在 `stagedReview` 上，新流程里它是 null，
- * 于是副本一获得焦点就被判成"换了工作簿"。
+ * 与其原工作簿并存。上下文仍以原簿与原授权为准。
  */
 export function isWpsReviewCopyTarget(target: AuthorizedTarget): boolean {
   return isWpsReviewCopyWorkbook(target.fileRef as WpsWorkbook | undefined);
@@ -110,7 +109,7 @@ export async function inspectWpsScopeAdmission(selected: readonly number[], expe
       if (book!.ReadOnly === true) reason = "read_only";
       else if (sheet.ProtectContents === true) reason = "protected";
       else if (book!.ReadOnly === false && sheet.ProtectContents === false) {
-        reason = capabilities.wpsWrite.enabled && wpsWriteVersionStatus(app.Version) !== "blocked" ? "none" : "host_write_blocked";
+        reason = capabilities.wpsWrite.enabled && wpsApplicationWriteVersionStatus(app) !== "blocked" ? "none" : "host_write_blocked";
       }
     } catch { /* Unknown write capability is not a false writable promise. */ }
     return admissionItem(id, reason);

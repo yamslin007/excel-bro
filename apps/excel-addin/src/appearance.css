@@ -27,8 +27,6 @@ html[data-eb-appearance] .chat-shell[data-has-background="true"]::after {
   opacity: var(--appearance-mask);
 }
 html[data-eb-appearance] .chat-shell .message-text,
-html[data-eb-appearance] .chat-shell .activity-card,
-html[data-eb-appearance] .chat-shell .activity-log-card,
 html[data-eb-appearance] .chat-shell .verification-card,
 html[data-eb-appearance] .chat-shell .local-result-card,
 html[data-eb-appearance] .chat-shell .query-result-card,
@@ -41,6 +39,14 @@ html[data-eb-appearance] .chat-shell .message-content blockquote {
   -webkit-backdrop-filter: blur(var(--appearance-card-blur));
   backdrop-filter: blur(var(--appearance-card-blur));
   text-shadow: none;
+}
+html[data-eb-appearance] .chat-shell[data-has-background="true"] .activity-card,
+html[data-eb-appearance] .chat-shell[data-has-background="true"] .activity-log-card {
+  background: var(--appearance-card-bg);
+  color: var(--color-text-primary);
+  border-radius: var(--radius-sm);
+  -webkit-backdrop-filter: blur(var(--appearance-card-blur));
+  backdrop-filter: blur(var(--appearance-card-blur));
 }
 html[data-eb-appearance] .chat-shell .user .message-text {
   color: var(--color-text-primary);
@@ -265,8 +271,10 @@ html[data-eb-appearance] .chat-shell .message-author {
   color: var(--color-text-secondary);
 }
 html[data-eb-appearance] .chat-shell .user .message-text {
-  padding: 12px 16px;
-  border-radius: 14px;
+  padding: 6px 12px;
+  border-radius: 11px;
+  font-size: 13px;
+  line-height: 1.42;
   background: var(--appearance-user-bg);
   border: 1px solid var(--appearance-user-border);
   color: var(--appearance-user-ink);
@@ -306,27 +314,36 @@ html[data-eb-appearance] .chat-shell .clarification-question {
   line-height: 1.6;
 }
 html[data-eb-appearance] .chat-shell :is(.activity-card, .activity-log-card) {
-  padding: 12px 14px;
+  padding: 9px 12px;
+}
+html[data-eb-appearance] .chat-shell .activity-log-card[data-folded="true"] {
+  padding: 6px 12px;
 }
 html[data-eb-appearance] .chat-shell .task-progress-header {
-  flex-wrap: wrap;
+  flex-wrap: nowrap;
   gap: 8px;
 }
 html[data-eb-appearance] .chat-shell .task-progress-heading {
-  flex-wrap: wrap;
-  gap: 6px;
+  flex-wrap: nowrap;
+  gap: 7px;
+  min-width: 0;
 }
 html[data-eb-appearance] .chat-shell .task-progress-heading strong {
   font-size: 13px;
-  font-weight: 500;
-  line-height: 1.55;
+  font-weight: 600;
+  line-height: 1.45;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
 }
 html[data-eb-appearance] .chat-shell .task-progress-actions {
   margin-left: auto;
-  flex-wrap: wrap;
+  flex-wrap: nowrap;
+  flex: 0 0 auto;
 }
 html[data-eb-appearance] .chat-shell .task-progress-actions > button {
-  font-size: 13px;
+  min-height: 24px;
+  font-size: 12px;
 }
 html[data-eb-appearance] .chat-shell .task-progress-timeline .activity-step-label {
   color: var(--color-text-primary);
@@ -507,15 +524,33 @@ html[data-eb-appearance] .chat-shell .process-result-summary:is([data-outcome-ph
   color: var(--appearance-reading-link);
   font-weight: 600;
 }
+/* 壁纸高对比瓷白铁律：96% 不透明底板 + 实色深墨，消灭双层卡片套娃与裸字透底。 */
+html[data-eb-appearance="light"] .chat-shell[data-has-background="true"] {
+  --appearance-reading-bg: rgba(255, 255, 255, 0.96);
+  --appearance-card-bg: rgba(255, 255, 255, 0.96);
+  --appearance-input-bg: rgba(255, 255, 255, 0.97);
+  --appearance-dock-bg: rgba(255, 255, 255, 0.94);
+  --color-text-primary: #0f172a;
+  --color-text-secondary: #334155;
+  --color-text-tertiary: #475569;
+  --muted: #334155;
+}
+html[data-eb-appearance="dark"] .chat-shell[data-has-background="true"] {
+  --appearance-reading-bg: rgba(18, 24, 22, 0.95);
+  --appearance-card-bg: rgba(18, 24, 22, 0.95);
+  --appearance-input-bg: rgba(18, 24, 22, 0.96);
+  --appearance-dock-bg: rgba(16, 21, 19, 0.94);
+}
 html[data-eb-appearance] .chat-shell .has-execution-result {
   background: var(--appearance-reading-bg);
   border: 1px solid var(--color-border);
   border-radius: var(--appearance-radius);
-  padding: 14px 16px;
+  padding: 12px 14px;
   min-width: 0;
   text-align: left;
+  box-shadow: 0 4px 16px rgba(15, 23, 42, 0.12);
 }
-html[data-eb-appearance] .chat-shell .has-execution-result > :is(.message-text, .message-author, .process-result-summary, .execution-result-card) {
+html[data-eb-appearance] .chat-shell .has-execution-result > :is(.message-text, .message-author, .process-result-summary, .execution-result-card, .local-result-card, .activity-log-card, .activity-card, .inline-plan, .wps-plan-card, .execution-feedback) {
   background: transparent;
   border: 0;
   border-radius: 0;
@@ -525,12 +560,29 @@ html[data-eb-appearance] .chat-shell .has-execution-result > :is(.message-text, 
   -webkit-backdrop-filter: none;
   text-align: left;
 }
-html[data-eb-appearance] .chat-shell .has-execution-result > .process-result-summary { margin-top: 10px; }
+html[data-eb-appearance] .chat-shell .has-execution-result > :is(.activity-log-card, .activity-card) {
+  padding-bottom: 8px;
+  margin-bottom: 8px;
+  border-bottom: 1px solid var(--color-border);
+}
+html[data-eb-appearance] .chat-shell .has-execution-result > .process-result-summary { margin-top: 6px; }
 html[data-eb-appearance] .chat-shell .has-execution-result > .execution-result-card {
-  margin-top: 12px;
-  padding-top: 12px;
+  margin-top: 8px;
+  padding-top: 8px;
   border-top: 1px solid var(--color-border);
   gap: 6px;
+}
+html[data-eb-appearance] .chat-shell .has-execution-result > .execution-result-card:first-child,
+html[data-eb-appearance] .chat-shell .has-execution-result > .process-result-summary.sr-only + .execution-result-card {
+  margin-top: 0;
+  padding-top: 0;
+  border-top: 0;
+}
+html[data-eb-appearance] .chat-shell .has-execution-result > .inline-plan.is-executed-compact {
+  margin-top: 0;
+}
+html[data-eb-appearance] .chat-shell .has-execution-result > .inline-plan.is-executed-compact > .plan-details {
+  margin-top: 0;
 }
 html[data-eb-appearance] .chat-shell .execution-result-heading { color: var(--color-text-primary); }
 html[data-eb-appearance] .chat-shell .execution-result-heading > strong { font-size: 15px; }

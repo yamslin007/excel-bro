@@ -643,6 +643,9 @@ describe("CAP-02 续跑结果闭环：三分支接回正常处理链", () => {
      * 进行中的过程框**收起成一行**（`processPanelExpanded` 对 `live` 直接返回收起，
      * 那一行显示"当前正在做什么"）。收起是呈现，不是内容被删 —— 先展开再数步骤。
      */
+    expect(lastSegment(container)?.getAttribute("data-expanded")).toBe("true");
+    await act(async () => lastSegment(container)!
+      .querySelector<HTMLButtonElement>(".task-progress-toggle")!.click());
     expect(lastSegment(container)?.getAttribute("data-expanded")).toBe("false");
     await act(async () => lastSegment(container)!
       .querySelector<HTMLButtonElement>(".task-progress-toggle")!.click());
@@ -761,6 +764,9 @@ describe("CAP-02 续跑结果闭环：三分支接回正常处理链", () => {
     expect(liveSegmentCount(container)).toBeLessThanOrEqual(1);
     // 判别点 3：新段的第一行已经跑完（不是把旧段的 warning 搬过来）。
     // 进行中的卡收起成一行 ⇒ 先展开再读步骤（收起是呈现，不是内容被删）。
+    expect(lastSegment(container)?.getAttribute("data-expanded")).toBe("true");
+    await act(async () => lastSegment(container)!
+      .querySelector<HTMLButtonElement>(".task-progress-toggle")!.click());
     expect(lastSegment(container)?.getAttribute("data-expanded")).toBe("false");
     await act(async () => lastSegment(container)!
       .querySelector<HTMLButtonElement>(".task-progress-toggle")!.click());

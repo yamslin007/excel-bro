@@ -206,4 +206,107 @@ describe("LocalResultCard", () => {
     });
     expect(calls).toEqual([REF]);
   });
+
+  it("1×1 标量结果进入 scalar 主指标态，去重泛化标题并将引擎口径与模型复述合并折叠", async () => {
+    const scalarPointer = pointer({
+      title: "本地查询结果",
+      headers: ["合计"],
+      rowCount: 1,
+      columnCount: 1,
+      sourceSheets: ["冒烟"]
+    });
+    const scalarPayload = payload({
+      title: "本地查询结果",
+      headers: ["合计"],
+      rows: [[405]],
+      sourceSheets: ["冒烟"],
+      calculation: "筛选后按 全部记录 分组，执行 合计=sum。筛选后总记录数：2。"
+    });
+    const ui = render(
+      <LocalResultCard
+        card={scalarPointer}
+        load={async () => scalarPayload}
+        assistantNote="已按只读方式计算冒烟表 B2:B3 合计。"
+      />
+    );
+    await waitFor(() =>
+      expect(ui.container.querySelector('.local-result-card-table[data-display-mode="scalar"]')).not.toBeNull()
+    );
+    expect(ui.container.querySelector(".local-result-card-head strong")?.textContent).toBe("合计");
+    expect(ui.container.textContent).not.toContain("1 行 × 1 列");
+    const meta = ui.container.querySelector<HTMLDetailsElement>(".local-result-card-meta");
+    expect(meta).not.toBeNull();
+    expect(meta?.open).toBe(false);
+    expect(meta?.textContent).toContain("已按只读方式计算冒烟表 B2:B3 合计。");
+  });
+
+  it("0 行空结果不渲染空表头或复制按钮，直接平铺展示模型解释说明", async () => {
+    const emptyPointer = pointer({
+      title: "本地查询结果",
+      headers: ["合计"],
+      rowCount: 0,
+      columnCount: 1,
+      sourceSheets: ["汇总表"]
+    });
+    const emptyPayload = payload({
+      title: "本地查询结果",
+      headers: ["合计"],
+      rows: [],
+      sourceSheets: ["汇总表"],
+      calculation: "筛选后总记录数：0。"
+    });
+    const ui = render(
+      <LocalResultCard
+        card={emptyPointer}
+        load={async () => emptyPayload}
+        assistantNote="汇总表中没有符合条件的数值行。"
+      />
+    );
+    await waitFor(() =>
+      expect(ui.container.querySelector('.local-result-card[data-display-mode="empty"]')).not.toBeNull()
+    );
+    expect(ui.queryByRole("table")).toBeNull();
+    expect(ui.container.textContent).not.toContain("0 行 × 1 列");
+    expect(ui.queryByRole("button", { name: /复制/ })).toBeNull();
+    expect(ui.container.querySelector(".local-result-card-head strong")?.textContent).toBe("汇总表");
+    expect(ui.getByText("汇总表中没有符合条件的数值行。")).toBeTruthy();
+    expect(ui.container.querySelector(".local-result-card-meta")).toBeNull();
+  });
+
+  it("对纯文本列求和产生 1×1 全 null 标量时，不展示空白数值与复制数值按钮，直接平铺告警与原因", async () => {
+    const result = executeQueryTableData(
+      {
+        id: "sum-text-col",
+        tool: "query_table",
+        arguments: {
+          mode: "aggregate",
+          metrics: [{ operation: "sum", field: "会员", outputName: "B列总金额" }]
+        }
+      },
+      [{ name: "会员表", values: [["会员"], ["带空格会员"], ["前导零会员"], ["正常会员"]] }]
+    );
+    expect(result.rows).toEqual([[null]]);
+    expect(result.warnings).toEqual([
+      "字段「会员」在所选范围内没有可计算的数值（共扫描 3 行，有效数值 0 个）。"
+    ]);
+    const nullScalarPointer = pointer({
+      title: "B列总金额",
+      headers: ["B列总金额"],
+      rowCount: 1,
+      columnCount: 1,
+      sourceSheets: ["会员表"]
+    });
+    const ui = render(
+      <LocalResultCard
+        card={nullScalarPointer}
+        load={async () => payload(result)}
+      />
+    );
+    await waitFor(() =>
+      expect(ui.container.querySelector('.local-result-card[data-display-mode="empty"]')).not.toBeNull()
+    );
+    expect(ui.queryByRole("table")).toBeNull();
+    expect(ui.queryByRole("button", { name: /复制/ })).toBeNull();
+    expect(ui.getByText(/字段「会员」在所选范围内没有可计算的数值/)).toBeTruthy();
+  });
 });

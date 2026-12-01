@@ -12,6 +12,7 @@ import copy
 import json
 import logging
 import os
+import subprocess
 import sys
 import uuid
 from pathlib import Path
@@ -62,6 +63,44 @@ from .result_submission import (
 logger = logging.getLogger(__name__)
 
 
+class _WindowsHiddenSubprocessAnyio:
+    """Proxy SubprocessCLITransport's anyio module so Windows spawns never create console windows."""
+
+    _eb_windows_no_window = True
+
+    def __init__(self, target: Any) -> None:
+        self._target = target
+
+    def __getattr__(self, name: str) -> Any:
+        return getattr(self._target, name)
+
+    async def open_process(self, command: Any, *args: Any, **kwargs: Any) -> Any:
+        flags = int(kwargs.get("creationflags", 0) or 0) | getattr(subprocess, "CREATE_NO_WINDOW", 0)
+        kwargs["creationflags"] = flags
+        if kwargs.get("stderr") is None:
+            kwargs["stderr"] = subprocess.DEVNULL
+        return await self._target.open_process(command, *args, **kwargs)
+
+    async def run_process(self, command: Any, *args: Any, **kwargs: Any) -> Any:
+        flags = int(kwargs.get("creationflags", 0) or 0) | getattr(subprocess, "CREATE_NO_WINDOW", 0)
+        kwargs["creationflags"] = flags
+        return await self._target.run_process(command, *args, **kwargs)
+
+
+def ensure_windows_hidden_sdk_subprocesses() -> bool:
+    """Ensure both _check_claude_version and connect spawn claude.exe without a console window on Windows."""
+    if sys.platform != "win32":
+        return False
+    from claude_agent_sdk._internal.transport import subprocess_cli
+
+    current = getattr(subprocess_cli, "anyio", None)
+    if current is None or not hasattr(current, "open_process"):
+        raise ModelNotAvailableError("Claude Agent SDK 子进程传输层不兼容当前无窗启动保护。")
+    if not getattr(current, "_eb_windows_no_window", False):
+        subprocess_cli.anyio = _WindowsHiddenSubprocessAnyio(current)
+    return True
+
+
 def _sdk() -> Any:
     try:
         import claude_agent_sdk
@@ -71,6 +110,7 @@ def _sdk() -> Any:
             "python -m pip install --only-binary=claude-agent-sdk "
             "-r server/requirements-claude-sdk.txt。"
         ) from error
+    ensure_windows_hidden_sdk_subprocesses()
     return claude_agent_sdk
 
 
@@ -169,6 +209,7 @@ def _resume_projection(resume_context: dict[str, Any] | None) -> dict[str, Any] 
 def _options(
     sdk: Any, connection: ModelConnection, system_prompt: str,
     *, max_turns: int, server: Any | None = None, allowed: list[str] | None = None,
+    include_partial_messages: bool = False,
 ) -> Any:
     state_dir = _state_dir()
     sdk_env = {
@@ -177,6 +218,7 @@ def _options(
         "ANTHROPIC_BASE_URL": connection.base_url,
         "CLAUDE_CONFIG_DIR": str(state_dir),
         "CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC": "1",
+        "CLAUDE_AGENT_SDK_SKIP_VERSION_CHECK": "1",
     }
     if connection.base_url == DEEPSEEK_ANTHROPIC_URL:
         # Claude Code can make internal model-class requests; keep those on the
@@ -189,6 +231,7 @@ def _options(
             "ANTHROPIC_DEFAULT_HAIKU_MODEL": connection.model,
             "CLAUDE_CODE_SUBAGENT_MODEL": connection.model,
         })
+    extra_opts = {"include_partial_messages": True} if include_partial_messages else {}
     return sdk.ClaudeAgentOptions(
         model=connection.model,
         system_prompt=with_runtime_model_identity(system_prompt, connection),
@@ -204,6 +247,7 @@ def _options(
         max_budget_usd=capability_float("agent", "claudeSdkMaxBudgetUsd"),
         env=sdk_env,
         extra_args={"no-session-persistence": None},
+        **extra_opts,
     )
 
 
@@ -266,10 +310,50 @@ async def _result(
     sdk: Any, prompt: Any, options: Any, timeout: float, *, stop_event: Any | None = None,
     stop_error: Callable[[], Exception] | None = None,
     connection: ModelConnection | None = None,
+    thinking_emitter: Any | None = None,
+    terminal_event: asyncio.Event | None = None,
 ) -> str:
+    is_real_sdk = getattr(sdk, "__name__", None) == "claude_agent_sdk"
+    if (
+        connection is not None
+        and is_real_sdk
+        and isinstance(prompt, str)
+        and options is not None
+        and getattr(options, "max_turns", None) == 1
+        and not getattr(options, "mcp_servers", None)
+        and not getattr(options, "allowed_tools", None)
+    ):
+        from .llm.fast_routing import direct_single_turn_text
+
+        sys_prompt = str(getattr(options, "system_prompt", "") or "")
+        is_message_route = "本轮内部任务：先理解消息" in sys_prompt
+        max_tokens = capability_int(
+            "fastRouting",
+            "messageMaxOutputTokens" if is_message_route else "intentMaxOutputTokens",
+        )
+        return await direct_single_turn_text(
+            prompt=prompt,
+            system_prompt=sys_prompt,
+            connection=connection,
+            timeout=timeout,
+            max_tokens=max_tokens,
+        )
     if connection is not None and connection.adapter == "openai_compatible":
         from .openai_sdk_transport import openai_sdk_transport
-        async with openai_sdk_transport(connection) as transport:
+        async with openai_sdk_transport(
+            connection,
+            on_stream_delta=(
+                (lambda text, kind: thinking_emitter.push(text, kind=kind))
+                if thinking_emitter is not None
+                else None
+            ),
+            on_turn_start=(
+                thinking_emitter.reset_turn_text_guard
+                if thinking_emitter is not None
+                else None
+            ),
+            terminal_event=terminal_event,
+        ) as transport:
             local_options = copy.copy(options)
             # Bind all internal model-class requests to the user's chosen ID.
             # Only the temporary bridge credential reaches the SDK subprocess.
@@ -289,7 +373,11 @@ async def _result(
                 "no_proxy": ",".join(filter(None, [os.getenv("NO_PROXY", os.getenv("no_proxy", "")), "127.0.0.1", "localhost"])),
             }
             try:
-                return await _result(sdk, prompt, local_options, timeout, stop_event=stop_event, stop_error=stop_error)
+                return await _result(
+                    sdk, prompt, local_options, timeout,
+                    stop_event=stop_event, stop_error=stop_error,
+                    terminal_event=terminal_event,
+                )
             except LLMError:
                 if transport.error is not None:
                     raise transport.error from None
@@ -321,11 +409,41 @@ async def _result(
                     break
                 if isinstance(item, sdk.ResultMessage):
                     final = item
+                    if terminal_event is not None and terminal_event.is_set():
+                        break
+                elif (
+                    is_real_sdk
+                    and connection is not None
+                    and terminal_event is not None
+                    and terminal_event.is_set()
+                    and not isinstance(item, (getattr(sdk, "AssistantMessage", ()), getattr(sdk, "StreamEvent", ())))
+                ):
+                    # 原生 Anthropic 通道在终结工具返回 UserMessage(tool_result) 后即刻收口，
+                    # 避免等待上游模型再跑一轮无意义的确认回复。
+                    break
+                elif thinking_emitter is not None and isinstance(item, getattr(sdk, "StreamEvent", ())):
+                    ev = getattr(item, "event", None)
+                    if isinstance(ev, dict):
+                        ev_type = ev.get("type")
+                        if ev_type == "message_start":
+                            thinking_emitter.reset_turn_text_guard()
+                        elif ev_type == "content_block_delta":
+                            delta_payload = ev.get("delta")
+                            if isinstance(delta_payload, dict):
+                                if delta_payload.get("type") == "thinking_delta" and isinstance(delta_payload.get("thinking"), str):
+                                    await thinking_emitter.push(delta_payload["thinking"], kind="thinking")
+                                elif delta_payload.get("type") == "text_delta" and isinstance(delta_payload.get("text"), str):
+                                    await thinking_emitter.push(delta_payload["text"], kind="text")
                 elif isinstance(item, getattr(sdk, "AssistantMessage", ())):
                     # Keep the last attempt only; a successful retry supersedes
                     # an earlier provider error. Never inspect normal prose.
                     assistant_error = getattr(item, "error", None)
                     assistant_stop_reason = getattr(item, "stop_reason", None)
+                    if thinking_emitter is not None and not thinking_emitter.emitted:
+                        for block in getattr(item, "content", None) or []:
+                            block_thinking = getattr(block, "thinking", None)
+                            if isinstance(block_thinking, str) and block_thinking.strip():
+                                await thinking_emitter.push(block_thinking, kind="thinking")
     except TimeoutError as error:
         raise LLMTimeoutError("Claude Agent SDK 处理超时。") from error
     except sdk.CLINotFoundError as error:
@@ -349,6 +467,10 @@ async def _result(
         await _close_stream(stream)
     if stopped or (stop_event is not None and stop_event.is_set()):
         raise stop_error() if stop_error is not None else SourceChangedDuringPlanning()
+    if terminal_event is not None and terminal_event.is_set() and assistant_error not in {"billing_error", "rate_limit"}:
+        if final is not None and (final.is_error or final.subtype != "success" or assistant_error):
+            raise _sdk_failure(final, assistant_error)
+        return (final.result or "") if final is not None else ""
     if final is None:
         if assistant_error in {"billing_error", "rate_limit"}:
             raise _sdk_failure(None, assistant_error)
@@ -414,6 +536,20 @@ async def check_sdk_message_understanding(
     raise LLMResponseError("未能理解这条消息；尚未读取工作表结构，请重试。")
 
 
+def _compact_validation_reason(error: Exception) -> str:
+    from pydantic import ValidationError
+
+    if isinstance(error, ValidationError):
+        parts = []
+        for item in error.errors()[:3]:
+            loc = ".".join(str(p) for p in item.get("loc", ()))
+            msg = str(item.get("msg") or "格式不符")
+            parts.append(f"{loc}: {msg}" if loc else msg)
+        if parts:
+            return "；".join(parts)[:240]
+    return str(error).strip()[:200] or "字段格式不符"
+
+
 async def check_sdk_intent(
     request: IntentCheckRequest, connection: ModelConnection
 ) -> IntentCheckResponse:
@@ -475,9 +611,10 @@ async def check_sdk_intent(
             if read_only and parsed.kind == "proceed":
                 raise ValueError("只读查询不能进入写入规划")
             return parsed
-        except (ValueError, TypeError, KeyError):
+        except (ValueError, TypeError, KeyError) as error:
             if attempt == 0:
-                prompt += "\n上次输出未通过结构校验；只返回符合格式的 JSON。"
+                reason = _compact_validation_reason(error)
+                prompt += f"\n上次输出未通过结构校验（{reason}）；请修正对应字段，只返回符合格式的 JSON。"
     if read_only:
         return _read_only_routing_fallback(request)
     raise LLMResponseError("Claude Agent SDK 未能生成有效的意图判断。")
@@ -565,6 +702,7 @@ async def run_sdk_plan(
     # 来源变化是本次规划的终态：一经生产守卫确认，本轮的**全部**工具都必须停下。
     # 用一个 Event 而不是布尔：`_result` 的流式循环要在拿到下一条消息时立刻看到它。
     source_stop = asyncio.Event()
+    terminal_done = asyncio.Event()
     source_stop_reason: dict[str, str] = {}
 
     def _note_step(name: str, payload: dict[str, Any] | None = None) -> None:
@@ -612,6 +750,30 @@ async def run_sdk_plan(
         # （模式/scope/表名/区域/表头口径，见 `BridgeQueryBindings`）：它不含值，
         # 却是排查"查错了表"唯一能拿到的证据。
         if on_event is not None:
+            bindings = query_bindings_of(arguments)
+            sheets = bindings.get("sheets") or []
+            bound_range = bindings.get("range") or None
+            bound_mode = bindings.get("mode") or None
+            target = (
+                {
+                    **({"sheet": "、".join(sheets[:3])} if sheets else {}),
+                    **({"range": bound_range} if bound_range else {}),
+                }
+                if (sheets or bound_range)
+                else None
+            )
+            facts = []
+            if bound_mode:
+                facts.append({"label": "模式", "value": str(bound_mode), "style": "code"})
+            if len(sheets) > 3:
+                facts.append({"label": "涉及表数", "value": f"{len(sheets)} 张表"})
+            summary = (
+                "正在为隔离 Python 分析准备受控数据"
+                if tool == "prepare_python_data"
+                else "正在按已授权范围执行聚合汇总查询"
+                if bound_mode == "aggregate"
+                else "正在按已授权范围读取目标区域数据"
+            )
             await on_event({
                 "phase": "planning",
                 # **每次调用一个身份**：同一个工具连续调两次是两个步骤，不是一步。
@@ -620,12 +782,15 @@ async def run_sdk_plan(
                 # 重放同一次调用时 operation_id 不变，因此仍然只更新、不新增。
                 "stepId": bridge_step_id(tool, operation_id),
                 "status": "started",
-                "title": "正在本机执行数据查询",
+                "title": "正在准备沙箱分析数据" if tool == "prepare_python_data" else "正在本机执行数据查询",
+                "summary": summary,
                 "toolName": tool,
+                **({"target": target} if target else {}),
+                **({"facts": facts} if facts else {}),
                 "bridgeTool": {
                     "operationId": operation_id,
                     "tool": tool,
-                    "bindings": query_bindings_of(arguments),
+                    "bindings": bindings,
                 },
             })
 
@@ -710,6 +875,7 @@ async def run_sdk_plan(
                 else SourceChangedDuringPlanning())
 
     async def _emit_submitted(tool_name: str) -> None:
+        terminal_done.set()
         if on_event is not None:
             await on_event({
                 "phase": "planning", "stepId": "planning.submit", "status": "completed",
@@ -770,11 +936,39 @@ async def run_sdk_plan(
                             tool_name, {"status": "error", "errorCode": "invalid_arguments"},
                         )}], "is_error": True}
                     try:
-                        normalized = QueryTableArguments.model_validate(args).model_dump(mode="json")
+                        from .intent import _WHOLE_COL_RANGE_RE
+                        from .models import parse_query_range_rect
+
+                        candidate_args = dict(args) if isinstance(args, dict) else args
+                        if isinstance(candidate_args, dict) and isinstance(candidate_args.get("range"), str):
+                            raw_r = candidate_args["range"].strip()
+                            if not raw_r:
+                                candidate_args["range"] = None
+                            else:
+                                m_col = _WHOLE_COL_RANGE_RE.match(raw_r)
+                                if m_col and not _WHOLE_COL_RANGE_RE.search(request.prompt or ""):
+                                    raw_s = (m_col.group("sheet") or "").strip()
+                                    s_name = raw_s[1:-1].replace("''", "'") if raw_s.startswith("'") and raw_s.endswith("'") else raw_s
+                                    ws_meta = None
+                                    if s_name:
+                                        ws_meta = next((w for w in request.workbook.worksheets if w.name == s_name), None)
+                                    elif isinstance(candidate_args.get("sheets"), list) and len(candidate_args["sheets"]) == 1:
+                                        ws_meta = next((w for w in request.workbook.worksheets if w.name == candidate_args["sheets"][0]), None)
+                                    elif len(request.workbook.worksheets) == 1:
+                                        ws_meta = request.workbook.worksheets[0]
+                                    if ws_meta and ws_meta.usedRange:
+                                        try:
+                                            u_rect = parse_query_range_rect(ws_meta.usedRange)
+                                            bounded = f"{m_col.group('c1').upper()}{u_rect.start_row}:{m_col.group('c2').upper()}{u_rect.end_row}"
+                                            candidate_args["range"] = f"{raw_s}!{bounded}" if raw_s else bounded
+                                        except ValueError:
+                                            pass
+                        normalized = QueryTableArguments.model_validate(candidate_args).model_dump(mode="json")
                     except (ValueError, TypeError):
                         receipt = {"status": "error", "errorCode": "invalid_arguments"}
                         return {
                             "content": [{"type": "text", "text": _non_terminal_tool_content(tool_name, receipt)}],
+                            "is_error": True,
                         }
                     unsupported_query_message = None
                     receipt = await session.request(tool_name, normalized)
@@ -939,11 +1133,39 @@ async def run_sdk_plan(
             "planningReadPolicy": "none",
             **({"resumeContext": resume_projection} if resume_projection else {}),
         }, ensure_ascii=False)
+        from .thinking_stream import ThinkingStreamEmitter
+
+        sheet_names = [sheet.name for sheet in request.workbook.worksheets if sheet.name]
+        sheet_preview = "、".join(sheet_names[:4]) + (f" 等 {len(sheet_names)} 张表" if len(sheet_names) > 4 else "")
+        planning_facts = []
+        if sheet_preview:
+            planning_facts.append({"label": "授权表", "value": sheet_preview[:500]})
+        if request.planningGoal:
+            planning_facts.append({
+                "label": "目标模式",
+                "value": "只读查询分析" if request.planningGoal == "read_only" else "生成白名单方案",
+            })
         if on_event:
             await on_event({
-                "phase": "planning", "stepId": "planning.model", "status": "started",
+                "phase": "planning",
+                "stepId": "planning.model",
+                "status": "started",
                 "title": "正在生成操作方案",
+                "summary": f"正在结合已授权表结构（{sheet_preview or '当前范围'}）推导分析与工具调用步骤",
+                **({"facts": planning_facts} if planning_facts else {}),
+                "trace": {
+                    "kind": "understanding",
+                    "summary": f"已锁定 {len(request.workbook.worksheets)} 张已授权工作表结构，按表头元数据推理下一步动作",
+                    **({"basis": sheet_preview[:1000]} if sheet_preview else {}),
+                },
             })
+        thinking_emitter = ThinkingStreamEmitter(
+            stream_id=f"think_{task_id}",
+            step_id="planning.model",
+            title="正在生成操作方案",
+            on_event=on_event,
+            active_gate=lambda: terminal is None and not source_stop.is_set(),
+        )
         options = _options(
             sdk, connection,
             AGENT_SYSTEM_PROMPT + TASK_CONTEXT_PROMPT + AGENT_DECISION_PROMPT
@@ -961,12 +1183,16 @@ async def run_sdk_plan(
             "这类区域**首行也是数据**，不得以「第一行是表头」为由把它排除。"
             "用户点名只读区域（如 来源!A1:B5）时用 arguments.range 传同一个区域："
             "**区域外的单元格不参与计算**，不要用整表结果冒充；那张表必须已授权。"
+            "arguments.range 必须同时带列字母与起止行号（如 B1:B10），禁止传 B:B、1:5 等整列或整行写法；对整表某列统计可省略 range 或结合 usedRange 写明起止行号。"
+            "若点名的 range 未包含表头所在首行（如从第 2 行或更下方开始的纯数据子区域），"
+            "裁剪后的子区域不含表头，应传 hasHeaders=false 并用「列1、列2……」引用子区域列，不要为此追问表头口径。"
             "**每次调用都要绑定本次要查的表**：已授权/已勾选只是允许访问的上限，"
             "不是本次查询范围。用户说了「来源表」就只查来源表（range 带表名，或 "
             "sheets:[\"来源\"]）；可查范围有多张表却没绑定时工具会报错并列出可选表名，"
             "不会替你退成「全部查一遍」。真要跨表就把表名在 sheets 里列全。"
             "真实表头恰好叫「列1/列2」时传 hasHeaders=true（显式声明优先于按列名推断）。"
             "回执里没有数据值时，不要声称你比较过数值或识别出异常。"
+            "但若 query_table 回执的 structure.allNull 为 true，说明目标列/区域中没有任何可参与数值计算的单元格（全为非数值文本或空白）！此时严禁把该空结果直接通过 submit_local_result 当作正常结果静默收尾：应核对表头结构判断用户是否选错了列或工作表；若问题前提不成立（如对文本列求总金额），优先调用 mcp__excel_bro__submit_clarification 提出质疑并给出修正选项，或调用 mcp__excel_bro__submit_answer 明确说明该列实际字段及无数值可算的原因。"
             "同一任务内可以多次调用工具，可按回执中的固定错误码修正参数后重试。"
             "用户明确指定字面常量时：单区域用 plan_range_edit；多条独立写入用 plan_literal_edits，"
             "按用户顺序一次提交全部 edits，保留独立动作；不要用 submit_plan 或原始JSON替代可信常量工具。"
@@ -987,16 +1213,22 @@ async def run_sdk_plan(
             "将每个缺少的信息放进 fields 供用户分别填写；不要用 submit_answer 追问。",
             max_turns=capability_int("agent", "maxTurns"),
             server=server, allowed=allowed,
+            include_partial_messages=bool(on_event and connection.adapter != "openai_compatible"),
         )
         # 模型开跑前先落一次 before_model：这是"已经接住任务、尚未产生任何
         # 可信进展"的最小现场。中断在这里也能如实告诉用户"没做完，可继续"。
         await _save_checkpoint("before_model")
         try:
-            content = await _result(
-                sdk, _image_prompt(prompt, request.images) if request.images else prompt, options,
-                capability_float("taskRecovery", "planningHardWallTimeSeconds"),
-                stop_event=source_stop, stop_error=_planning_stop_error, connection=connection,
-            )
+            try:
+                content = await _result(
+                    sdk, _image_prompt(prompt, request.images) if request.images else prompt, options,
+                    capability_float("taskRecovery", "planningHardWallTimeSeconds"),
+                    stop_event=source_stop, stop_error=_planning_stop_error, connection=connection,
+                    thinking_emitter=thinking_emitter if on_event is not None else None,
+                    terminal_event=terminal_done,
+                )
+            finally:
+                await thinking_emitter.finish()
         except PlanningIdentityUnavailable:
             if on_event is not None:
                 await on_event({

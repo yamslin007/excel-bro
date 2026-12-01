@@ -1,18 +1,15 @@
 import {afterEach,beforeEach,expect,it,vi} from 'vitest';
-import {webcrypto} from 'node:crypto';
 import {saveReviewBeforeFirstWrite,loadReviewBefore,saveReviewBefore} from './reviewBeforeStore';
+import {installReviewBeforeTestDb} from './reviewBeforeTestDb';
 import {loadVerifiedExcelBeforeResult} from '../excelNativeComparison';
 import {ResultReview} from '@excel-bro/core/resultReview';
 const identity='url:e:/review-new.xlsx';
 let records:Map<string,unknown>;
 const before=()=>({id:'stable-original',name:'Target',address:'A1:B2',values:[['context',0],[null,10]],formulas:[['context',0],[null,10]],numberFormat:[['@','0'],['General','0.00']],properties:[[{},{}],[{},{}]],rowHeights:[21,29],columnWidths:[80,100],formulaCells:[],startRow:1,startColumn:1});
 beforeEach(()=>{
- records=new Map();vi.stubGlobal('crypto',webcrypto);
+ records=installReviewBeforeTestDb();
  vi.stubGlobal('Office',{context:{document:{url:'E:/review-new.xlsx'}}});
  vi.stubGlobal('Excel',{run:async(fn:any)=>fn({sync:async()=>{},workbook:{worksheets:{getItemOrNullObject:()=>({id:'stable-original',name:'Target',isNullObject:false,load(){}})}}})});
- vi.stubGlobal('indexedDB',{open(){const req:any={};setTimeout(()=>{req.result={close(){},transaction(){const tx:any={};tx.objectStore=()=>{
-   const action=(kind:string,value:any,k:string)=>{const r:any={};setTimeout(()=>{if(kind==='add'&&records.has(k)){tx.onabort?.();return;}if(kind==='add'||kind==='put')records.set(k,structuredClone(value));r.result=kind==='get'?structuredClone(records.get(k)):k;tx.oncomplete?.();},0);return r;};
-   return {get:(k:string)=>action('get',null,k),add:(v:any,k:string)=>action('add',v,k),put:(v:any,k:string)=>action('put',v,k)};};return tx;}};req.onsuccess?.();},0);return req;}});
 });
 afterEach(()=>vi.unstubAllGlobals());
 it('commits the real full before-image before a simulated write; reload reads original context and format',async()=>{

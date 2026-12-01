@@ -6,6 +6,7 @@ workbook. No window close messages, application creation or arbitrary execution.
 from __future__ import annotations
 
 import hashlib
+import logging
 import ntpath
 import re
 import zipfile
@@ -29,12 +30,64 @@ from .models import (
     ExcelReviewPaneMeasurement,
 )
 
+logger = logging.getLogger('uvicorn.error.excel_review_strip')
+
 
 class WindowLayoutError(Exception):
-    def __init__(self, code: str):
+    def __init__(self, code: str, detail: dict | None = None):
         self.code = code
+        # 本地留痕用的结构化细节（阶段、错误类型、HRESULT、窗口矩形）。
+        # 只落本机日志，绝不进 HTTP 响应或界面文案：里面可以有句柄与坐标。
+        self.detail = dict(detail or {})
         # Never expose COM exceptions, titles or full paths.
         super().__init__("无法安全完成本次窗口排列；原表未因此写入，请手动并排查看。")
+
+
+# 组件（ExcelBro.ReviewStrip）自己会抛这几个原因，且前端 `safeStripCodes` 已认识；
+# 其余码一律折成 STRIP_COMPONENT_UNAVAILABLE，不让未知码冒充已知结论。
+# `STRIP_PAIR_NOT_LEFT_RIGHT` / `STRIP_FRAME_UNAVAILABLE` 来自 `ReviewStrip.cs` 的
+# `VerifyPair`：前者是两窗（DWM 物理可见边缘）没有真正左右并排，后者是读不到可见边框。
+# `STRIP_OWNER_CHANGED` 同族：两个窗口不是同一进程/同一对簿、或根本不是两个窗口。
+# 这些都是「窗口摆放与身份」的结论，不是「组件没装好」，折成 COMPONENT_UNAVAILABLE
+# 会把人引到重装加载项上去 —— 2026-11-25 实机失败就是这么被藏住的。
+# `STRIP_INVALID_REQUEST` 仍折：前端没有它的文案，出现了就是请求构造本身要改。
+# `STRIP_BUTTON_CLIPPED` 要透出来：原因是「原表窗口里停靠着聊天窗格，条放不下退出
+# 按钮」，前端据此先收起窗格再挂一次（见 `compactReviewPane.ts`）——折了就没法做这个
+# 恢复。
+_COMPONENT_CODES = frozenset({
+    'STRIP_BUSY', 'STRIP_SESSION_MISMATCH', 'STRIP_FACTORY_UNAVAILABLE',
+    'STRIP_PAIR_NOT_LEFT_RIGHT', 'STRIP_FRAME_UNAVAILABLE', 'STRIP_OWNER_CHANGED',
+    'STRIP_BUTTON_CLIPPED',
+})
+# 旧组件缺少成员时的 COM 码：属性访问本身就会抛，且抛在 `_call_component` 之外。
+_UNKNOWN_MEMBER_HRESULTS = frozenset({-2147352570, -2147352573})  # DISP_E_UNKNOWNNAME / MEMBERNOTFOUND
+# 每个成员是从哪个组件版本开始有的 —— 报错里要能说出「升到哪一版」。
+_COMPONENT_MEMBER_VERSION = {'ConfigureSheets': '1.0.0.4'}
+
+
+def _review_strip_member(component, name: str):
+    """取组件成员；旧组件没有这个成员时给一句能照做的报错。
+
+    不拦这一步，缺成员会以 AttributeError/COM 错误冒到 API 层变成 HTTP 500，
+    面板上只会写「无法与本机对比栏服务完成通信」，与真因（组件版本旧）无关。
+    """
+    outdated = WindowLayoutError('STRIP_COMPONENT_OUTDATED', {
+        'stage': 'member', 'member': name,
+        'required': _COMPONENT_MEMBER_VERSION.get(name, 'unknown')})
+    try:
+        member = getattr(component, name)
+    except Exception as exc:
+        if isinstance(exc, AttributeError) or getattr(exc, 'hresult', None) in _UNKNOWN_MEMBER_HRESULTS:
+            raise outdated from exc
+        raise
+    if not callable(member):
+        raise outdated
+    return member
+
+# 冷连接时 OnConnection 与工厂初始化都在宿主 UI 线程上跑，置 Connect=True 会先返回。
+# 这两段是「等它跑完」的上界，超时仍按原判据报错，不当成成功。
+_COMPONENT_OBJECT_SECONDS = 1.5
+_COMPONENT_FACTORY_SECONDS = 1.0
 
 
 def path_hash(path: str) -> str:
@@ -62,6 +115,36 @@ class WindowInfo:
 class CopyCloseReceipt:
     accepted: bool
     recovery_path: str | None = None
+
+
+def same_window_owner(info: "WindowInfo | None", expected: "WindowInfo | None") -> bool:
+    """租约身份 = **工作簿**，不是当前标签页。
+
+    `ExcelReviewStrip.command` 早就写明「Tabs may differ after entering comparison.
+    Window ownership does not.」，组件自己的 `VerifyPair. Identity()` 也只取
+    `FullName + Name`。所以进入对比之后原表的活动标签页变了**不算换主** ——
+    只有窗口句柄、工作簿身份、路径有无、副本登记号变了才算。
+
+    进入对比（`select_copy_sheet`）本身会激活两侧的工作表，判据若比到标签页，
+    第一次状态轮询就会把整条会话判死：实机表现是「条刚挂上就断，面板被拉回来」。
+    """
+    return bool(info and expected and info.key == expected.key
+                and info.workbook_hash == expected.workbook_hash
+                and info.unsaved == expected.unsaved
+                and info.review_copy_id == expected.review_copy_id)
+
+
+def window_facts(info: "WindowInfo | None", expected: "WindowInfo | None" = None) -> dict:
+    """本地留痕用：只说「哪个字段对不上」，不写标题、不写完整路径。"""
+    if info is None:
+        return {"described": False}
+    facts = {"described": True, "hwnd": info.key.hwnd, "pid": info.key.pid, "unsaved": info.unsaved}
+    if expected is not None:
+        facts["hwnd_changed"] = info.key != expected.key
+        facts["workbook_changed"] = info.workbook_hash != expected.workbook_hash
+        facts["sheet_changed"] = info.sheet_hash != expected.sheet_hash
+        facts["review_copy_changed"] = info.review_copy_id != expected.review_copy_id
+    return facts
 
 
 @dataclass
@@ -119,7 +202,7 @@ class ExcelWindowLayout:
         # Existing pending reviews remain addressable with their old visible nonce.
         return info.sheet_name == request.copySheetName
 
-    def saved_review_format(self, request: ExcelSavedReviewFormatRequest):
+    def saved_review_format(self, request: ExcelSavedReviewFormatRequest, *, live=False):
         with self._lock:
             with format_stage('native-initialize'):
                 native = self._native()
@@ -128,7 +211,8 @@ class ExcelWindowLayout:
                              and self._original_workbook(info, request)]
                 if len(originals) != 1:
                     raise WindowLayoutError('FORMAT_WORKBOOK_AMBIGUOUS')
-            result = native.saved_review_format(originals[0], request)
+            result = (native.saved_review_format(originals[0], request, live=True) if live
+                      else native.saved_review_format(originals[0], request))
             with format_stage('owner-recheck'):
                 if native.describe(originals[0].key) != originals[0]:
                     raise WindowLayoutError('FORMAT_WORKBOOK_CHANGED')
@@ -195,7 +279,7 @@ class ExcelWindowLayout:
             return {"status": "suspended", "copyRetained": True}
 
     def select_copy_sheet(self, request: ExcelReviewLayoutPrepareRequest):
-        """Select a named snapshot tab in an owned workbook; never move windows or write cells."""
+        """Align an owned comparison pair. A visible fallback pane may use one bounded reflow."""
         with self._lock:
             with layout_stage('native-initialize'):
                 native = self._native()
@@ -221,7 +305,17 @@ class ExcelWindowLayout:
                 with layout_stage('viewport-binding'):
                     if not hasattr(native, 'align_pair_viewport'):
                         raise WindowLayoutError("LAYOUT_VIEWPORT_UNAVAILABLE")
-                    receipt = native.align_pair_viewport(original, selected, request.viewport)
+                    try:
+                        receipt = native.align_pair_viewport(original, selected, request.viewport)
+                    except WindowLayoutError as refusal:
+                        width = request.viewport.occupiedPaneWidthCssPx
+                        if (width is None or refusal.code != 'LAYOUT_VIEWPORT_UNVERIFIED'
+                                or getattr(refusal, 'layout_stage', None) != 'viewport-readback'
+                                or not isinstance(native, WindowsExcelWindows)):
+                            raise
+                        with layout_stage('viewport-rebalance'):
+                            native.position_pair(original.key, selected.key, original, selected, occupied_pane_width=width)
+                        receipt = native.align_pair_viewport(original, selected, request.viewport)
                 with layout_stage('viewport-final-recheck'):
                     if native.describe(original.key) != original or native.describe(copy.key) != selected:
                         raise WindowLayoutError("LAYOUT_WINDOW_CHANGED")
@@ -774,8 +868,10 @@ class WindowsExcelWindows:
                 raise WindowLayoutError('LAYOUT_DOCUMENT_UNAVAILABLE') from exc
             raise
 
-    def review_strip(self, action: str, original: WindowInfo, copy: WindowInfo, session: str):
+    def review_strip(self, action: str, original: WindowInfo, copy: WindowInfo, session: str, payload=None):
         """Call one fixed UI component, only in this verified Excel process."""
+        refresh_requested = object()
+
         def child_of(key):
             children = []
             self.gui.EnumChildWindows(key.hwnd, lambda h, _: children.append(h)
@@ -786,38 +882,198 @@ class WindowsExcelWindows:
 
         self.com.CoInitialize()
         try:
-            def visit(window):
-                if self._window_metadata(window, original.key) != original:
-                    raise WindowLayoutError('STRIP_OWNER_CHANGED')
+            def visit(window, *, can_refresh):
+                facts = None
+                if self._is_excel(original.key.hwnd) == original.key:
+                    try:
+                        facts = self._window_metadata(window, original.key)
+                    except Exception:  # noqa: BLE001 - 读不到就是「没证明」，下面统一报
+                        facts = None
+                # 挂条那一刻要求严格相等（配对身份正在建立）；之后的 state/close 只认
+                # 工作簿身份 —— 进对比时两侧都换过标签页，组件自己也只比工作簿。
+                matches = facts == original if action == 'open' else same_window_owner(facts, original)
+                if not matches:
+                    raise WindowLayoutError('STRIP_OWNER_CHANGED', {
+                        'stage': 'strip-owner', 'action': action,
+                        'original': window_facts(facts, original)})
                 try:
-                    addin = window.Application.COMAddIns.Item('ExcelBro.ReviewStrip.Connect')
+                    addins = window.Application.COMAddIns
+                    addin = self._review_strip_addin(addins)
+                except Exception as exc:
+                    raise WindowLayoutError('STRIP_DISCOVERY_FAILED') from exc
+                if addin is None:
+                    if not can_refresh:
+                        raise WindowLayoutError('STRIP_ADDIN_NOT_DISCOVERED')
+                    if self.describe(copy.key) != copy:
+                        raise WindowLayoutError('STRIP_OWNER_CHANGED')
+                    logger.info('native_review_strip discovery=missing refresh=requested pid=%s', original.key.pid)
+                    try:
+                        addins.Update()
+                    except Exception as exc:
+                        # Office can invalidate the current COM proxies during Update.
+                        # Rebind the same verified pair below even if this proxy disconnected.
+                        if getattr(exc, 'hresult', None) != -2147220995:  # CO_E_OBJNOTCONNECTED
+                            raise WindowLayoutError('STRIP_DISCOVERY_REFRESH_FAILED') from exc
+                    return refresh_requested
+                if action == 'open':
+                    logger.info('native_review_strip discovery=present source=%s pid=%s',
+                                'initial' if can_refresh else 'refresh', original.key.pid)
+                try:
                     if action == 'open' and not addin.Connect:
                         addin.Connect = True
-                    component = addin.Object
-                    if int(component.ProtocolVersion) != 1:
-                        raise WindowLayoutError('STRIP_VERSION_MISMATCH')
-                    if action == 'open' and not bool(component.FactoryReady):
-                        raise WindowLayoutError('STRIP_FACTORY_UNAVAILABLE')
+                    if not addin.Connect:
+                        raise WindowLayoutError('STRIP_NOT_CONNECTED')
                 except WindowLayoutError:
                     raise
-                except Exception:
-                    raise WindowLayoutError('STRIP_NOT_INSTALLED') from None
+                except Exception as exc:
+                    raise WindowLayoutError('STRIP_CONNECTION_FAILED') from exc
+                try:
+                    # Connect 是异步的：置 True 返回时 OnConnection 可能还没跑完，
+                    # 紧跟着读 Object / FactoryReady 会读到「还没就绪」，于是把一次
+                    # 正常的冷连接误判成组件不可用。这里给两段有界的等待。
+                    step = 'object'
+                    component, reads = self._await_attribute(addin, 'Object', _COMPONENT_OBJECT_SECONDS)
+                    if component is None:
+                        raise WindowLayoutError('STRIP_COMPONENT_UNAVAILABLE',
+                                                {'stage': 'component', 'step': step, 'reads': reads,
+                                                 'pid': original.key.pid})
+                    step = 'protocol'
+                    if int(component.ProtocolVersion) != 1:
+                        raise WindowLayoutError('STRIP_VERSION_MISMATCH')
+                    step = 'factory'
+                    if action == 'open':
+                        factory, reads = self._await_attribute(
+                            component, 'FactoryReady', _COMPONENT_FACTORY_SECONDS, truthy=True)
+                        if not factory:
+                            raise WindowLayoutError('STRIP_FACTORY_UNAVAILABLE', {'reads': reads})
+                except WindowLayoutError:
+                    raise
+                except Exception as exc:
+                    logger.warning('native_review_strip component step=%s error=%s hresult=%s',
+                                   step, type(exc).__name__, getattr(exc, 'hresult', None))
+                    raise WindowLayoutError('STRIP_COMPONENT_UNAVAILABLE', {
+                        'stage': 'component', 'step': step, 'error': type(exc).__name__,
+                        'hresult': str(getattr(exc, 'hresult', None)), 'pid': original.key.pid}) from exc
+                if action == 'open':
+                    logger.info('native_review_strip component=ready pid=%s', original.key.pid)
                 if action == 'close':
-                    component.CloseComparison(session)
+                    self._call_component(component.CloseComparison, session)
                     return 'closed'
                 if action == 'state':
-                    return str(component.ReadState(session))
+                    return str(self._call_component(component.ReadState, session))
+                if action == 'configure':
+                    # payload = (表清单包, 选中索引)。清单只在挂条与回执时下发，
+                    # 组件自己校验「清单不许换、只接受刚点的那张」。
+                    # `ConfigureSheets` 是 1.0.0.4 才有的成员：旧组件上**属性访问本身**
+                    # 就抛，而且抛在 `_call_component` 之外 —— 不拦住就会被当成
+                    # HTTP 500「无法与本机对比栏服务完成通信」，用户看到的话与真因无关。
+                    method = _review_strip_member(component, 'ConfigureSheets')
+                    packet, selected = payload
+                    return str(self._call_component(method, session, packet, selected))
                 if action != 'open' or self.describe(copy.key) != copy:
                     raise WindowLayoutError('STRIP_OWNER_CHANGED')
                 def open_pair(before):
-                    if self._window_metadata(before, copy.key) != copy:
+                    if (self._is_excel(copy.key.hwnd) != copy.key or self._window_metadata(before, copy.key) != copy
+                            or self._is_excel(original.key.hwnd) != original.key
+                            or self._window_metadata(window, original.key) != original):
                         raise WindowLayoutError('STRIP_OWNER_CHANGED')
-                    return str(component.OpenComparison(before, window, session,
-                        capability_int('nativeReviewStrip', 'heightPoints'), capability_int('nativeReviewStrip', 'leaseSeconds')))
+                    # 组件的 VerifyPair 用 DWM 物理可见边缘判左右，服务端这里读同一
+                    # 两个矩形：失败时把它落进本地日志，才能区分「真没并排」与
+                    # 「并排了但组件认定不成立」。
+                    rects = {}
+                    for side, key in (('copy', copy.key), ('original', original.key)):
+                        try:
+                            rects[side] = self._visible_rect(key.hwnd)
+                        except Exception:
+                            rects[side] = None
+                    try:
+                        return str(self._call_component(component.OpenComparison, before, window, session,
+                            capability_int('nativeReviewStrip', 'heightPoints'), capability_int('nativeReviewStrip', 'leaseSeconds')))
+                    except WindowLayoutError as error:
+                        error.detail = {**error.detail, 'rects': rects}
+                        raise
                 return self._layout_document_window(child_of(copy.key), open_pair)
-            return self._layout_document_window(child_of(original.key), visit)
+            result = self._layout_document_window(child_of(original.key),
+                                                  lambda window: visit(window, can_refresh=action == 'open'))
+            if result is not refresh_requested:
+                return result
+            if self.describe(original.key) != original or self.describe(copy.key) != copy:
+                raise WindowLayoutError('STRIP_OWNER_CHANGED')
+            return self._layout_document_window(child_of(original.key), lambda window: visit(window, can_refresh=False))
         finally:
             self.com.CoUninitialize()
+
+    @staticmethod
+    def _component_code(exc) -> str | None:
+        """把组件自己抛的 `STRIP_*` 原因从 COM 异常里取回来。
+
+        COM 异常文本里混着 HRESULT 与描述，组件用 `InvalidOperationException("STRIP_BUSY")`
+        这类消息表达「忙 / 会话不符 / 工厂未就绪」。以前整段被折成
+        `STRIP_COMPONENT_UNAVAILABLE`，界面上只剩一句「未能载入」，排查时既分不出
+        是忙、是版本、还是工厂没就绪。
+        """
+        parts = []
+        args = getattr(exc, 'args', ())
+        if len(args) > 2 and isinstance(args[2], tuple):
+            parts.extend(str(part) for part in args[2] if part)
+        parts.append(str(exc))
+        match = re.search(r'STRIP_[A-Z_]+', ' '.join(parts))
+        return match.group(0) if match else None
+
+    @staticmethod
+    def _await_attribute(target, name: str, timeout: float, *, truthy: bool = False):
+        """有界等待某个属性就绪；超时返回当时读到的值与读次数，由调用方按原判据报错。"""
+        deadline = time.monotonic() + timeout
+        reads = 0
+        last_error = None
+        while True:
+            reads += 1
+            try:
+                value = getattr(target, name)
+            except Exception as exc:
+                value, last_error = None, exc
+            try:
+                ready = bool(value) if truthy else value is not None
+            except Exception:
+                ready = False
+            if ready:
+                return value, reads
+            if time.monotonic() >= deadline:
+                logger.warning('native_review_strip await name=%s reads=%s error=%s value=%r',
+                               name, reads,
+                               type(last_error).__name__ if last_error is not None else None, value)
+                return value, reads
+            time.sleep(0.05)
+
+    def _call_component(self, method, *args):
+        """组件调用统一出口：只放行前端已认识的码，其余仍算组件不可用。"""
+        try:
+            return method(*args)
+        except Exception as exc:
+            code = self._component_code(exc)
+            logger.warning('native_review_strip component-call code=%s error=%s hresult=%s',
+                           code, type(exc).__name__, getattr(exc, 'hresult', None))
+            raise WindowLayoutError(
+                code if code in _COMPONENT_CODES else 'STRIP_COMPONENT_UNAVAILABLE',
+                {'stage': 'call', 'code': code, 'error': type(exc).__name__,
+                 'hresult': str(getattr(exc, 'hresult', None))}) from exc
+
+    @staticmethod
+    def _review_strip_addin(addins):
+        progid = 'ExcelBro.ReviewStrip.Connect'
+        try:
+            addin = addins.Item(progid)
+            if addin is not None:
+                return addin
+        except Exception:
+            pass
+        # A failed named lookup alone does not prove absence. Verify against
+        # the host collection before refreshing; never connect another add-in.
+        for index in range(1, int(addins.Count) + 1):
+            addin = addins.Item(index)
+            if str(addin.ProgId).casefold() == progid.casefold():
+                return addin
+        return None
 
     def _align_verified_viewports(self, original, copy, expected_original, expected_copy, viewport):
         from .models import ExcelReviewViewportReceipt, ExcelReviewVisibleRange
@@ -1028,8 +1284,8 @@ class WindowsExcelWindows:
         except Exception:
             return CopyCloseReceipt(False, recovery_path)
 
-    def saved_review_format(self, original: WindowInfo, request: ExcelSavedReviewFormatRequest):
-        """Only read format metadata of a Saved workbook bound to this native window.
+    def saved_review_format(self, original: WindowInfo, request: ExcelSavedReviewFormatRequest, *, live=False):
+        """Read scoped format evidence from this window's workbook.
 
         The client cannot supply a filesystem path. This is neither a recovery
         identity nor permission to read/write another sheet's cell contents.
@@ -1050,7 +1306,9 @@ class WindowsExcelWindows:
                 if path_hash(str(book.FullName)) != request.workbookPathHash:
                     raise WindowLayoutError('FORMAT_WORKBOOK_CHANGED')
             with format_stage('saved-state-before'):
-                if not bool(book.Saved):
+                if live and (bool(book.Saved) or not str(book.FullName).lower().endswith('.xlsx')):
+                    raise WindowLayoutError('FORMAT_SOURCE_CHANGED')
+                if not live and not bool(book.Saved):
                     raise WindowLayoutError('FORMAT_SOURCE_NOT_SAVED')
             # Names are metadata only; never open the other worksheet ZIP parts.
             with format_stage('worksheet-binding'):
@@ -1059,6 +1317,19 @@ class WindowsExcelWindows:
                 if len(matches) != 1:
                     raise WindowLayoutError('FORMAT_SHEET_AMBIGUOUS')
                 path = str(book.FullName)
+                if live:
+                    sheet = book.Worksheets.Item(matches[0])
+                    sheet_id = sheet._oleobj_.QueryInterface(self.com.IID_IUnknown)
+            if live:
+                from .excel_live_review_format import read_live_format
+                with format_stage('live-range-read'):
+                    result = read_live_format(sheet, request, self.com.DISPATCH_PROPERTYGET)
+                with format_stage('saved-state-after'):
+                    current = book.Worksheets.Item(matches[0])
+                    if (bool(book.Saved) or str(book.FullName) != path or self.describe(original.key) != original
+                        or current._oleobj_.QueryInterface(self.com.IID_IUnknown) != sheet_id):
+                        raise WindowLayoutError('FORMAT_SOURCE_CHANGED')
+                return result
             with format_stage('saved-file-read'):
                 result = read_saved_review_format(path, matches[0], request.startRow, request.startColumn,
                                                   request.rowCount, request.columnCount)
@@ -1300,7 +1571,7 @@ class WindowsExcelWindows:
 
     def position_pair(self, original: WindowKey, copy: WindowKey,
                       original_info: WindowInfo | None = None, copy_info: WindowInfo | None = None,
-                      may_mutate=None) -> ExcelReviewLayoutResult:
+                      may_mutate=None, *, occupied_pane_width: int | None = None) -> ExcelReviewLayoutResult:
         import ctypes as ct
         # The background service must use the original monitor's physical DPI.
         user = ct.WinDLL("user32", use_last_error=True)
@@ -1327,6 +1598,18 @@ class WindowsExcelWindows:
             if not dpi or not 0 < fraction < 1 or height <= 0 or gap < 0 or width <= gap:
                 raise WindowLayoutError("LAYOUT_SIZE_UNAVAILABLE")
             original_width = int((width - gap) * fraction)
+            if occupied_pane_width is not None:
+                # Reserve the occupied width on the right while leaving equal space
+                # for both grids. The actual viewport is re-read after these moves.
+                if (not original_info or not copy_info or not copy_info.review_copy_id
+                        or original.pid != copy.pid or any(self.gui.IsIconic(key.hwnd) for key in (original, copy))):
+                    raise WindowLayoutError("LAYOUT_WINDOW_CHANGED")
+                pane_pixels = round(occupied_pane_width * dpi / 96)
+                minimum = round(capability_int("reviewPaneSizing", "reviewSheetMinWidthCssPx") * dpi / 96)
+                usable = width - gap - pane_pixels
+                if not 0 < pane_pixels <= (width - gap) // 2 or usable // 2 < minimum:
+                    raise WindowLayoutError("LAYOUT_SIZE_UNAVAILABLE")
+                original_width = pane_pixels + usable - usable // 2
             copy_width = width - gap - original_width
             if original_width <= 0 or copy_width <= 0:
                 raise WindowLayoutError("LAYOUT_SIZE_UNAVAILABLE")
@@ -1371,7 +1654,8 @@ class WindowsExcelWindows:
             if original_info and copy_info:
                 self._review_pairs[copy] = (original_info.workbook_hash, copy_info)
             started_moving = True  # CompareSideBySideWith can itself move the two windows.
-            synchronous_scrolling = self.enable_synchronous_comparison(original, copy, original_info, copy_info, may_mutate)
+            synchronous_scrolling = ("unavailable" if occupied_pane_width is not None else
+                                     self.enable_synchronous_comparison(original, copy, original_info, copy_info, may_mutate))
             for key in (original, copy):
                 if self._is_excel(key.hwnd) != key:
                     raise WindowLayoutError("LAYOUT_WINDOW_CHANGED")

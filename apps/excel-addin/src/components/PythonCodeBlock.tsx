@@ -1,6 +1,7 @@
 import { useEffect, useId, useState } from "react";
 import {
   pythonCodeCopyText,
+  pythonCodeLineCount,
   pythonCodeView,
   DEFAULT_PYTHON_CODE_LIMITS,
   PYTHON_CODE_BODY_LOADING_NOTE,
@@ -34,8 +35,10 @@ type BodyState =
   | { kind: "ready"; code: string }
   | { kind: "unavailable" };
 
+const LIVE_PYTHON_STAGES = new Set(["generating", "validating", "running"]);
+
 /**
- * Python 代码内容块（Excel / WPS 共用）。
+ * Python 代码内容块（Excel / WPS 共用，深色等宽微视窗 / 只读抽屉）。
  *
  * 四条硬性约束，改动前先读：
  * 1. **只读**。这里**不提供**任何"运行"入口：本仓库只有"生成白名单计划 → 预览 →
@@ -60,8 +63,6 @@ export function PythonCodeBlock({
   );
   const bodyId = useId();
 
-  // 正文不在手上时按 codeId 取回一次。换了工件（codeId 变了）就重新判断：
-  // 不重置会把上一段代码显示成这一段（"已运行"就会指错版本）。
   const needsBody = artifact.code.length === 0;
   useEffect(() => {
     if (!needsBody) {
@@ -69,7 +70,6 @@ export function PythonCodeBlock({
       return;
     }
     if (!taskId) {
-      // 没有任务身份 ⇒ 根本不允许发这个请求。照实说没保留。
       setLoaded({ kind: "unavailable" });
       return;
     }
@@ -92,14 +92,15 @@ export function PythonCodeBlock({
     };
   }, [artifact.codeId, artifact.code, needsBody, taskId, loadBody]);
 
-  // 取回的正文只在本组件里合并成"可展示的工件"：状态机与事件归并那条链不受影响，
-  // 也不存在"界面有一份、状态里有一份"的双真相。
   const effective: PythonCodeArtifact =
     artifact.code.length > 0 || loaded.kind !== "ready"
       ? artifact
       : { ...artifact, code: loaded.code, codeRetained: true };
   const view = pythonCodeView(effective, limits);
   if (!view) return null;
+
+  const totalLines = pythonCodeLineCount(effective);
+  const isStageLive = LIVE_PYTHON_STAGES.has(artifact.stage);
 
   const copyAll = async () => {
     const text = pythonCodeCopyText(effective, limits);
@@ -109,7 +110,6 @@ export function PythonCodeBlock({
       setCopied(true);
       window.setTimeout(() => setCopied(false), 1500);
     } catch {
-      // 复制失败不改状态：宁可让用户再点一次，也不谎报"已复制"。
       setCopied(false);
     }
   };
@@ -127,13 +127,18 @@ export function PythonCodeBlock({
     <section
       className="python-code-block"
       data-stage={artifact.stage}
+      data-live={isStageLive ? "true" : "false"}
       data-draft={view.draft ? "true" : "false"}
       data-body={loaded.kind}
       aria-label={`Python 代码 · ${view.label}`}
     >
       <div className="python-code-header">
-        <span className="python-code-lang">Python</span>
+        <span className="python-code-lang">{"</>"} Python</span>
+        {totalLines != null && (
+          <span className="python-code-lines">{totalLines} 行</span>
+        )}
         <span className="python-code-state" data-stage={artifact.stage}>
+          {isStageLive && <i className="python-code-spinner" aria-hidden="true" />}
           {view.label}
         </span>
         {view.executedCodeMatches && (
@@ -172,7 +177,7 @@ export function PythonCodeBlock({
       )}
       {!showBody && view.hasCode && view.collapsible && (
         <p className="python-code-more">
-          还有 {Math.max(0, view.body.split("\n").length - view.preview.split("\n").length)} 行未展开
+          … 还有 {Math.max(0, view.body.split("\n").length - view.preview.split("\n").length)} 行未展开
         </p>
       )}
     </section>

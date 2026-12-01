@@ -4,7 +4,7 @@ import re
 from .models import ExcelSavedReviewFormatDiagnostic
 
 STAGES = {'native-initialize', 'owner-selection', 'owner-recheck', 'document-binding',
-          'saved-state-before', 'worksheet-binding', 'saved-file-read', 'saved-state-after', 'unknown'}
+          'saved-state-before', 'worksheet-binding', 'saved-file-read', 'live-range-read', 'saved-state-after', 'unknown'}
 
 
 @contextmanager

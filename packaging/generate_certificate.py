@@ -3,6 +3,7 @@ from __future__ import annotations
 import datetime
 import ipaddress
 import sys
+import tempfile
 from pathlib import Path
 
 from cryptography import x509
@@ -56,6 +57,18 @@ def main(output_directory: str) -> None:
     (output / "localhost.cer").write_bytes(
         certificate.public_bytes(serialization.Encoding.DER)
     )
+
+
+def generate_windows_certificate(output: Path) -> None:
+    """Publish a new installation's TLS files inside its private directory."""
+    if not output.is_dir() or output.is_symlink():
+        raise ValueError("Windows TLS directory must be provisioned by Setup")
+    # Serialize all three files before replacing an older installation's pair.
+    # Setup stops the runtime before rotation and starts it only after trust.
+    with tempfile.TemporaryDirectory(dir=output) as staging:
+        main(staging)
+        for name in ("localhost.key", "localhost.crt", "localhost.cer"):
+            (Path(staging) / name).replace(output / name)
 
 
 if __name__ == "__main__":

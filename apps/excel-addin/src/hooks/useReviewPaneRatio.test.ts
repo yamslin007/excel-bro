@@ -81,7 +81,16 @@ it('follows host-only work-area changes even when the iframe stays fixed, deboun
   resize(450); await tick(); setWidth.mockClear();
   host = 1000; resize(440); resize(430); resize(420);
   await tick(199); expect(setWidth).not.toHaveBeenCalled();
-  await tick(1); expect(setWidth).toHaveBeenCalledExactlyOnceWith(320);
+  await tick(1); expect(setWidth).toHaveBeenCalledExactlyOnceWith(300);
+});
+it('caps the requested width at half the measured right Excel client area before realigning', async () => {
+  host = 1440;
+  vi.mocked(measureLocalExcelWindow).mockResolvedValue({clientWidthCssPx: 720, workAreaWidthCssPx: host});
+  renderHook(() => useReviewPaneRatio(scope)); await tick(0);
+  expect(setWidth).toHaveBeenCalledExactlyOnceWith(360);
+  expect(selectLocalExcelCopySheet).not.toHaveBeenCalled();
+  resize(360); await tick();
+  expect(selectLocalExcelCopySheet).toHaveBeenCalledOnce();
 });
 it('respects manual pane-only dragging for the rest of this review, resets for a new copy', async () => {
   const {rerender,result} = renderHook(({copy})=>useReviewPaneRatio({...scope,copySheetName:copy}),{initialProps:{copy:scope.copySheetName}});

@@ -223,6 +223,26 @@ def test_frozen_claim_revalidates_scope_and_material_without_writing(change, cod
     if change == 'replace':
         assert book.Worksheets.items[2].cell.writes == 0
 
+def test_claimed_suffix_refuses_a_same_name_replacement_before_its_setter():
+    session, plan, _, book, _, alive = fixture()
+    freeze_after_second_write(session, plan)
+    generation = session._claim_frozen_write(plan.id, 0, 2)
+    assert generation == 1 and session.state == 'resuming'
+
+    original = book.Worksheets.Item(3)
+    replacement = Sheet(book, original.Name, 'H12', original.cell.value)
+    book.Worksheets.items[2] = replacement
+    with pytest.raises(NativeSessionError, match='SESSION_SHEET_REPLACED'):
+        session._commit_owned_write(generation, alive)
+
+    assert [t.cell.writes for t in session.targets] == [1, 1, 0]
+    assert replacement.cell.writes == 0
+    assert original.cell.value == replacement.cell.value == 90
+    assert session.verified_actions == session.write_calls == 2
+    assert not session.write_in_flight and session.restore_calls == 0
+    assert book.Worksheets.Item(4).cell.writes == 0
+
+
 def test_conflict_preflight_does_not_restore_prefix():
     s,p,_,_,_,_=fixture();s.prepare(p,True);s.commit();s.targets[-1].cell.value=666
     with pytest.raises(NativeSessionError):s.discard()

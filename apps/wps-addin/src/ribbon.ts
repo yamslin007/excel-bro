@@ -1,5 +1,10 @@
 import { getWpsApplication, type WpsTaskPane } from "./wpsHost";
-import { readReviewPaneLease, TASK_PANE_STORAGE_KEY } from './wpsReviewPaneLease';
+import {
+  readReviewPaneLease,
+  TASK_PANE_BOOT_PARAM,
+  TASK_PANE_OWNER_TOKEN_KEY,
+  TASK_PANE_STORAGE_KEY
+} from './wpsReviewPaneLease';
 
 const DEFAULT_TASK_PANE_WIDTH = 1080;
 const PREVIOUS_TASK_PANE_WIDTH = 720;
@@ -7,8 +12,15 @@ const initializedPaneIds = new Set<string>();
 type RibbonTabSwitcher = { ActivateTabMso?: (tabId: string) => void };
 let ribbonUiFromOnLoad: RibbonTabSwitcher | undefined;
 
-function taskPaneUrl(): string {
+function mintTaskPaneOwnerToken(): string {
+  const uuid = globalThis.crypto?.randomUUID?.();
+  if (uuid) return uuid;
+  return Array.from({ length: 32 }, () => Math.floor(Math.random() * 16).toString(16)).join("");
+}
+
+function taskPaneUrl(ownerToken: string): string {
   const url = new URL(window.location.href);
+  url.searchParams.set(TASK_PANE_BOOT_PARAM, ownerToken);
   url.hash = "/taskpane";
   return url.toString();
 }
@@ -41,8 +53,10 @@ export function initializeRestoredTaskPaneWidth(): void {
 
 function createTaskPane(): WpsTaskPane {
   const application = getWpsApplication();
-  const pane = application.CreateTaskPane(taskPaneUrl(), "Excel Bro");
+  const ownerToken = mintTaskPaneOwnerToken();
+  const pane = application.CreateTaskPane(taskPaneUrl(ownerToken), "Excel Bro");
   application.PluginStorage.setItem(TASK_PANE_STORAGE_KEY, pane.ID);
+  application.PluginStorage.setItem(TASK_PANE_OWNER_TOKEN_KEY, ownerToken);
   if ("DockPosition" in pane) pane.DockPosition = 2;
   pane.Visible = true;
   initializeVisiblePaneWidth(pane, false);

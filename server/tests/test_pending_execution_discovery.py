@@ -13,6 +13,7 @@ inFlightActionIndex=1 / ownerActive=false`，原表仍是 111/222/-303 —— �
 from __future__ import annotations
 
 import json
+import re
 import sqlite3
 from pathlib import Path
 
@@ -169,8 +170,10 @@ def test_discovery_finds_the_in_flight_execution_without_any_local_index() -> No
 
     # 只给定位、时间与进度：执行权令牌、计划、恢复材料一律不下发。
     text = json.dumps(body)
-    for forbidden in ("ownerToken", "descriptor", "plan", "values", "packageJson", "111", "222"):
+    for forbidden in ("ownerToken", "descriptor", "plan", "values", "packageJson"):
         assert forbidden not in text
+    # 业务值可以是数值或文本；毫秒时间戳中的连续三位数字并非业务值。
+    assert not re.search(r"(?<!\d)(?:111|222)(?!\d)", text)
     assert set(candidate) == {
         "operationId",
         "taskId",

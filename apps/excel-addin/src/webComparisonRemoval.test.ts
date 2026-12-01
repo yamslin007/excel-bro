@@ -23,7 +23,7 @@ describe("网页前后对比已退役，原生审阅与证据保留", () => {
     //（旧 `stagePendingPlan` 是它在本组件里的唯一调用点）。副本现在按执行前快照重建，
     // 活入口是 `stageWpsBeforeComparison` —— 判据钉**活的**那一份，不再靠死代码里的
     // 名字过闸（那种断言在删除死代码当天才会变红，等于没有证据）。
-    for (const entry of ["stageWpsBeforeComparison", "verifyWpsNativeComparison", "discardWpsNativeComparison", "compareCommittedWpsResultToCopy"]) {
+    for (const entry of ["stageWpsBeforeComparison", "captureWpsBeforeResult", "discardWpsNativeComparison"]) {
       expect(source).toContain(entry);
     }
   });

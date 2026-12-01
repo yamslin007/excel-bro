@@ -59,6 +59,16 @@ Source: "{#SourceDir}\*"; DestDir: "{app}"; \
 
 [InstallDelete]
 Type: files; Name: "{app}\uninstall.ps1"
+Type: files; Name: "{app}\localhost.cer"
+Type: files; Name: "{app}\localhost.crt"
+Type: files; Name: "{app}\localhost.key"
+
+[UninstallDelete]
+Type: files; Name: "{app}\install-tasks.log"
+Type: files; Name: "{app}\tls\localhost.cer"
+Type: files; Name: "{app}\tls\localhost.crt"
+Type: files; Name: "{app}\tls\localhost.key"
+Type: dirifempty; Name: "{app}\tls"
 
 [Icons]
 Name: "{group}\Excel Bro"; Filename: "{app}\{#AppExeName}"
@@ -119,9 +129,31 @@ begin
   );
 end;
 
+function FlushIntegrationErrorDetail(): String;
+var
+  LogFile: String;
+  Lines: TArrayOfString;
+  I: Integer;
+begin
+  Result := '';
+  LogFile := ExpandConstant('{app}\install-tasks.log');
+  if LoadStringsFromFile(LogFile, Lines) then
+  begin
+    for I := 0 to GetArrayLength(Lines) - 1 do
+    begin
+      Log('[install_tasks] ' + Lines[I]);
+      if Pos('ERROR [', Lines[I]) > 0 then
+      begin
+        Result := Lines[I];
+      end;
+    end;
+  end;
+end;
+
 procedure CurStepChanged(CurStep: TSetupStep);
 var
   ResultCode: Integer;
+  Detail: String;
 begin
   if CurStep = ssInstall then
   begin
@@ -139,9 +171,20 @@ begin
       ResultCode
     )) or (ResultCode <> 0) then
     begin
-      RaiseException(
-        'Excel Bro 系统集成失败。安装未完成，请查看安装日志后重试。'
-      );
+      Detail := FlushIntegrationErrorDetail();
+      if Detail <> '' then
+      begin
+        RaiseException(
+          'Excel Bro 系统集成失败。安装未完成，请查看安装日志后重试。' +
+          Chr(13) + Chr(10) + Detail
+        );
+      end
+      else
+      begin
+        RaiseException(
+          'Excel Bro 系统集成失败。安装未完成，请查看安装日志后重试。'
+        );
+      end;
     end;
   end;
 end;

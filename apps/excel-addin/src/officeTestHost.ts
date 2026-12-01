@@ -8,7 +8,7 @@
  * 纪律（与用户本轮要求逐条对应）：
  * - `Excel.run` / `context.sync` / 工作表 / Range 都是替身自己实现的，**不是**
  *   mock 掉执行器或预览流程；被调用的仍是产品代码（`executePlan`,
- *   `stageExcelNativeComparison`, `assertExcelNativeComparisonUnchanged` …）。
+ *   `captureExcelBeforeResult`, `showExcelBeforeResult` …）。
  * - 写入是**真的改状态**：`range.values = …` 落在替身的单元格存储上，之后任何
  *   `range.values` / `formulas` / `getUsedRangeOrNullObject()` 都从**同一份状态**
  *   读，不再回放预置结果。
@@ -207,6 +207,14 @@ type WindowModel = {
   scrollColumn: number;
 };
 
+export interface TestHostNumberFormatWrite {
+  store: TestHostStore;
+  sheet: string;
+  /** 裸 A1，例如 `B2`。 */
+  address: string;
+  formats: string[][];
+}
+
 export interface TestOfficeHost {
   Excel: unknown;
   Office: unknown;
@@ -214,6 +222,13 @@ export interface TestOfficeHost {
   writes(): TestHostWrite[];
   originalWrites(): TestHostWrite[];
   copyWrites(): TestHostWrite[];
+  /**
+   * Test-only log of every direct `range.numberFormat` assignment, in call order.
+   * Kept separate from `writes()` (which existing tests treat as content/marker
+   * writes) and deliberately NOT cleared by `resetWrites()`, so a test can count
+   * per-cell format setters across interruption, resume and discard.
+   */
+  numberFormatWrites(): TestHostNumberFormatWrite[];
   resetWrites(): void;
   /** 读单元格当前值（store 默认 original）。 */
   cell(sheet: string, address: string, store?: TestHostStore): CellValue;
@@ -666,7 +681,7 @@ function applyCellProperties(
   return style;
 }
 
-/** 只认 stored（不压缩）ZIP —— 与 `nativeReviewPackage` 的产出格式一致。 */
+/** 只认 stored（不压缩）ZIP —— 与 `nativeReviewWorkbookPackage` 的产出格式一致。 */
 function readStoredZip(base64: string): Record<string, string> {
   const binary = atob(base64);
   const bytes = new Uint8Array(binary.length);
@@ -759,6 +774,7 @@ export function createOfficeTestHost(options: TestHostOptions): TestOfficeHost {
   const selectionAddress = options.selectedRange ?? "A1";
 
   const writes: TestHostWrite[] = [];
+  const numberFormatLog: TestHostNumberFormatWrite[] = [];
   const seeds: Array<Record<string, string>> = [];
   let writeInterceptors: Array<{
     predicate: (event: TestHostWriteEvent) => boolean;
@@ -946,6 +962,8 @@ export function createOfficeTestHost(options: TestHostOptions): TestOfficeHost {
         );
       },
       set numberFormat(matrix: string[][]) {
+        numberFormatLog.push({ store, sheet: sheet.name, address: bareAddress(rect.r0, rect.c0, rect.r1, rect.c1),
+          formats: matrix.map((row) => [...row]) });
         matrix.forEach((row, rowIndex) =>
           row.forEach((format, columnIndex) => {
             const cell = sheet.cells.get(
@@ -1968,6 +1986,7 @@ export function createOfficeTestHost(options: TestHostOptions): TestOfficeHost {
     writes: () => [...writes],
     originalWrites: () => writes.filter((write) => write.store === "original"),
     copyWrites: () => writes.filter((write) => write.store !== "original"),
+    numberFormatWrites: () => numberFormatLog.map((write) => ({ ...write, formats: write.formats.map((row) => [...row]) })),
     resetWrites: () => {
       writes.length = 0;
     },

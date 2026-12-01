@@ -38,13 +38,6 @@ function vitestSpec(name, file, minTests) {
 const COMPAT_SPEC = vitestSpec("vitest:兼容路径闭环", "src/excelFormatCompatPath.test.ts", 13);
 const MIXED_SPEC = vitestSpec("vitest:混合格式撤销", "src/mixedFormatUndo.test.ts", 21);
 const CAPABILITY_SPEC = vitestSpec("vitest:格式能力判定", "src/excelFormatCapability.test.ts", 20);
-const COPY_SPEC = vitestSpec("vitest:格式副本审阅", "src/excelFormatCopyReview.test.ts", 5);
-const MANUAL_SPEC = vitestSpec("vitest:兼容副本投影", "src/manualReviewFile.test.ts", 10);
-const PANEL_SPEC = vitestSpec(
-  "vitest:预览阶段能力提示",
-  "src/components/ExcelNativeReviewActions.test.tsx",
-  19
-);
 const UNDO_SCOPE_SPEC = vitestSpec(
   "vitest:撤销按范围拆分恢复",
   "src/excelUndoScope.test.ts",
@@ -61,9 +54,6 @@ const MUTATIONS = [
   { id: "C7", spec: UNDO_SCOPE_SPEC, note: "clear 后不并回非本动作属性的当前值" },
   { id: "C8", spec: CAPABILITY_SPEC, note: "1.17 判成 unavailable" },
   { id: "C9", spec: CAPABILITY_SPEC, note: "未直接设置被当成匹配" },
-  { id: "C10", spec: COPY_SPEC, note: "副本格式被改过不再被发现" },
-  { id: "C11", spec: MANUAL_SPEC, note: "格式改动不再标记" },
-  { id: "C12", spec: PANEL_SPEC, note: "预览阶段不再提示能力缺失" },
   { id: "C13", spec: UNDO_SCOPE_SPEC, note: "恢复不按属性子集收窄（用全集）" },
   { id: "C14", spec: UNDO_SCOPE_SPEC, note: "冲突文案不指名具体属性" },
   { id: "C15", spec: UNDO_SCOPE_SPEC, note: "采集清单漏掉字体删除线" },
@@ -75,9 +65,7 @@ const MUTATIONS = [
 const WATCHED = [
   resolve(addinDir, "src", "excel.ts"),
   resolve(addinDir, "src", "excelFormatCapability.ts"),
-  resolve(addinDir, "src", "excelNativeComparison.ts"),
-  resolve(addinDir, "src", "manualReviewFile.ts"),
-  resolve(addinDir, "src", "components", "ExcelNativeReviewActions.tsx")
+
 ];
 
 /**
@@ -143,9 +131,6 @@ const SPECS = [
   COMPAT_SPEC,
   MIXED_SPEC,
   CAPABILITY_SPEC,
-  COPY_SPEC,
-  MANUAL_SPEC,
-  PANEL_SPEC,
   UNDO_SCOPE_SPEC
 ];
 console.log("[mutate] 基线（未变异）应为 GREEN…");

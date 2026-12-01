@@ -82,15 +82,6 @@ const SEEDS = {
     test: "src/wpsReviewPaneSizing.test.tsx",
     expect: "re-arms the default pane ratio only on an explicit rearrange, never on its own",
   },
-  // S7：没有活跃审阅也把「重新排列」报成功（假成功 / 顺手移动别人窗口）。
-  S7: {
-    file: "apps/excel-addin/src/hooks/useExcelNativeComparison.ts",
-    seed: '      if (!current || current.messageId !== messageId || current.phase !== "review") throw new Error("这张卡片没有活跃审阅副本。");',
-    mutant: '      if (!current || current.messageId !== messageId || current.phase !== "review") { ok = true; return; } // [变异S7]',
-    cwd: "apps/excel-addin",
-    test: "src/hooks/useExcelNativeComparison.rearrange.test.ts",
-    expect: "refuses to arrange when the card has no live review, without contacting the bridge",
-  },
   // S8：去掉原生调用**之后**的身份复检 ⇒ 中途换簿被报成已排列。
   S8: {
     file: "apps/wps-addin/src/wpsNativeComparison.ts",

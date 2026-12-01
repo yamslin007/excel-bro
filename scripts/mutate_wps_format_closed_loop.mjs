@@ -1,15 +1,6 @@
 // 反向变异脚本：Task #53 第二轮「WPS 格式动作面板闭环」三个阻断点修复的**新增守卫**。
 //
-// 用法：node scripts/mutate_wps_format_closed_loop.mjs M1|M2|M3|M4|check [restore]
-//
-// 本轮三个阻断点各引入一组守卫，被测机制分四处（详见驱动
-// `run_wps_format_closed_loop_mutations.mjs` 头部注释）：
-//
-//   ── 阻断点 1：格式动作接入副本审阅路径 ─────────────────────────────
-//   M1 apps/wps-addin/src/wpsNativeComparison.ts 的 `stageWpsNativeComparison`
-//      抽掉 `applyFormatAction`（副本不再应用格式）→ 副本审阅时格式根本没被改，
-//      回读判定必然失败、副本审阅当场抛错。打「格式动作必须真的在副本上改格式，
-//      值/公式不变」这条闭口。
+// 用法：node scripts/mutate_wps_format_closed_loop.mjs M2|M3|M4|M6|M7|M8|check [restore]
 //
 //   ── 阻断点 2：属性级恢复（撤销不覆盖用户对其他属性的后续修改）──────
 //   M2 apps/wps-addin/src/wpsPlanExecutor.ts 的撤销分支把 `declaredFormatFields`
@@ -25,10 +16,6 @@
 //      拒绝、不能伪造逐格快照」。
 //
 //   ── 收口：组合状态（中间态 vs 最终状态）──────────────────────────────
-//   M5 apps/wps-addin/src/wpsNativeComparison.ts 的 finalize 循环把
-//      `if (!isFormatActionType(...)) continue;` 改成 `if (isFormatActionType(...)) continue;`
-//      → 不再把副本侧快照覆盖成**最终状态**，退回逐动作中间态。打「确认与提交后
-//      对照必须按整份计划最终状态，同区域『加粗→居中』不得被中间态误报」。
 //   M6 apps/wps-addin/src/wpsPlanExecutor.ts 的 `formatActionSafeToUndo` 丢掉最终
 //      快照、退回"声明目标值"旧口径 → 同属性后续覆盖（字号 12/13→14→16）时第一步
 //      声明的 14 被误判成冲突。打「撤销冲突检测按最终恢复影响范围、逆序恢复」。
@@ -56,16 +43,10 @@ const here = dirname(fileURLToPath(import.meta.url));
 const REPO = resolve(here, "..");
 const LF = "\n";
 
-const WPS_COMPARISON = resolve(REPO, "apps", "wps-addin", "src", "wpsNativeComparison.ts");
 const WPS_EXECUTOR = resolve(REPO, "apps", "wps-addin", "src", "wpsPlanExecutor.ts");
 const WPS_SNAPSHOT = resolve(REPO, "apps", "wps-addin", "src", "wpsFormatSnapshot.ts");
 
 const MUTATIONS = {
-  M1: {
-    file: WPS_COMPARISON,
-    seed: `        applyFormatAction(range, asFormatFields(action));`,
-    mutant: `        void action;`
-  },
   M2: {
     file: WPS_EXECUTOR,
     seed: `      restoreWpsFormatSnapshot(formatTarget, action.beforeFormatSnapshot!, declaredFormatFields(formatFields));`,
@@ -78,15 +59,8 @@ const MUTATIONS = {
   },
   M4: {
     file: WPS_EXECUTOR,
-    seed: `  if (isFormatActionType(left.type) && isFormatActionType(right.type)) return false;`,
+    seed: `  if (isFormatActionType(left.type) || isFormatActionType(right.type)) return false;`,
     mutant: `  void left; void right;`
-  },
-  M5: {
-    // finalize 循环里把"跳过非格式动作"反转成"跳过格式动作" ⇒ 不再覆盖成最终状态，
-    // 副本侧快照退回逐动作中间态。
-    file: WPS_COMPARISON,
-    seed: `    for (const [index, action] of prepared.actions.entries()) {\n      if (!isFormatActionType(action.type)) continue;\n      const finalFormat = captureWpsFormatSnapshot(target(sheet, action.range), action.rowCount, action.columnCount);`,
-    mutant: `    for (const [index, action] of prepared.actions.entries()) {\n      if (isFormatActionType(action.type)) continue;\n      const finalFormat = captureWpsFormatSnapshot(target(sheet, action.range), action.rowCount, action.columnCount);`
   },
   M6: {
     // 撤销冲突检测丢掉最终快照、退回"声明目标值"旧口径。

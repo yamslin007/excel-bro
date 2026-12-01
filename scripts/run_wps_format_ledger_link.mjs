@@ -3,7 +3,7 @@
  *
  * 它把这件事的两半接在**同一根链**上，而不是各自用替身：
  *
- *   真实 `<WpsAgentPanel/>` 的入口按钮 → 真实副本审阅 → 真实执行器
+ *   真实 `<WpsAgentPanel/>` 的普通任务 → 真实执行器
  *   → **真实出站契约校验** → **真实 HTTP** → **真实 ASGI 服务端 + 真实 SQLite 账本**
  *   → 真实登记 / 写前检查点 / 写后回执 / 完成回执 → 回读 → 撤销。
  *
@@ -27,7 +27,7 @@
  */
 import { spawn, spawnSync } from "node:child_process";
 import { createServer } from "node:net";
-import { existsSync, mkdirSync, readFileSync, readdirSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { fileURLToPath } from "node:url";
 import { dirname, resolve } from "node:path";
 
@@ -81,20 +81,9 @@ async function waitForServer(baseUrl, timeoutMs = 60_000) {
 // 1) 临时能力表 + 临时账本目录（只影响本次进程）
 // ---------------------------------------------------------------------------
 //
-// 每次运行用**独立目录**，绝不复用上一轮的 SQLite 账本：复用会让"账本里零记录"
-// 这类断言读到旧账。历史目录尽力清理，清理失败**不影响本次结论** —— 被杀掉的
-// uvicorn 若成了孤儿进程，会占住上一轮目录里的 sqlite 文件，删不掉只说明它在
-// 清理时机上还没退出，不代表本次链路有问题。
+// Use a fresh test data directory for each run; earlier evidence can be retained.
 const outputsDir = resolve(repoRoot, "outputs");
 mkdirSync(outputsDir, { recursive: true });
-for (const entry of readdirSync(outputsDir, { withFileTypes: true })) {
-  if (!entry.isDirectory() || !entry.name.startsWith("wps-format-ledger")) continue;
-  try {
-    rmSync(resolve(outputsDir, entry.name), { recursive: true, force: true });
-  } catch {
-    // 上一轮目录被占用：留着，本次换独立目录。
-  }
-}
 const runDir = resolve(
   outputsDir,
   `wps-format-ledger-${process.pid.toString(36)}-${Date.now().toString(36)}`
@@ -191,7 +180,7 @@ console.log(`[wps-format-ledger] 服务端就绪：${baseUrl}/health（服务端
 // 3) 跨进程用例（真实面板 + 真实出站校验 + 真实 HTTP + 真实账本）
 // ---------------------------------------------------------------------------
 const vitest = resolve(repoRoot, "node_modules", ".bin", isWin ? "vitest.cmd" : "vitest");
-console.log("[wps-format-ledger] 真实面板：副本审阅 → 登记 → 确认写回 → 回读 → 撤销…");
+console.log("[wps-format-ledger] 真实面板：登记 → 执行 → 回读 → 确认 → 撤销…");
 const result = run(
   vitest,
   ["run", "--config", "vite.config.ts", "src/wpsFormatRecoveryLedger.test.tsx"],
@@ -200,6 +189,7 @@ const result = run(
     env: {
       ...process.env,
       EB_WPS_LEDGER: "1",
+      EB_WPS_LEDGER_TEST_ORIGIN: baseUrl,
       VITE_API_BASE_URL: baseUrl,
       EXCEL_BRO_CONFIG_DIR: configDir
     }
@@ -217,7 +207,7 @@ if (result.status !== 0) {
 
 console.log(
   "格式动作恢复账本链路完成：真实面板在真实出站校验 + 真实 HTTP + 真实服务端账本上" +
-    "跑通了 副本审阅 → 登记 → 确认写回 → 回读 → 撤销。\n" +
+    "跑通了 登记 → 执行 → 回读 → 确认 → 撤销。\n" +
     `[wps-format-ledger] 服务端日志：${logPath}\n` +
     "[wps-format-ledger] 说明：模型规划固定、WPS 原生对象为有状态替身，" +
     "因此「真实模型自主规划」与「真实 WPS 客户端」两项**未**通过本命令证明。"

@@ -39,7 +39,7 @@ int main() {
     expect(SUCCEEDED(CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED)), "initialized accessibility apartment");
     module = GetModuleHandleW(nullptr);
     expect(initialize(), "initialized private native card class and receiver");
-    HWND host = CreateWindowExW(WS_EX_TOOLWINDOW, L"STATIC", L"isolated driver fixture", WS_POPUP | WS_VISIBLE,
+    HWND host = CreateWindowExW(WS_EX_APPWINDOW, L"STATIC", L"Excel Bro recovery card test", WS_POPUP | WS_VISIBLE,
                                 -5200, -4000, 1500, 700, nullptr, nullptr, module, nullptr);
     expect(host != nullptr, "created separate driver document window");
     std::printf("actual DPI %u\n", GetDpiForWindow(host));
@@ -99,7 +99,21 @@ int main() {
     SetForegroundWindow(host);
     expect(present(card), "card positioned without activation or global topmost");
     expect(!(GetWindowLongPtrW(card, GWL_EXSTYLE) & WS_EX_TOPMOST), "card is not globally topmost");
+    expect(GetWindowLongPtrW(card, GWL_EXSTYLE) & WS_EX_APPWINDOW, "card is a desktop accessibility target");
     SetWindowPos(card, HWND_TOP, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
+    if (!actionable()) {
+        std::puts("Activate the isolated Excel Bro recovery card test window.");
+        std::fflush(stdout);
+        const auto deadline = GetTickCount64() + 60000;
+        while (!actionable() && GetTickCount64() < deadline) {
+            MSG message{};
+            while (PeekMessageW(&message, nullptr, 0, 0, PM_REMOVE)) {
+                TranslateMessage(&message);
+                DispatchMessageW(&message);
+            }
+            Sleep(20);
+        }
+    }
     expect(actionable(), "foreground owner and physical button hits prove actual exposure");
     updateExposure();
     lastExposureTick -= 500;

@@ -3,7 +3,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import net from 'node:net';
 import http from 'node:http';
-import {spawn} from 'node:child_process';
+import {execFileSync,spawn} from 'node:child_process';
 import {fileURLToPath} from 'node:url';
 
 const repo=path.resolve(path.dirname(fileURLToPath(import.meta.url)),'..');
@@ -61,7 +61,10 @@ async function main() {
   for(const port of [8765,3988,8781,8782,8783,8784])
     if(await occupied(port))throw new Error(`端口 ${port} 已有服务；本命令未启动第二套，也未停止现有进程。`);
   console.log(`当前唯一候选：${manifest.treeSha256}`);
-  if(checkOnly){console.log('启动配置检查通过；未启动任何服务。');return;}
+  if(checkOnly){
+    execFileSync(python,[bootstrap,'--check'],{cwd:repo,stdio:'inherit',windowsHide:true});
+    console.log('启动配置检查通过；未启动任何服务。');return;
+  }
   // Reserve the frontend first. A port race cannot leave an orphan backend.
   const {createServer}=await import('vite');
   process.env.EB_WPS_DEV_PORT='3988';

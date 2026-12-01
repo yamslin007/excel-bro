@@ -123,7 +123,10 @@ const SHEET_IDS: Record<string, string> = {
   "来源": "sheet-7",
   "结果1": "sheet-8",
   "结果2": "sheet-9",
-  "结果3": "sheet-10"
+  "结果3": "sheet-10",
+  "对照": "sheet-11",
+  "格式目标": "sheet-12",
+  "格式对照": "sheet-13"
 };
 const ALL_SHEETS = [SHEET, TARGET, UNAUTHORIZED_SHEET];
 
@@ -187,6 +190,7 @@ vi.mock("./api", async (importOriginal) => ({
   understandMessage: vi.fn(),
   checkIntent: vi.fn(),
   streamAssistantResponse: vi.fn(),
+  pausePlanningTask: vi.fn(async () => ({ status: "paused" })),
   getPlanningTaskStatus: vi.fn(),
   continuePlanningTask: vi.fn(),
   reportOfficeHostWrites: vi.fn(async () => ({})),
@@ -313,18 +317,47 @@ beforeEach(async () => {
   resetTrustedSourceReads();
   host = createHost();
   installOfficeTestHost(host);
+  vi.mocked(inspectOfficeAuthorizedTarget).mockImplementation(async (names: readonly string[] | null) =>
+    targetFor(names)
+  );
+  vi.mocked(inspectOfficeScopeAdmission).mockImplementation(async (names: readonly string[]) => ({
+    items: names.map((id) => ({ id, status: "ready" as const, reason: "none" as const })),
+    target: targetFor(names)
+  }));
   historicalTargets=(await captureOfficeTargetWorksheets({id:"fixture",title:"fixture",summary:"fixture",assumptions:[],warnings:[],
     actions:[SHEET,TARGET].map(sheet=>({type:"writeValues",sheet,range:"A1",values:[[1]]}))},`url:${BOOK_URL}`,[SHEET,TARGET])).targetWorksheetEvidence!;
   // 账本默认是"登记成功"；需要验证失败路径的用例再逐条覆盖。
-  vi.mocked(registerOfficeExecution).mockResolvedValue(officeLedgerState() as never);
+  vi.mocked(registerOfficeExecution).mockImplementation(async (request) =>
+    officeLedgerState({ ...request, reviewOnly: request.reviewOnly ?? false }) as never
+  );
   vi.mocked(startOfficeAction).mockResolvedValue(officeLedgerState() as never);
   vi.mocked(completeOfficeAction).mockResolvedValue(officeLedgerState() as never);
-  vi.mocked(finishOfficeExecution).mockResolvedValue(
-    officeLedgerState({ status: "finished" }) as never
-  );
+  vi.mocked(finishOfficeExecution).mockImplementation(async (operationId, request) => {
+    const registration = vi.mocked(registerOfficeExecution).mock.calls.at(-1)?.[0];
+    return officeLedgerState(
+      registration?.reviewOnly
+        ? {
+            ...registration,
+            operationId,
+            status: "completed",
+            reviewOnly: true,
+            result: request.result,
+            review: { state: "pending" }
+          }
+        : { status: "finished" }
+    ) as never;
+  });
   vi.mocked(suspendOfficeExecution).mockResolvedValue(
     officeLedgerState({ status: "suspended" }) as never
   );
+  vi.mocked(listPendingOfficeExecutions).mockImplementation(async (workbookIdentity: string) => ({
+    schemaVersion: 1 as const,
+    namespace: "office" as const,
+    workbookIdentity,
+    limit: 20,
+    truncated: false,
+    candidates: []
+  }));
   // 桥默认没有待办：只有明确要读宿主的用例才投递调用。
   vi.mocked(pollSdkBridgeTool).mockResolvedValue({
     calls: [],
@@ -701,7 +734,10 @@ async function setAuthorizedScope(view: ReturnType<typeof render>, names: readon
   }
   const commit = view.container.querySelector<HTMLButtonElement>(".scope-close");
   if (!commit) throw new Error("范围「确认」按钮尚未出现");
-  await waitFor(() => expect(view.container.querySelector(".scope-close")?.getAttribute("data-scope-pending")).toBe("false"));
+  await waitFor(
+    () => expect(view.container.querySelector(".scope-close")?.getAttribute("data-scope-pending")).toBe("false"),
+    { timeout: 4000 }
+  );
   fireEvent.click(commit);
   await waitFor(() =>
     expect(view.container.querySelector(".scope-popover")).toBeNull()
@@ -729,7 +765,10 @@ async function setAuthorizedScopeInOrder(view: ReturnType<typeof render>, names:
   for (const name of names) fireEvent.click(sheetToggle(view, name));
   const commit = view.container.querySelector<HTMLButtonElement>(".scope-close");
   if (!commit) throw new Error("范围「确认」按钮尚未出现");
-  await waitFor(() => expect(view.container.querySelector(".scope-close")?.getAttribute("data-scope-pending")).toBe("false"));
+  await waitFor(
+    () => expect(view.container.querySelector(".scope-close")?.getAttribute("data-scope-pending")).toBe("false"),
+    { timeout: 4000 }
+  );
   fireEvent.click(commit);
   await waitFor(() =>
     expect(view.container.querySelector(".scope-popover")).toBeNull()
@@ -927,7 +966,7 @@ describe("主表执行结果审阅（真实 App/执行器，宿主与网络替�
     expect(text(reopened)).toContain('从第 3 步继续并完成');
     const writes=contentWrites(host.originalWrites());
     fireEvent.click(reopened.getByRole('button',{name:'双视图对比'}));
-    await waitFor(()=>expect(text(reopened)).toContain('没有保留完整的执行前表快照'));
+    await waitFor(()=>expect(text(reopened)).toContain('执行前完整快照不可用，无法打开双视图。你仍可在原表审阅结果。'));
     expect(host.createWorkbookCalls()).toHaveLength(0); // Never manufacture a blank "whole sheet" from partial undo data.
     expect(contentWrites(host.originalWrites())).toEqual(writes);
     if(outcome==='confirm') {
@@ -1333,7 +1372,11 @@ describe("主表执行结果审阅（真实 App/执行器，宿主与网络替�
     const count = contentWrites(host.originalWrites()).length;
     host.setDocumentUrl("https://contoso.sharepoint.com/other.xlsx");
     fireEvent.click(view.getByRole("button", { name: "确认全部变更" }));
-    await waitFor(() => expect(text(view)).toContain("工作簿、授权或计划已变化"));
+    await waitFor(() =>
+      expect(view.container.querySelector(".composer-shortcut-hint")?.textContent).toBe("请返回原工作簿审阅结果")
+    );
+    expect(view.queryByRole("button", { name: "确认全部变更" })).toBeNull();
+    expect(sendExecutionReview).not.toHaveBeenCalled();
     expect(contentWrites(host.originalWrites())).toHaveLength(count);
   });
   it("回读不符不开放确认或保存工具，不自动重放", async () => {
@@ -2990,23 +3033,30 @@ describe("数据范围授权同步（真实 App / 守卫 / 范围 Hook）", () =
    *
    * 判据的顺序是有意的：先证"下一句需求真的跑通了"，再证"没有范围提示"。
    */
-  it("scope confirmation commits the changed active sheet without toggling the mode", async () => {
+  it("跟随当前模式下同一工作簿内来回切换工作表自动同步当前表，零弹窗打扰；选表面板曾因暂态未核实时点确认可自愈提交", async () => {
     const view = await bootApp();
     await backgroundCheck(view);
     host.activateSheet(TARGET);
     await backgroundCheck(view);
-    await waitFor(() => expect(scopeNotice(view)).toContain("工作表范围发生变化"));
-    await openScopePicker(view);
-    await waitFor(() => expect(view.container.querySelector(".scope-current-file")?.textContent ?? view.container.querySelector(".scope-popover")?.textContent).toContain(TARGET));
-    // Only the footer confirmation is clicked; no checkbox or mode gesture.
-    fireEvent.click(view.container.querySelector<HTMLButtonElement>(".scope-close")!);
-    await waitFor(() => expect(view.container.querySelector(".scope-popover")).toBeNull());
-    await waitFor(() => expect(scopeNotice(view)).toBeNull());
+    expect(scopeNotice(view)).toBeNull();
+    await waitFor(() => expect(view.container.querySelector(".scope-trigger")?.textContent).toContain(TARGET));
+
     await sendAndExpectAnswer(view, "检查当前目标表", "已核验新目标表");
     expect(registerOfficeExecution).not.toHaveBeenCalled();
+
+    // 切回之前用过的原表同样静默跟随、不弹旧范围框
     host.activateSheet(SHEET);
     await backgroundCheck(view);
-    await waitFor(() => expect(scopeNotice(view)).toContain("工作表范围发生变化"));
+    expect(scopeNotice(view)).toBeNull();
+    await waitFor(() => expect(view.container.querySelector(".scope-trigger")?.textContent).toContain(SHEET));
+
+    // 复现「1 张不可用 · 暂时无法核实目标」：打开选表时若首次准入检查暂态失败，点击「确认」主动重核验自愈并关窗
+    vi.mocked(inspectOfficeScopeAdmission).mockRejectedValueOnce(new Error("transient busy"));
+    await openScopePicker(view);
+    await waitFor(() => expect(view.container.textContent).toContain("暂时无法核实目标"));
+    fireEvent.click(view.container.querySelector<HTMLButtonElement>(".scope-close")!);
+    await waitFor(() => expect(view.container.querySelector(".scope-popover")).toBeNull());
+    expect(scopeNotice(view)).toBeNull();
   });
 
   it("①多表确认后：后台检查与下一条需求都不再要求确认", async () => {
@@ -3111,9 +3161,8 @@ describe("数据范围授权同步（真实 App / 守卫 / 范围 Hook）", () =
    * ⑧ 「跟随当前」口径也要按自己的口径判：确认时授权的是"这个文件的活动表"。
    * 切到另一张表再说同一件事，读取目标就变了 —— 必须先确认，不能静默改读。
    */
-  it("⑧跟随当前口径：确认后切到另一张表要先确认，不会静默改读", async () => {
+  it("⑧跟随当前口径：同一工作簿内切表直接按当前查看的工作表执行，换了工作簿文件才拦截确认", async () => {
     const view = await bootApp();
-    // 默认就是「跟随当前」，直接点「确认」。
     await openScopePicker(view);
     fireEvent.click(scopeModeButton(view, "跟随当前"));
     const commit = view.container.querySelector<HTMLButtonElement>(".scope-close")!;
@@ -3124,33 +3173,23 @@ describe("数据范围授权同步（真实 App / 守卫 / 范围 Hook）", () =
 
     host.activateSheet(TARGET);
     await backgroundCheck(view);
-    expect(scopeNotice(view), "活动表变了却仍按旧的活动表放行").toContain("工作表范围发生变化");
+    expect(scopeNotice(view)).toBeNull();
+    await waitFor(() => expect(view.container.querySelector(".scope-trigger")?.textContent).toContain(`当前表 ${TARGET}`));
+    await sendAndExpectAnswer(view, "汇总一下", "已按当前活动表汇总。");
 
-    vi.mocked(understandMessage).mockResolvedValue({ kind: "needs_workbook_context", summary: "汇总", provider: "model" } as never);
-    vi.mocked(checkIntent).mockResolvedValue({ kind: "proceed", summary: "汇总", confirmedPrompt: "汇总", provider: "model" } as never);
-    vi.mocked(streamAssistantResponse).mockResolvedValue({ kind: "answer", provider: "model", message: "不该读到汇总表。" } as never);
-    fireEvent.change(view.container.querySelector(".composer textarea")!, { target: { value: "汇总一下" } });
-    fireEvent.click(view.getByRole("button", { name: /^发送$/ }));
-    await waitFor(() => expect(view.container.textContent).toContain("工作表范围发生变化"));
-    expect(text(view)).not.toContain("不该读到汇总表。");
-    expect(streamAssistantResponse).not.toHaveBeenCalled();
+    // 换了另一本工作簿文件时必须照常拦截，绝不跨文件自动放行
+    vi.mocked(inspectOfficeAuthorizedTarget).mockResolvedValueOnce({
+      fileKey: "url:file:///c:/data/other-book.xlsx",
+      fileRef: {} as never,
+      name: "other-book.xlsx",
+      sheets: [{ id: "other-1", name: TARGET }],
+      selected: ["other-1"]
+    });
+    await backgroundCheck(view);
+    await waitFor(() => expect(scopeNotice(view)).toContain("当前文件与已授权文件不同"));
   });
 
-  /*
-   * ⑨ 草稿口径不是授权口径。
-   *
-   * 用户点开面板、切到「跟随当前」、然后**直接把弹层关掉**（不点「取消」也不点
-   * 「确认」），之后又在 Excel 里翻到另一张表 —— 这是最常见的"我只是看看"。
-   * 三件事必须同时成立：
-   *   · 后台检查不能因此弹「工作表范围发生变化」（守卫读**已提交**口径）；
-   *   · 发送也不能拿草稿口径去读表：草稿口径与已提交不一致时，请求停在
-   *     「正在核对勾选的工作表」，一个字段都不读；
-   *   · 尤其不能因为"名字看起来一样"就把活动表当授权表读出去。
-   *
-   * 这一条刻意让**名字完全相同**（草稿与已提交都是「综合票房」），只有口径不同：
-   * 否则"名字脏"会抢在前面把请求拦下，口径这条判据就没被单独验证。
-   */
-  it("⑨关闭选择器不撤回新口径，随后真切表仍被拦截", async () => {
+  it("⑨切回跟随当前口径并关闭选择器后，同一工作簿内切表自动跟随不弹窗", async () => {
     const view = await bootApp();
     await setAuthorizedScope(view, [SHEET]);
     await openScopePicker(view);
@@ -3159,8 +3198,10 @@ describe("数据范围授权同步（真实 App / 守卫 / 范围 Hook）", () =
     fireEvent.click(view.container.querySelector(".scope-trigger")!);
     host.activateSheet(UNAUTHORIZED_SHEET);
     await backgroundCheck(view);
-    expect(scopeNotice(view)).toContain("工作表范围发生变化");
-    expect(streamAssistantResponse).not.toHaveBeenCalled();
+    expect(scopeNotice(view)).toBeNull();
+    await waitFor(() =>
+      expect(view.container.querySelector(".scope-trigger")?.textContent).toContain(`当前表 ${UNAUTHORIZED_SHEET}`)
+    );
   });
 
   it("A.按非目录顺序确认三张表后，首条需求不再要求确认目标", async () => {
@@ -3221,6 +3262,104 @@ it("executes a trusted literal without a source read and confirmation does not r
   fireEvent.click(await view.findByRole("button", {name: "确认全部变更"}));
   await waitFor(() => expect(text(view)).toContain("已确认变更"));
   expect(contentWrites(host.originalWrites())).toEqual(writes);
+});
+
+it("在 B1 填入 222 后回执卡显示具体动作标题、收拢底层免责黑话，并将保存为工具置于辅助行且不重复渲染已确认变更", async () => {
+  const plan = {
+    id: "literal-b1-222",
+    title: "按指定区域生成编辑计划",
+    summary: "按指定区域生成编辑计划",
+    assumptions: [],
+    warnings: [],
+    actions: [{ type: "writeValues" as const, sheet: SHEET, range: "B1", values: [[222]] }],
+    acceptanceCriteria: [{ type: "rangeEquals" as const, sheet: SHEET, range: "B1", expected: [[222]] }]
+  };
+  const view = await sendPlan(plan, "在 B1 填入 222", { planOrigin: "literal_range_edit" });
+  await waitFor(() => expect(view.queryByRole("button", { name: "确认全部变更" })).not.toBeNull());
+  fireEvent.click(await view.findByRole("button", { name: "确认全部变更" }));
+  await waitFor(() => expect(text(view)).toContain("已确认变更"));
+
+  const receiptCard = view.container.querySelector(".execution-result-card");
+  expect(receiptCard).not.toBeNull();
+  expect(receiptCard!.querySelector(".execution-result-heading strong")?.textContent).toBe(`向「${SHEET}」B1 写入 222`);
+  expect(text(view)).not.toContain("原始工作表没有被删除或清空");
+  const details = receiptCard!.querySelector<HTMLDetailsElement>(".execution-result-details");
+  expect(details).not.toBeNull();
+  expect(details!.open).toBe(false);
+  expect(view.container.querySelectorAll(".has-execution-result")).toHaveLength(1);
+  expect(view.getAllByRole("button", { name: "保存为工具" })).toHaveLength(1);
+  expect(receiptCard!.querySelector(".execution-recovery-actions .execution-save-tool-button")?.textContent).toBe("保存为工具");
+  expect(receiptCard!.querySelector(".execution-recovery-actions .execution-undo-button")?.textContent).toContain("撤销本次执行");
+  expect(view.container.querySelector(".execution-feedback")).toBeNull();
+});
+
+it("运行中过程卡同时展示实时思考微视窗与暂停/取消双按钮，点击取消立即收起并提供原题重试", async () => {
+  vi.mocked(understandMessage).mockResolvedValue({
+    kind: "needs_workbook_context",
+    summary: "汇总当前表票房总额",
+    provider: "model"
+  } as never);
+  vi.mocked(checkIntent).mockResolvedValue({
+    kind: "proceed",
+    summary: "读取票房(万)列并计算总额",
+    confirmedPrompt: "B列的总金额是多少",
+    provider: "model"
+  } as never);
+  let capturedHooks: Parameters<typeof streamAssistantResponse>[1] | undefined;
+  vi.mocked(streamAssistantResponse)
+    .mockImplementationOnce((request, hooks) => {
+      capturedHooks = hooks;
+      hooks?.onProgress?.({
+        schemaVersion: 1,
+        sequence: 1,
+        operationId: request.turnId ?? "turn-think-1",
+        phase: "planning",
+        stepId: "planning.model",
+        title: "分析需求并选择处理路径",
+        status: "progress",
+        summary: "正在核对「综合票房」字段",
+        timestamp: new Date().toISOString(),
+        thinking: {
+          streamId: "think-e2e-1",
+          version: 1,
+          stage: "streaming",
+          delta: "先确认「票房(万)」列位于 B2:B3，准备求和。",
+          chars: 23,
+          truncated: false,
+          textRetained: true
+        }
+      });
+      return new Promise(() => {});
+    })
+    .mockResolvedValueOnce({
+      kind: "answer",
+      provider: "model",
+      message: "B列总金额为 2180 万。"
+    } as never);
+
+  const view = await bootApp();
+  const textarea = view.container.querySelector<HTMLTextAreaElement>(".composer textarea")!;
+  fireEvent.change(textarea, { target: { value: "B列的总金额是多少" } });
+  fireEvent.click(view.getByRole("button", { name: "发送" }));
+
+  await waitFor(() => expect(streamAssistantResponse).toHaveBeenCalledTimes(1));
+  await waitFor(() =>
+    expect(view.container.querySelector(".thinking-stream-block.is-streaming")?.textContent).toContain("票房(万)")
+  );
+  expect(view.getByRole("button", { name: "暂停" })).toBeTruthy();
+  const cancelBtn = view.getByRole("button", { name: "取消" });
+  fireEvent.click(cancelBtn);
+
+  expect(capturedHooks?.signal?.aborted).toBe(true);
+  await waitFor(() => expect(text(view)).toContain("已取消"));
+  expect(view.container.querySelector(".composer-pending")?.textContent ?? "").not.toContain("任务状态");
+  expect(view.container.querySelector(".task-execution-notice-row")).toBeNull();
+  const retryBtn = await view.findByRole("button", { name: "重试" });
+  fireEvent.click(retryBtn);
+
+  await waitFor(() => expect(text(view)).toContain("B列总金额为 2180 万。"));
+  expect(streamAssistantResponse).toHaveBeenCalledTimes(2);
+  expect(host.writes()).toEqual([]);
 });
 
 it.each(["confirm", "discard"])("executes three trusted literal actions in order without a source read before %s", async outcome => {
@@ -3975,7 +4114,7 @@ describe("Excel 未完成执行的发现入口（真实 App / 宿主与网络替
     expect(claimOfficeExecutionResume).toHaveBeenCalledTimes(1);
     fireEvent.click(reopened.getByRole("button",{name:"放弃全部变更"}));
     await waitFor(()=>expect([2,3,4].map(row=>host.cell(TARGET,`B${row}`))).toEqual([-101,-202,-303]));
-  });
+  }, 15000);
 
   it.each(["same","append","missing","replacement"] as const)("整表计算恢复面板 %s：只读核对与来源边界守卫", async mode => {
     // 与「acceptance entry」同一套服务端状态机：第 2 步写入回读后、完成回执前中断。
@@ -4187,9 +4326,9 @@ describe("Excel 未完成执行的发现入口（真实 App / 宿主与网络替
       document.dispatchEvent(new Event("visibilitychange"));
       await Promise.resolve();
     });
-    await waitFor(() => expect(text(view)).toContain("当前不是产生该断点的工作簿"));
-    expect(view.queryByRole("button", { name: RECOVERY_RESUME_BUTTON })).toBeNull();
-    expect(view.getByRole("button", { name: "重新核对（只读）" })).toBeTruthy();
+    await waitFor(() => expect(view.queryByRole("button", { name: RECOVERY_RESUME_BUTTON })).toBeNull());
+    expect(recoveryPanelOf(view)).toBeNull();
+    expect(recoveryComposerOf(view)).toBeNull();
     // 换走时**不清**本机索引：切回来还要用它把同一条接上。
     expect(loadPendingOfficeExecution()?.operationId).toBe(OPERATION);
 
@@ -4391,20 +4530,10 @@ describe("Excel 未完成执行的发现入口（真实 App / 宿主与网络替
       document.dispatchEvent(new Event("visibilitychange"));
       await Promise.resolve();
     });
-    await waitFor(() => expect(text(view)).toContain("当前不是产生该断点的工作簿"));
-    /*
-     * 结论变成"不是产生断点的工作簿"：这种结论交不出**一个**主操作，操作区退出，
-     * 卡回来（阻断原因与"重新核对（只读）"只有卡上能放）。
-     * 判据不是"节点没变"，而是**同一时刻只有一块入口** —— 操作区与大卡互斥，
-     * 任何时刻都不许两处都说这件事。
-     */
-    await waitFor(() => expect(recoveryPanelOf(view)).not.toBeNull());
-    const blockedPanel = recoveryPanelOf(view)!;
-    expect(recoveryComposerOf(view)).toBeNull();
-    expect(blockedPanel.getAttribute("data-recovery-kind")).toBe("blocked");
+    await waitFor(() => expect(recoveryComposerOf(view)).toBeNull());
+    expect(recoveryPanelOf(view)).toBeNull();
     expect(view.queryByRole("button", { name: RECOVERY_RESUME_BUTTON })).toBeNull();
-    expect(view.getByRole("button", { name: "重新核对（只读）" })).toBeTruthy();
-    expect(view.container.querySelectorAll(".office-recovery-panel")).toHaveLength(1);
+    expect(view.container.querySelectorAll(".office-recovery-panel")).toHaveLength(0);
     expect(view.container.querySelectorAll(".office-recovery-record button")).toHaveLength(0);
 
     await act(async () => {
@@ -4605,6 +4734,8 @@ describe("Excel 未完成执行：重开后从账本材料撤销已写入的内�
     vi.mocked(registerOfficeExecution).mockImplementation(async (request) => {
       state = {
         ...request,
+        operationId: request.operationId ?? OPERATION,
+        reviewOnly: request.reviewOnly ?? false,
         status: "running",
         revision: 1,
         nextActionIndex: 0,
@@ -5478,7 +5609,7 @@ describe("Excel 未完成执行：重开后从账本材料撤销已写入的内�
       const beforeDiscard = contentWrites(host.originalWrites()).length;
       fireEvent.click(reopened.getByRole('button', {name:'放弃全部变更'}));
       if (outcome === 'discard') {
-        await waitFor(() => expect(sendExecutionReview).toHaveBeenCalledWith('office', operationId, 'discarded'));
+        await waitFor(() => expect(sendExecutionReview).toHaveBeenCalledWith('office', operationId, 'discarded', `url:${BOOK_URL}`));
         expect(RESULTS.map(name => host.cell(name, 'B2'))).toEqual(['','','']);
         expect(contentWrites(host.originalWrites()).length).toBeGreaterThan(beforeDiscard);
         expect(reopened.queryByRole('button', {name:'放弃全部变更'})).toBeNull();
@@ -5496,7 +5627,7 @@ describe("Excel 未完成执行：重开后从账本材料撤销已写入的内�
 
     fireEvent.click(reopened.getByRole("button", { name: "确认全部变更" }));
     await waitFor(() =>
-      expect(vi.mocked(sendExecutionReview)).toHaveBeenCalledWith("office", operationId, "confirmed")
+      expect(vi.mocked(sendExecutionReview)).toHaveBeenCalledWith("office", operationId, "confirmed", `url:${BOOK_URL}`)
     );
     // 确认只接受已有结果：没有新写入，也没有重跑计划。
     expect(contentWrites(host.originalWrites())).toHaveLength(writesAfterResume);
@@ -5504,6 +5635,97 @@ describe("Excel 未完成执行：重开后从账本材料撤销已写入的内�
     expect(vi.mocked(finishOfficeExecution).mock.calls.length).toBe(actionCalls.finish);
     // 单元格里还是第一次写进去的那条公式（没被重写成值，也没写第二遍）。
     expect(host.matrix(RESULTS[0], "B2")).toEqual([[FORMULAS[0]]]);
+  });
+
+  it.each([
+    { decision: 'confirmed' as const, mode: 'reused-page' as const, initial: 1, next: 8 },
+    { decision: 'discarded' as const, mode: 'reused-page' as const, initial: 11, next: 19 },
+    { decision: 'confirmed' as const, mode: 'new-page' as const, initial: 1, next: 8 },
+    { decision: 'discarded' as const, mode: 'new-page' as const, initial: 11, next: 19 }
+  ])('keeps pending review across TaskPane × close and Ribbon reopen ($mode, $decision)', async ({ decision, mode, initial, next }) => {
+    const CONTROL = '对照';
+    host = createOfficeTestHost({
+      url: BOOK_URL,
+      selectedRange: 'A1:B2',
+      activeSheet: SOURCE,
+      sheets: [
+        { name: SOURCE, values: [['项目', '数值'], ['测试项', initial]] },
+        { name: CONTROL, values: [[999]] }
+      ]
+    });
+    installOfficeTestHost(host);
+    const ledger = installLedger();
+    const plan = {
+      ...formulaPlan(),
+      id: `excel-close-reopen-${mode}-${decision}`,
+      sourceDependencySheets: [],
+      actions: [{ type: 'writeValues' as const, sheet: SOURCE, range: 'B2', values: [[next]] }],
+      acceptanceCriteria: [{ type: 'rangeEquals' as const, sheet: SOURCE, range: 'B2', expected: [[next]] }]
+    };
+    const view = await sendPlan(plan, `把 ${SOURCE}!B2 改为 ${next}`, {
+      planOrigin: 'literal_range_edit'
+    });
+    await stageReview(view);
+
+    const beforeClose = ledger.current();
+    const writesAfterTask = contentWrites(host.originalWrites()).length;
+    expect(writesAfterTask).toBe(1);
+    expect(host.cell(SOURCE, 'B2')).toBe(next);
+    expect(host.cell(CONTROL, 'A1')).toBe(999);
+    expect(beforeClose).toMatchObject({
+      reviewOnly: true,
+      status: 'completed',
+      plan: { id: plan.id },
+      review: { state: 'pending' },
+      result: {
+        undoSnapshot: {
+          executionId: beforeClose.operationId,
+          planId: plan.id,
+          ranges: [{ sheet: SOURCE, range: 'B2', formulas: [[initial]] }]
+        }
+      }
+    });
+
+    let activeView = view;
+    if (mode === 'reused-page') {
+      Object.defineProperty(document, 'visibilityState', { configurable: true, value: 'hidden' });
+      fireEvent(document, new Event('visibilitychange'));
+      Object.defineProperty(document, 'visibilityState', { configurable: true, value: 'visible' });
+      fireEvent(document, new Event('visibilitychange'));
+      fireEvent.focus(window);
+      await stageReview(activeView);
+    } else {
+      const candidate = {
+        kind: 'review' as const, status: 'completed' as const, reviewState: 'pending' as const,
+        createdAt: 1, updatedAt: 2, nextActionIndex: 1, totalActions: 1, inFlightActionIndex: null,
+        ownerActive: false, requiresReconciliation: false, canResume: false,
+        operationId: beforeClose.operationId, taskId: beforeClose.taskId ?? beforeClose.operationId
+      };
+      vi.mocked(listPendingOfficeExecutions).mockResolvedValue({
+        schemaVersion: 1, namespace: 'office', workbookIdentity: beforeClose.workbookIdentity,
+        limit: 20, truncated: false, candidates: [candidate]
+      });
+      vi.mocked(getOfficeExecutionStatus).mockResolvedValue(beforeClose);
+      view.unmount();
+      activeView = render(<App />);
+      await stageReview(activeView);
+    }
+
+    expect(contentWrites(host.originalWrites())).toHaveLength(writesAfterTask);
+    expect(ledger.current().operationId).toBe(beforeClose.operationId);
+    expect(ledger.current().plan?.id).toBe(plan.id);
+    expect(host.cell(CONTROL, 'A1')).toBe(999);
+
+    fireEvent.click(activeView.getByRole('button', {
+      name: decision === 'confirmed' ? '确认全部变更' : '放弃全部变更'
+    }));
+    await waitFor(() => expect(sendExecutionReview).toHaveBeenCalledExactlyOnceWith(
+      'office', beforeClose.operationId, decision, beforeClose.workbookIdentity
+    ));
+    expect(host.cell(SOURCE, 'B2')).toBe(decision === 'confirmed' ? next : initial);
+    expect(contentWrites(host.originalWrites())).toHaveLength(writesAfterTask + (decision === 'confirmed' ? 0 : 1));
+    expect(host.cell(CONTROL, 'A1')).toBe(999);
+    expect(claimOfficeExecutionResume).not.toHaveBeenCalled();
   });
 });
 

@@ -65,6 +65,7 @@ class BoundLiteralSession(SessionReviewMarks):
         self.cell = None
         self.sheet = None
         self.plan: AnalysisPlan | None = None
+        self.calculated_task_id: str | None = None
         self.before: tuple[Any, Any, bool] | None = None
         self.after: tuple[Any, Any, bool] | None = None
         self.write_calls = self.restore_calls = 0
@@ -124,6 +125,91 @@ class BoundLiteralSession(SessionReviewMarks):
         self.verify()
         return result
 
+    def verify_calculated_result(self, plan: AnalysisPlan, task_id: str) -> dict[str, Any]:
+        """Read-only proof that a single-cell computed write is still bound to its
+        authorization, source and still-valid result reference. No setter, no state
+        transition, no before-copy: this is a zero-business-write gate, not a prepare.
+
+        The stable worksheet identity comes from the connection-retained object
+        references (`verify()`), not from SId — which this ET host does not expose.
+        This is a *session-scoped* identity only; it does not, and cannot, stand in
+        for the cross-reopen SId persistence that the durable write path still requires.
+        """
+        from .local_results import local_results
+        from .calculated_evidence import input_fingerprint
+        from .result_plan import compiled_result_plan_seal
+        self.verify()
+        caps = capabilities()
+        if (not caps['wpsWrite']['enabled'] or 'writeValues' not in caps['wpsWrite']['allowedActions']
+                or 'writeValues' not in caps['wpsNativeSession']['allowedActions']):
+            raise NativeSessionError('SESSION_CAPABILITY_DISABLED')
+        # Shape guard: one writeValues action on a single cell, a result ref, and a
+        # single-source calculated evidence receipt. Anything else falls through to the
+        # existing (SId-gated) durable path and must not be widened here.
+        if (self.state not in {"authorized", "prepared"} or len(plan.actions) != 1 or not plan.localResultRef
+                or plan.calculatedResultEvidence is None or len(plan.calculatedResultEvidence.sources) != 1):
+            raise NativeSessionError("SESSION_CALCULATED_SCOPE")
+        action = plan.actions[0]
+        if action.type != "writeValues" or action.sheet not in self.sheets:
+            raise NativeSessionError("SESSION_SCOPE")
+        match = re.fullmatch(r"\$?([A-Za-z]{1,3})\$?([1-9][0-9]{0,6})(?::\$?\1\$?\2)?", action.range)
+        if not match or len(action.values) != 1 or len(action.values[0]) != 1:
+            raise NativeSessionError("SESSION_SINGLE_CELL_ONLY")
+        source = plan.calculatedResultEvidence.sources[0]
+        if source.sheetName == action.sheet:
+            raise NativeSessionError("SESSION_CALCULATED_SCOPE")
+        # 1. The result reference must still resolve, for this exact task. `resolve`
+        #    returns None on ownership mismatch, TTL expiry or authorization-revision
+        #    change — each is a distinct "the old ref is no longer valid" fact.
+        item = local_results.resolve(task_id, plan.localResultRef)
+        if item is None:
+            raise NativeSessionError("SESSION_RESULT_REF_INVALID")
+        identity = 'wps-path:' + str(self.workbook.FullName).lower()
+        if not local_results.claim_accepts(task_id, host_id='wps-et',
+                workbook_name=str(self.workbook.Name), workbook_identity=identity):
+            raise NativeSessionError("SESSION_RESULT_REF_INVALID")
+        if compiled_result_plan_seal(plan) not in item.compiled_plan_seals:
+            raise NativeSessionError("SESSION_CALCULATED_PLAN_UNVERIFIED")
+        if (not item.calculation_sources or
+                [s.model_dump(exclude_none=True) for s in plan.calculatedResultEvidence.sources] != item.calculation_sources):
+            raise NativeSessionError("SESSION_CALCULATED_PLAN_UNVERIFIED")
+        # 2. The value being written must be exactly the value this ref points to.
+        #    This is what prevents a disguised literal from being written as if it
+        #    were a freshly computed result.
+        if item.rows != action.values:
+            raise NativeSessionError("SESSION_RESULT_REF_INVALID")
+        # 3. The source sheet must still be authorized and its current value must
+        #    match the fingerprint the coordinator minted when the result was computed.
+        if source.sheetName not in self.sheets:
+            raise NativeSessionError("SESSION_SCOPE")
+        sheet = self.sheets[source.sheetName]
+        match_src = re.fullmatch(r"\$?([A-Za-z]{1,3})\$?([1-9][0-9]{0,6})(?::\$?([A-Za-z]{1,3})\$?([1-9][0-9]{0,6}))?", source.range)
+        if not match_src:
+            raise NativeSessionError("SESSION_CALCULATED_SCOPE")
+        try:
+            host_range = sheet.Range(source.range)
+        except Exception as exc:  # a read failure must not be mistaken for "unchanged"
+            raise NativeSessionError("SESSION_NATIVE_UNAVAILABLE") from exc
+        value2 = host_range.Value2
+        # A 1-column or 1-row host read may come back flat; normalize to a column matrix
+        # before fingerprinting so it matches the coordinator's input receipt shape.
+        if isinstance(value2, (list, tuple)):
+            flat = [v for v in value2]
+            if all(not isinstance(v, (list, tuple)) for v in flat):
+                value2 = [[v] for v in flat]
+        rows = [[v for v in value2]] if (value2 and not isinstance(value2[0], (list, tuple))) else [list(row) for row in value2]
+        try:
+            current = input_fingerprint(rows)
+        except Exception:
+            raise NativeSessionError("SESSION_NATIVE_UNAVAILABLE")
+        if current != source.valueFingerprint:
+            raise NativeSessionError("SESSION_SOURCE_CHANGED")
+        # Re-verify after the reads: identity may have changed during the source read.
+        self.verify()
+        return {"state": "verified", "sheet": action.sheet, "range": action.range,
+                "resultRef": plan.localResultRef, "sourceSheet": source.sheetName,
+                "sourceRange": source.range}
+
     def prepare(self, plan: AnalysisPlan, trusted_literal: bool) -> dict[str, Any]:
         self.verify()
         caps=capabilities()
@@ -150,6 +236,36 @@ class BoundLiteralSession(SessionReviewMarks):
         expected = _scalar(action.values[0][0])
         if isinstance(expected, str) and expected.startswith(("=", "+", "-", "@")):
             raise NativeSessionError("SESSION_LITERAL_FORMULA_AMBIGUOUS")
+        return self._bind_and_capture(plan, action, expected)
+
+    def prepare_calculated(self, plan: AnalysisPlan, task_id: str) -> dict[str, Any]:
+        """Computed single-cell write: verify the result binding (source, target,
+        still-valid ref) with zero writes, then bind the target and capture the
+        before-copy exactly like the literal path. The value is written by the
+        shared `commit`; it is never baked in as a disguised literal.
+        """
+        self.verify()
+        caps=capabilities()
+        if (not caps['wpsWrite']['enabled'] or 'writeValues' not in caps['wpsWrite']['allowedActions']
+            or 'writeValues' not in caps['wpsNativeSession']['allowedActions']
+            or capability_int('wpsNativeSession','maxCells')<1):
+            raise NativeSessionError('SESSION_CAPABILITY_DISABLED')
+        if self.state != "authorized":
+            raise NativeSessionError("SESSION_ALREADY_PREPARED")
+        # Zero-write gate first: prove target + source + ref before binding a cell.
+        self.verify_calculated_result(plan, task_id)
+        action = plan.actions[0]
+        match = re.fullmatch(r"\$?([A-Za-z]{1,3})\$?([1-9][0-9]{0,6})(?::\$?\1\$?\2)?", action.range)
+        if not match or len(action.values) != 1 or len(action.values[0]) != 1:
+            raise NativeSessionError("SESSION_SINGLE_CELL_ONLY")
+        expected = _scalar(action.values[0][0])
+        if isinstance(expected, str) and expected.startswith(("=", "+", "-", "@")):
+            raise NativeSessionError("SESSION_LITERAL_FORMULA_AMBIGUOUS")
+        result = self._bind_and_capture(plan, action, expected)
+        self.calculated_task_id = task_id
+        return result
+
+    def _bind_and_capture(self, plan: AnalysisPlan, action: Any, expected: Any) -> dict[str, Any]:
         self.sheet = self.sheets[action.sheet]
         self.cell = self.sheet.Range(action.range)  # only from retained authorized sheet
         self.verify()
@@ -223,6 +339,7 @@ class BoundLiteralSession(SessionReviewMarks):
         self.copy_window=copy.Windows.Item(1)
         self.copy_window.Visible=False
         self.original_window.Activate()
+        self.sheet.Activate()
         if not _matches(self._read(),self.before):raise NativeSessionError('SESSION_BEFORE_CHANGED')
 
     def commit(self) -> dict[str, Any]:
@@ -236,6 +353,8 @@ class BoundLiteralSession(SessionReviewMarks):
         if self.workbook.ReadOnly is not False or self.sheet.ProtectContents is not False or self.cell.MergeCells is not False:
             raise NativeSessionError("SESSION_NOT_WRITABLE")
         self.verify()
+        if self.calculated_task_id is not None:
+            self.verify_calculated_result(self.plan, self.calculated_task_id)
         self.state = "applying"  # an exception after this point never auto retries
         self.write_calls += 1
         self.cell.Value2 = self.plan.actions[0].values[0][0]
@@ -268,6 +387,19 @@ class BoundLiteralSession(SessionReviewMarks):
             raise NativeSessionError('SESSION_COPY_CHANGED')
         if not _matches((_scalar(self.copy_cell.Value2),_scalar(self.copy_cell.Formula),self.copy_cell.HasFormula),self.before):
             raise NativeSessionError('SESSION_COPY_CHANGED')
+
+    def _verify_write_boundary(self) -> None:
+        self._verify_copy()
+        if self.state != "verified" or self.after is None or not _matches(self._read(), self.after):
+            raise NativeSessionError("SESSION_RESULT_CHANGED")
+
+    def _write_progress(self) -> dict[str, Any]:
+        from .models import WpsNativeWriteProgress
+        return WpsNativeWriteProgress(
+            totalActions=1,
+            verifiedActions=1 if self.state == "verified" else 0,
+            inFlightActionIndex=0 if self.state == "applying" else None,
+        ).model_dump()
 
     def _verify_panel_windows(self):
         self._verify_copy()
@@ -416,11 +548,25 @@ class BoundLiteralSession(SessionReviewMarks):
 
 class StaSessionWorker:
     """Queue only fixed operations; no callable or code supplied by the client."""
-    def __init__(self, binder: Callable[..., BoundLiteralSession], recovery_card_factory=None):
+    def __init__(self, binder: Callable[..., BoundLiteralSession], recovery_card_factory=None,
+                 retain_frozen: bool | None = None):
         self.alive = threading.Event(); self.alive.set()
         self.page = threading.Event(); self.page.set()
         self._initial_commit = False
+        # A verified commit may precede delivery of its final page response.
+        # Retain only its review capability, never a new page's write authority.
+        self._completed_review_deadline = None
+        self._completed_commit = False
         self.recovery_card_factory = recovery_card_factory
+        # 保留冻结任务是**账本事实**，画原生卡只是一种 UI。两者不互相冒充：
+        # 没有卡时仍然保留（可由 recoveryStatus 查到、仍然挡住同一本簿的第二次
+        # authorize），只是没有"点一下就续写"的入口 —— 续写入口仍只有卡那一个，
+        # 这里不制造第二个触发器。默认沿用旧行为（有卡即保留），调用方可显式打开。
+        self.retain_frozen = (recovery_card_factory is not None) if retain_frozen is None else bool(retain_frozen)
+        # disconnect() 那一刻的判定要**记住**：2/3 冻结时 `_initial_commit` 为真、而
+        # 异常退栈后它又被清掉，之后再问"该不该保留"会得到 False。保留是一次决定，不是一个可重算的函数。
+        self._retained = False
+        self._hold_deadline = None
         self.execution_id = None
         self.review_key = None
         self._scope = None
@@ -448,12 +594,28 @@ class StaSessionWorker:
         with self.lock:
             self.page.clear()
             self.alive.clear()  # visible to the owner BEFORE the next cell operation
+            self._completed_review_deadline = None
+            self._retained = False
+            self._hold_deadline = None
             self.commands.put(None)
+
+    def _retains_frozen_task(self) -> bool:
+        """保留判据只读**任务事实**：能力开关、会话仍活、有 executionId、且仍在既有截止时间内。
+
+        这里刻意不读 `recovery_card_factory`：能不能画卡是 UI 的事，不是账本的事。
+        """
+        if not self.retain_frozen or not self.alive.is_set() or self.execution_id is None:
+            return False
+        if self._initial_commit:
+            return True
+        return (self._completed_review_deadline is not None
+                and time.monotonic() < self._completed_review_deadline)
 
     def disconnect(self) -> bool:
         with self.lock:
             self.page.clear()  # held host objects stay alive; the old page's write right stops immediately.
-            if self.recovery_card_factory is not None and self.execution_id is not None and self._initial_commit:
+            if self._retains_frozen_task():
+                self._retained = True
                 return True
             self.alive.clear()
             self.commands.put(None)
@@ -468,15 +630,63 @@ class StaSessionWorker:
                 self.commands.put((f'review:{operation}', payload, future))
         return future
 
+    def withdraw_recovery(self, command):
+        """Serialize withdrawal with native card polling; acknowledge after the owner decides."""
+        future = Future()
+        with self.lock:
+            if not self.alive.is_set():
+                status = self.recovery_status or {}
+                future.set_result(status if status.get('state') == 'scope_withdrawn' else {'state': 'inactive'})
+            else:
+                self.commands.put(('withdrawRecovery', command, future))
+        return future
+
+    def _withdrawal_key(self):
+        return hashlib.sha256(('withdrawRecovery:' + self.review_key).encode()).hexdigest()
+
+    def _withdraw_recovery(self, session, command):
+        if command.recovery.executionId != self.execution_id or self._scope.workbookPathHash != command.recovery.workbookPathHash:
+            raise NativeSessionError('SESSION_RECOVERY_WITHDRAW_UNAUTHORIZED')
+        if session.state not in ('prepared', 'frozen'):
+            # A native click that completed first keeps its existing review.
+            return {'state': 'inactive'}
+        if not self.review_key or not secrets.compare_digest(self._withdrawal_key(), command.withdrawalKey):
+            raise NativeSessionError('SESSION_RECOVERY_WITHDRAW_UNAUTHORIZED')
+        remaining = {(sheet.index, sheet.name) for sheet in command.remainingSheets}
+        if all((sheet.index, sheet.name) in remaining for sheet in self._scope.sheets):
+            return {'state': 'scope_retained', 'executionId': self.execution_id}
+        self.recovery_status = self._recovery_summary(session, 'scope_withdrawn')
+        self.revoke()
+        return self.recovery_status
+
     def owns_recovery(self):
         with self.lock:
-            return self.recovery_card_factory is not None and self.alive.is_set() and (
-                self._initial_commit or not self.page.is_set())
+            if not self.retain_frozen or not self.alive.is_set():
+                return False
+            if self._initial_commit:
+                return True
+            now = time.monotonic()
+            if not self.page.is_set():
+                deadline = self._review_deadline or self._completed_review_deadline
+                return deadline is None or now < deadline
+            # Protect the completed result even before the original socket's
+            # disconnect arrives. A new authorize must not revoke its owner.
+            return self._completed_review_deadline is not None and now < self._completed_review_deadline
 
     def close_review(self):
         if self.recovery_status and self.recovery_status['state'] in ('pending', 'reviewing'):
-            self.recovery_status = {**self.recovery_status, 'state': 'unavailable'}
+            self.recovery_status = self._mark_unavailable(self.recovery_status)
         self.revoke()
+
+    @staticmethod
+    def _mark_unavailable(status):
+        """入口一停就**同时**收回 `resumeEntryAvailable`。
+
+        状态和这个字段说的是同一件事（"现在还能不能接回去"），分开改必然会漂：
+        只把 state 改成 `unavailable` 而留着 `resumeEntryAvailable: True`，面板就会拿着
+        一句自相矛盾的话去指导用户。
+        """
+        return {**status, 'state': 'unavailable', 'resumeEntryAvailable': False}
 
     @staticmethod
     def _verify_recovery_document(session):
@@ -486,13 +696,44 @@ class StaSessionWorker:
         if session.original_window is None or not session.same(session.application.ActiveWindow, session.original_window):
             raise NativeSessionError('SESSION_RECOVERY_ACTIVE_WINDOW_CHANGED')
 
-    def _show_recovery(self, session):
+    @staticmethod
+    def _frozen_checkpoint_ready(session) -> bool:
+        """冻结检查点的**形状**判据（只读会话对象，不读宿主）。
+
+        "能不能开卡""面板能不能说还有几步"都读这一份：卡是 UI、保留是账本，但两者对
+        "什么算冻结"必须是同一个判断，否则面板会照着另一种口径描述同一件事。
+        """
         from .wps_multisheet_session import MultiSheetLiteralSession
-        if (not isinstance(session, MultiSheetLiteralSession) or len(session.targets) < 2 or session.write_in_flight
-                or not 0 < session.verified_actions < len(session.targets) or session.state != 'frozen'):
+        return (isinstance(session, MultiSheetLiteralSession) and len(session.targets) >= 2
+                and not session.write_in_flight and 0 < session.verified_actions < len(session.targets)
+                and session.state == 'frozen')
+
+    def _verify_frozen_recovery(self, session) -> None:
+        """冻结检查点的公共核验：checkpoint 形状 + 原簿/原窗口 + 已授权工作表写边界。
+
+        有卡与没卡都走这一份：**保留条件不因 UI 存不存在而变松**。
+        """
+        if not self._frozen_checkpoint_ready(session):
             raise NativeSessionError('SESSION_RECOVERY_CHECKPOINT_UNAVAILABLE')
         self._verify_recovery_document(session)
         session._verify_write_boundary()
+
+    def _hold_frozen(self, session) -> None:
+        """没有原生卡时的保留：只核验、只留状态，**不开续写通道**。
+
+        冻结任务能被查到、能挡住同一本簿的第二次 authorize，但"继续"仍只能由卡上那一下
+        触发（`_poll_recovery`）。这里不制造第二个触发器，否则任何拿到 executionId 的
+        上下文都能续写。截止时间沿用卡那一档（`recoveryCardSeconds`），不因为没画卡就变长。
+        """
+        if self._hold_deadline is None:
+            self._hold_deadline = min(session.expires,
+                                      time.monotonic() + capability_int('wpsNativeSession', 'recoveryCardSeconds'))
+        elif time.monotonic() >= self._hold_deadline:
+            raise NativeSessionError('SESSION_RECOVERY_CARD_EXPIRED')
+        self._verify_frozen_recovery(session)
+
+    def _show_recovery(self, session):
+        self._verify_frozen_recovery(session)
         card = self.recovery_card_factory(session, NativeSessionError)
         card.open(session)
         return card
@@ -508,6 +749,43 @@ class StaSessionWorker:
             self.recovery_status = self._recovery_summary(session, 'pending')
             logger.info('wps_native_recovery session=%s outcome=continued writes=%s', self.diagnostic_id, receipt['writeCalls'])
             return False
+        return True
+
+    def _issue_review_capability(self, result: dict[str, Any]) -> None:
+        self.execution_id = str(uuid.uuid4())
+        self.review_key = secrets.token_hex(24)
+        self._prepared_review = dict(result)
+        result['executionId'] = self.execution_id
+        result['reviewKey'] = self.review_key
+        result['withdrawalKey'] = self._withdrawal_key()
+
+    def _recover_completed_review(self, session) -> bool:
+        """All setters read back before page loss: recover review, not execution."""
+        from .wps_multisheet_session import MultiSheetLiteralSession
+        targets = getattr(session, 'targets', ())
+        if targets:
+            if (not isinstance(session, MultiSheetLiteralSession) or len(targets) < 2
+                    or session.write_in_flight or session.verified_actions != len(targets)
+                    or session.state not in ('verified', 'frozen')):
+                return False
+        elif (session.plan is None or len(session.plan.actions) != 1 or session.write_calls != 1
+                or session.state != 'verified' or not self._completed_commit):
+            return False
+        self._verify_recovery_document(session)
+        session._verify_write_boundary()
+        deadline = self._completed_review_deadline
+        if deadline is None:
+            # Disconnect can also occur after the last readback but before the
+            # initial commit returns and records its completion deadline.
+            deadline = min(session.expires, time.monotonic() + capability_int('wpsNativeSession','recoveryReviewSeconds'))
+        if time.monotonic() >= deadline:
+            raise NativeSessionError('SESSION_RECOVERY_REVIEW_EXPIRED')
+        session.state = 'verified'
+        session.inspect()
+        self._review_deadline = deadline
+        self.recovery_status = self._recovery_summary(session, 'pending')
+        logger.info('wps_native_recovery session=%s outcome=completed_review writes=%s',
+                    self.diagnostic_id, session.write_calls)
         return True
 
     def _review_operation(self, session, operation, data):
@@ -532,7 +810,7 @@ class StaSessionWorker:
             raise NativeSessionError('SESSION_RECOVERY_REVIEW_UNAUTHORIZED')
         session.verify()
         if operation == 'inspect': return session.inspect()
-        if operation == 'discard': return session._discard_owned_write(session._write_generation)
+        if operation == 'discard': return session._discard_owned_write(session._write_generation) if getattr(session, 'targets', ()) else session.discard()
         if operation == 'mark': return session.mark_review()
         if operation == 'clearMarks': return session.clear_review_marks()
         if operation == 'readPanelComparison': return session.read_panel_comparison()
@@ -554,9 +832,29 @@ class StaSessionWorker:
             return self.recovery_status
         raise NativeSessionError('SESSION_OPERATION_UNSUPPORTED')
 
+    def _resume_entry_available(self, session, state) -> bool:
+        """本次**有没有**一个"点一下就续写"的入口 —— 面板照这一句决定该说什么话。
+
+        续写入口只有原生卡那一个（`_poll_recovery`），所以：
+        没开卡 ⇒ **没有入口**（不能叫用户去点一张不存在的卡）；卡还在等、检查点仍是冻结的
+        ⇒ 有；已经续写过（`pending`/`reviewing`/`confirmed`/`discarded`）⇒ 入口已被用掉；
+        保留截止时间过了 ⇒ 入口失效。
+
+        这是一句**事实**而不是一份权限：能查到状态不等于能续写，查询通道始终只读。
+        """
+        if self.recovery_card_factory is None or not self.alive.is_set():
+            return False
+        if state != 'waiting_native':
+            return False
+        if self._hold_deadline is not None and time.monotonic() >= self._hold_deadline:
+            return False
+        return self._frozen_checkpoint_ready(session)
+
     def _recovery_summary(self, session, state):
         return dict(executionId=self.execution_id, planId=session.plan.id, state=state,
-                    writeCalls=session.write_calls, restoreCalls=session.restore_calls, writeProgress=session._write_progress())
+                    writeCalls=session.write_calls, restoreCalls=session.restore_calls,
+                    writeProgress=session._write_progress(),
+                    resumeEntryAvailable=self._resume_entry_available(session, state))
 
     def _run(self) -> None:
         import pythoncom
@@ -566,7 +864,7 @@ class StaSessionWorker:
         next_poll = 0.0
         try:
             while self.alive.is_set():
-                if not self.page.is_set() and self.recovery_card_factory is not None:
+                if not self.page.is_set() and self._retained:
                     if time.monotonic() >= next_poll:
                         try:
                             if self._review_deadline is not None:
@@ -576,10 +874,15 @@ class StaSessionWorker:
                                 if not self._review_claimed:
                                     self._verify_recovery_document(session)
                             elif card is None:
-                                card = self._show_recovery(session)
-                                self.recovery_status = self._recovery_summary(session, 'waiting_native')
-                                logger.info('wps_native_recovery session=%s outcome=waiting_native verified=%s',
-                                            self.diagnostic_id, session.verified_actions)
+                                if not self._recover_completed_review(session):
+                                    if self.recovery_card_factory is not None:
+                                        card = self._show_recovery(session)
+                                    else:
+                                        self._hold_frozen(session)
+                                    self.recovery_status = self._recovery_summary(session, 'waiting_native')
+                                    logger.info('wps_native_recovery session=%s outcome=waiting_native verified=%s card=%s',
+                                                self.diagnostic_id, session.verified_actions,
+                                                self.recovery_card_factory is not None)
                             elif not self._poll_recovery(session, card):
                                 card.close()
                                 card = None
@@ -587,7 +890,7 @@ class StaSessionWorker:
                             code = exc.code if isinstance(exc, NativeSessionError) else 'SESSION_NATIVE_UNAVAILABLE'
                             logger.info('wps_native_recovery session=%s stopped=%s', self.diagnostic_id, code)
                             if self.recovery_status:
-                                self.recovery_status = {**self.recovery_status, 'state': 'unavailable'}
+                                self.recovery_status = self._mark_unavailable(self.recovery_status)
                             break
                         next_poll = time.monotonic() + .25
                 try: item = self.commands.get(timeout=.05)
@@ -597,7 +900,9 @@ class StaSessionWorker:
                 op, data, future = item
                 started=time.perf_counter()
                 try:
-                    if op.startswith('review:'):
+                    if op == 'withdrawRecovery':
+                        result = self._withdraw_recovery(session, data)
+                    elif op.startswith('review:'):
                         result = self._review_operation(session, op.removeprefix('review:'), data)
                     elif not self.alive.is_set() or not self.page.is_set():
                         raise NativeSessionError("SESSION_EXPIRED")
@@ -610,21 +915,28 @@ class StaSessionWorker:
                                     json.dumps(session.native_binding,sort_keys=True))
                         result = {"state": "authorized", "persistence": "session"}
                     elif session is None: raise NativeSessionError("SESSION_NOT_AUTHORIZED")
+                    elif op == "verifyCalculatedResult":
+                        result = session.verify_calculated_result(data.plan, data.taskId)
+                    elif op == "prepareCalculated":
+                        result = session.prepare_calculated(data.plan, data.taskId)
+                        if self.retain_frozen:
+                            self._issue_review_capability(result)
                     elif op == "prepare":
                         result = session.prepare(data.plan, data.trustedLiteral)
-                        if self.recovery_card_factory is not None and len(getattr(session, 'targets', ())) > 1:
-                            self.execution_id = str(uuid.uuid4())
-                            self.review_key = secrets.token_hex(24)
-                            self._prepared_review = dict(result)
-                            result['executionId'] = self.execution_id
-                            result['reviewKey'] = self.review_key
+                        if self.retain_frozen:
+                            self._issue_review_capability(result)
                     elif op == 'commit' and self.execution_id is not None:
+                        multi = len(getattr(session, 'targets', ())) > 1
                         with self.lock:
                             if not self.page.is_set() or not self.alive.is_set():
                                 raise NativeSessionError('SESSION_EXPIRED')
-                            self._initial_commit = True
+                            self._initial_commit = multi
                         try:
-                            result = session._commit_owned_write(0, self.page)
+                            result = session._commit_owned_write(0, self.page) if multi else session.commit()
+                            with self.lock:
+                                if not self._completed_commit:
+                                    self._completed_commit = True
+                                    self._completed_review_deadline = min(session.expires, time.monotonic() + capability_int('wpsNativeSession','recoveryReviewSeconds'))
                         finally:
                             with self.lock:
                                 self._initial_commit = False
@@ -641,6 +953,20 @@ class StaSessionWorker:
                     elif op in ("showComparison","readComparison","hideComparison"):
                         result=getattr(session,{'showComparison':'show_comparison','readComparison':'read_comparison','hideComparison':'hide_comparison'}[op])()
                     else: raise NativeSessionError("SESSION_OPERATION_UNSUPPORTED")
+                    if op == 'inspect' and getattr(data, 'reviewReceipt', None) is not None:
+                        # An automatic receipt from the original, still-bound
+                        # page records display, not the user's review decision.
+                        # Keep its original bounded review capability; no write
+                        # authority or deadline is renewed by this receipt.
+                        if data.reviewReceipt != self.execution_id or session.state != 'verified':
+                            raise NativeSessionError('SESSION_RECOVERY_REVIEW_UNAUTHORIZED')
+                        result['reviewReceipt'] = self.execution_id
+                    if op in ('discard', 'clearMarks'):
+                        # The user's settlement retires the review capability;
+                        # it must not reappear or block the next task on close.
+                        with self.lock:
+                            self._completed_review_deadline = None
+                            self.review_key = None
                     logger.info('wps_native_session operation=%s state=%s writes=%s restores=%s component=%s durationMs=%.1f session=%s',op,
                                 result.get('state'),result.get('writeCalls'),result.get('restoreCalls'),result.get('componentVersion'),
                                 (time.perf_counter()-started)*1000,self.diagnostic_id)
@@ -665,6 +991,26 @@ class StaSessionWorker:
                 if item is not None and not item[2].done(): item[2].set_exception(NativeSessionError("SESSION_EXPIRED"))
             session = None  # release retained references on their owner STA
             pythoncom.CoUninitialize()
+
+
+def verify_native_host_release(app: Any) -> None:
+    """Repeat the exact production host gate on the retained native host."""
+    config = capabilities()
+    version = str(app.Version).strip()
+    try:
+        build_text = str(app.Build)
+        build = float(build_text) if re.fullmatch(r"\d+(?:\.0)?", build_text) else None
+        platform = app.OperatingSystem
+    except Exception:
+        build, platform = None, None
+    exact = any(host.get('version') == version and host.get('build') == build
+                and host.get('operatingSystem') == platform
+                for host in config['wpsWrite'].get('verifiedHosts', []))
+    prefixes = list(config['wpsWrite']['verifiedVersionPrefixes'])
+    if config['wpsNativeSession']['developmentOnly']:
+        prefixes += config['wpsWrite']['developmentVersionPrefixes']
+    if not exact and not any(version == p or version.startswith(p + '.') for p in prefixes):
+        raise NativeSessionError('SESSION_HOST_VERSION_BLOCKED')
 
 
 def bind_native_scope(scope: Any, alive: threading.Event) -> BoundLiteralSession:
@@ -701,10 +1047,7 @@ def bind_native_scope(scope: Any, alive: threading.Event) -> BoundLiteralSession
         if not any(same(book,old[1]) for old in unique): unique.append((app,book))
     if len(unique)!=1: raise NativeSessionError("SESSION_BOOK_AMBIGUOUS")
     app,book=unique[0]
-    version=str(app.Version).strip()
-    prefixes=capabilities()['wpsWrite']['verifiedVersionPrefixes']+capabilities()['wpsWrite']['developmentVersionPrefixes']
-    if not any(version==p or version.startswith(p+'.') for p in prefixes):
-        raise NativeSessionError('SESSION_HOST_VERSION_BLOCKED')
+    verify_native_host_release(app)
     sheets={}
     for selected in scope.sheets:
         if selected.name in sheets or selected.index>int(book.Worksheets.Count): raise NativeSessionError("SESSION_SCOPE")

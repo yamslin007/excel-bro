@@ -2186,7 +2186,6 @@ textarea:focus-visible {
 
 .composer-app-trigger img { width: 28px; height: 28px; object-fit: contain; }
 .composer-app-menu { flex: 0 0 32px; }
-.composer-utility-toolbar { display: flex; margin-top: 4px; }
 .composer-app-trigger:hover,
 .composer-app-trigger[aria-expanded="true"] { background: var(--color-brand-bg); }
 .composer-app-trigger:focus-visible { outline: 2px solid var(--color-brand-text); outline-offset: 2px; }
@@ -4484,7 +4483,49 @@ textarea:focus-visible {
   corner-shape: squircle;
   background: var(--color-background);
   padding: 11px;
-  box-shadow: 0 8px 24px rgba(32, 75, 45, 0.06);
+  box-shadow: none;
+}
+
+.clarification-card:has(> .clarification-anchor-row) {
+  padding: 6px 10px;
+  gap: 4px;
+  border-style: dashed;
+  background: var(--color-background-subtle);
+}
+
+.clarification-anchor-row {
+  display: flex;
+  align-items: center;
+  gap: 7px;
+  min-width: 0;
+  font-size: var(--font-size-caption);
+}
+
+.clarification-anchor-badge {
+  flex: 0 0 auto;
+  padding: 1px 6px;
+  border-radius: var(--radius-xs);
+  corner-shape: squircle;
+  background: var(--color-brand-bg);
+  color: var(--color-brand-text);
+  font-size: var(--font-size-caption);
+  font-weight: 600;
+}
+
+.clarification-anchor-row .clarification-question {
+  flex: 1 1 auto;
+  min-width: 0;
+  margin: 0;
+  color: var(--color-text-secondary);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.clarification-anchor-row .clarification-scope {
+  flex: 0 0 auto;
+  color: var(--color-text-tertiary);
+  font-size: var(--font-size-caption);
 }
 
 .clarification-heading {
@@ -4823,14 +4864,11 @@ textarea:focus-visible {
   border: 1px solid var(--color-border);
   border-radius: var(--radius-md);
   corner-shape: squircle;
-  background: linear-gradient(
-    145deg,
-    var(--color-background-subtle),
-    var(--color-brand-bg)
-  );
-  color: var(--color-text-secondary);
-  padding: 11px 12px;
+  background: var(--color-background);
+  color: var(--color-text-primary);
+  padding: 8px 12px;
   font-size: var(--font-size-caption);
+  box-shadow: 0 1px 2px rgba(15, 23, 42, 0.04);
 }
 
 .activity-heading {
@@ -4853,23 +4891,22 @@ textarea:focus-visible {
 .activity-pulse {
   display: inline-flex;
   align-items: center;
+  justify-content: center;
   gap: 3px;
 }
 
 .activity-pulse i {
-  width: 4px;
-  height: 4px;
-  border-radius: 50%;
+  width: 8px;
+  height: 8px;
+  border-radius: var(--radius-full);
   background: var(--color-brand-text);
-  animation: pulse 1s infinite ease-in-out;
+  box-shadow: 0 0 0 3px var(--color-brand-bg);
+  animation: pulse 1.2s infinite ease-in-out;
 }
 
-.activity-pulse i:nth-child(2) {
-  animation-delay: 0.16s;
-}
-
-.activity-pulse i:nth-child(3) {
-  animation-delay: 0.32s;
+.activity-pulse[data-tone="writing"] i {
+  background: #d97706;
+  box-shadow: 0 0 0 3px rgba(217, 119, 6, 0.18);
 }
 
 .activity-card p {
@@ -4993,12 +5030,13 @@ textarea:focus-visible {
 }
 
 .activity-log-card {
-  margin-top: 8px;
-  padding: 8px 12px;
-  border: 1px solid var(--color-border);
+  margin-top: 2px;
+  padding: 4px 12px;
+  border: 0;
   border-radius: var(--radius-sm);
   corner-shape: squircle;
-  background: var(--color-background-subtle);
+  background: transparent;
+  box-shadow: none;
 }
 
 .reuse-badge {
@@ -5303,11 +5341,110 @@ textarea:focus-visible {
   line-height: 1.55;
 }
 
+.task-progress-chevron {
+  flex: 0 0 auto;
+  color: var(--color-text-tertiary);
+  font-size: var(--font-size-caption);
+  line-height: 1;
+}
+
+.task-progress-timeline.activity-log-card[data-folded="true"][data-status="completed"] .task-progress-heading strong {
+  color: var(--color-text-secondary);
+  font-weight: 500;
+}
+
+.task-progress-hairline {
+  width: 100%;
+  height: 2px;
+  margin-top: 4px;
+  border-radius: var(--radius-full);
+  background: var(--color-border);
+  overflow: hidden;
+}
+
+.task-progress-hairline > i {
+  display: block;
+  height: 100%;
+  border-radius: var(--radius-full);
+  background: var(--color-brand-text);
+}
+
+.task-progress-hairline[data-tone="writing"] > i {
+  background: var(--color-warning-text);
+}
+
+.task-progress-actions .activity-stop-button {
+  min-height: 24px;
+  border: 1px solid var(--color-border);
+  border-radius: var(--radius-xs);
+  corner-shape: squircle;
+  background: var(--color-background);
+  color: var(--color-text-secondary);
+  padding: 2px 8px;
+  font-size: var(--font-size-caption);
+  font-weight: 550;
+  box-shadow: none;
+  cursor: pointer;
+}
+
+.task-progress-actions .activity-stop-button:hover,
+.task-progress-actions .activity-stop-button:focus-visible {
+  background: var(--color-surface-hover);
+  color: var(--color-text-primary);
+}
+
+.task-progress-actions .activity-cancel-button {
+  min-height: 24px;
+  border: 1px solid rgba(180, 35, 24, 0.24);
+  border-radius: var(--radius-xs);
+  corner-shape: squircle;
+  background: rgba(254, 242, 242, 0.9);
+  color: #b42318;
+  padding: 2px 8px;
+  font-size: var(--font-size-caption);
+  font-weight: 600;
+  box-shadow: none;
+  cursor: pointer;
+}
+
+.task-progress-actions .activity-cancel-button:hover,
+.task-progress-actions .activity-cancel-button:focus-visible {
+  background: #fee2e2;
+  border-color: rgba(180, 35, 24, 0.42);
+  color: #912018;
+}
+
+.task-progress-actions .activity-retry-button {
+  min-height: 24px;
+  border: 1px solid rgba(30, 111, 80, 0.28);
+  border-radius: var(--radius-xs);
+  corner-shape: squircle;
+  background: var(--color-brand-bg);
+  color: var(--color-brand-text);
+  padding: 2px 8px;
+  font-size: var(--font-size-caption);
+  font-weight: 600;
+  box-shadow: none;
+  cursor: pointer;
+}
+
+.task-progress-actions .activity-retry-button:hover:not(:disabled),
+.task-progress-actions .activity-retry-button:focus-visible:not(:disabled) {
+  background: var(--color-brand-hover, #e3ebe2);
+  border-color: var(--color-brand);
+}
+
+.task-progress-actions .activity-retry-button:disabled {
+  opacity: 0.55;
+  cursor: not-allowed;
+}
+
 .task-progress-toggle {
+  min-height: 24px;
   border: 0;
   background: transparent;
-  color: var(--color-brand-text);
-  padding: 3px 4px;
+  color: var(--color-text-secondary);
+  padding: 2px 4px;
   font: inherit;
   font-size: var(--font-size-caption);
   cursor: pointer;
@@ -5315,13 +5452,17 @@ textarea:focus-visible {
 
 .task-progress-toggle:hover,
 .task-progress-toggle:focus-visible {
+  color: var(--color-brand-text);
   text-decoration: underline;
 }
 
 .task-progress-content {
-  margin-top: 9px;
-  padding-top: 9px;
-  border-top: 1px solid var(--color-border);
+  margin-top: 5px;
+  margin-left: 4px;
+  padding-top: 3px;
+  padding-left: 10px;
+  border-top: 0;
+  border-left: 2px solid var(--color-border);
 }
 
 /*
@@ -5338,13 +5479,50 @@ textarea:focus-visible {
  * 底部收起入口是它的**兄弟**（`.task-progress-bottom-actions`）：
  * 内容滚到哪，那颗按钮都留在原地。
  */
+.sr-only {
+  position: absolute;
+  width: 1px;
+  height: 1px;
+  padding: 0;
+  margin: -1px;
+  overflow: hidden;
+  clip: rect(0, 0, 0, 0);
+  white-space: nowrap;
+  border: 0;
+}
+
 .task-progress-content-body {
   max-height: min(var(--process-panel-max-height, 560px), 46vh);
   overflow-y: auto;
   overscroll-behavior: contain;
-  scrollbar-width: thin;
+  /* 不设标准 scrollbar-width，否则 Chromium 121+ 会忽略 ::-webkit-scrollbar 并回退带上下箭头的原生滚动条 */
   /* 可键盘滚动（组件上带 tabIndex/role=group），聚焦时要有看得见的框。 */
   border-radius: var(--radius-sm);
+}
+
+.task-progress-content-body::-webkit-scrollbar,
+.thinking-stream-body::-webkit-scrollbar {
+  width: 4px;
+  height: 4px;
+  background: transparent;
+}
+
+.task-progress-content-body::-webkit-scrollbar-button,
+.thinking-stream-body::-webkit-scrollbar-button {
+  display: none;
+  width: 0;
+  height: 0;
+}
+
+.task-progress-content-body::-webkit-scrollbar-track,
+.thinking-stream-body::-webkit-scrollbar-track {
+  background: transparent;
+}
+
+.task-progress-content-body::-webkit-scrollbar-thumb,
+.thinking-stream-body::-webkit-scrollbar-thumb {
+  background: var(--color-border-strong);
+  border-radius: var(--radius-full);
 }
 
 .task-progress-content-body:focus-visible {
@@ -5397,7 +5575,7 @@ textarea:focus-visible {
 
 .task-progress-timeline ol.activity-steps {
   display: grid;
-  gap: 10px;
+  gap: 6px;
   margin: 0;
   padding: 0;
   border: 0;
@@ -5571,12 +5749,85 @@ textarea:focus-visible {
   overflow-wrap: anywhere;
 }
 
+.activity-step-inline-facts {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px;
+  min-width: 0;
+  font-size: var(--font-size-caption);
+  color: var(--color-text-secondary);
+}
+
+.activity-step-inline-target {
+  min-width: 0;
+  padding: 1px 5px;
+  border-radius: var(--radius-xs);
+  corner-shape: squircle;
+  background: var(--color-background-subtle);
+  color: var(--color-text-secondary);
+  font-family: Consolas, "SFMono-Regular", monospace;
+  font-size: var(--font-size-caption);
+  overflow-wrap: anywhere;
+}
+
+.activity-step-inline-fact > b {
+  font-weight: 500;
+  color: var(--color-text-secondary);
+}
+
+.activity-step-audit {
+  min-width: 0;
+  font-size: var(--font-size-caption);
+}
+
+.activity-step-audit > summary.activity-step-audit-trigger {
+  display: inline-flex;
+  align-items: center;
+  gap: 3px;
+  padding: 1px 6px;
+  border-radius: var(--radius-xs);
+  corner-shape: squircle;
+  background: var(--color-background-subtle);
+  color: var(--color-text-tertiary);
+  font-size: var(--font-size-caption);
+  list-style: none;
+  cursor: pointer;
+  user-select: none;
+}
+
+.activity-step-audit > summary.activity-step-audit-trigger::-webkit-details-marker {
+  display: none;
+}
+
+.activity-step-audit > summary.activity-step-audit-trigger::before {
+  content: "▸";
+  font-size: var(--font-size-caption);
+  line-height: 1;
+}
+
+.activity-step-audit[open] > summary.activity-step-audit-trigger::before {
+  content: "▾";
+}
+
+.activity-step-audit > summary.activity-step-audit-trigger:hover {
+  color: var(--color-brand-text);
+  background: var(--color-surface-hover);
+}
+
+.activity-step-audit-body {
+  display: grid;
+  gap: 5px;
+  margin-top: 4px;
+}
+
 .activity-step-trace {
   display: grid;
   gap: 2px;
   padding: 6px 8px;
   border-left: 2px solid var(--color-border);
-  border-radius: 0 var(--radius-sm) var(--radius-sm) 0;
+  border-radius: var(--radius-sm);
+  corner-shape: squircle;
   background: var(--color-background-subtle);
   font-size: var(--font-size-caption);
   line-height: 1.45;
@@ -7930,6 +8181,12 @@ button.selected > .sheet-checkbox {
   align-items: center;
   gap: 8px;
 }
+
+/*
+ * 待审阅时不画 EB 菜单（`composer-tools-left` 整格不渲染），左列一起收掉。
+ * 不收的话 `auto` 列会留成一条只有空白的格位，卡片尾巴被白白拉开。
+ */
+.composer-toolbar.is-app-menu-hidden { grid-template-columns: minmax(0, 1fr) auto; }
 
 .composer-shortcut-hint {
   min-width: 0;
@@ -10505,19 +10762,6 @@ button.selected > .sheet-checkbox {
   corner-shape: squircle;
   color: inherit; background: transparent; font: inherit; resize: vertical;
 }
-.excel-native-review {
-  padding: 12px;
-  border: 1px solid var(--border-color, #dce4df);
-  border-radius: var(--radius-sm);
-  corner-shape: squircle;
-  margin: 12px 0;
-}
-.excel-native-review p { margin: 8px 0; font-size: 13px; line-height: 1.5; }
-.excel-native-review-buttons { display: flex; flex-wrap: wrap; gap: 8px; }
-.excel-native-review button { white-space: nowrap; min-height: 40px; }
-.excel-manual-review-confirm { display: flex; align-items: flex-start; gap: 8px; margin: 12px 0; font-size: 13px; line-height: 1.5; }
-.excel-manual-review-confirm input { flex: 0 0 auto; margin-top: 3px; }
-
 /* Task-pane width containment */
 .chat-shell > *,
 .message-stream-shell,
@@ -10895,38 +11139,95 @@ button.selected > .sheet-checkbox {
 .target-scope-notice > strong, .target-scope-notice > span, .target-scope-notice > small { flex-basis: 100%; }
 .target-scope-notice > div { display: flex; flex-wrap: wrap; gap: 8px; }
 
-/* 本地查询结果卡：服务端只给引用与结构，值由本机回环端点按引用取回。 */
+/* 本地查询结果卡：单层瓷白画布 + 极简细横线表 + 0行直说空态。 */
 .local-result-card {
   display: flex;
   flex-direction: column;
-  gap: var(--spacing-sm);
-  padding: var(--spacing-md);
+  gap: 8px;
+  padding: 12px 14px;
   border: 1px solid var(--color-border);
-  border-left: 4px solid var(--color-brand-text);
   border-radius: var(--radius-md);
-  background: var(--color-surface);
+  background: var(--color-background);
+  box-shadow: 0 1px 2px rgba(15, 23, 42, 0.04);
   corner-shape: squircle;
 }
 
 .local-result-card-head {
   display: flex;
-  align-items: baseline;
+  align-items: center;
   justify-content: space-between;
-  gap: var(--spacing-sm);
+  flex-wrap: wrap;
+  gap: 8px;
+  color: var(--color-text-primary);
+  font-size: var(--font-size-caption);
+}
+
+.local-result-card-title-group {
+  display: flex;
+  align-items: baseline;
+  flex-wrap: wrap;
+  gap: 6px;
+  min-width: 0;
+}
+
+.local-result-card-title-group > strong {
+  color: var(--color-text-secondary);
+  font-size: 13px;
+  font-weight: 650;
+}
+
+.local-result-card-head-actions {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  margin-left: auto;
+}
+
+.local-result-card-copy {
+  min-height: 22px;
+  border: 0;
+  border-radius: var(--radius-xs);
+  background: transparent;
+  color: var(--color-brand-text);
+  padding: 2px 4px;
+  font: inherit;
+  font-size: var(--font-size-caption);
+  font-weight: 600;
+  cursor: pointer;
+}
+
+.local-result-card-copy:hover,
+.local-result-card-copy:focus-visible {
+  text-decoration: underline;
+  text-underline-offset: 2px;
+}
+
+.local-result-card-empty {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.local-result-card-empty-note {
+  margin: 0;
   color: var(--color-text-primary);
   font-size: var(--font-size-body);
+  line-height: 1.6;
+  overflow-wrap: anywhere;
 }
 
 .local-result-card-shape {
   color: var(--color-text-secondary);
   font-size: var(--font-size-caption);
+  font-variant-numeric: tabular-nums;
 }
 
 .local-result-card-source,
 .local-result-card-partial,
 .local-result-card-truncated,
 .local-result-card-status,
-.local-result-card-calculation {
+.local-result-card-calculation,
+.local-result-card-note {
   margin: 0;
   color: var(--color-text-secondary);
   font-size: var(--font-size-caption);
@@ -10944,8 +11245,13 @@ button.selected > .sheet-checkbox {
 .local-result-card-table-wrap {
   display: flex;
   flex-direction: column;
-  gap: var(--spacing-xs);
+  gap: 6px;
   overflow-x: auto;
+}
+
+.local-result-card-table-wrap[data-display-mode="table"] {
+  max-height: 260px;
+  overflow-y: auto;
 }
 
 .local-result-card-table {
@@ -10957,50 +11263,227 @@ button.selected > .sheet-checkbox {
 
 .local-result-card-table th,
 .local-result-card-table td {
-  padding: var(--spacing-xs) var(--spacing-sm);
-  border: 1px solid var(--color-border);
+  padding: 6px 8px;
+  border: 0;
+  border-bottom: 1px solid var(--color-border);
   text-align: left;
   white-space: nowrap;
 }
 
-.local-result-card-table thead th {
-  background: var(--color-brand-bg);
-  color: var(--color-brand-text);
+.local-result-card-table tbody tr:last-child td {
+  border-bottom: 0;
+}
+
+.local-result-card-table th[data-numeric="true"],
+.local-result-card-table td[data-numeric="true"] {
+  text-align: right;
+  font-variant-numeric: tabular-nums;
   font-weight: 600;
 }
 
-/*
- * 执行方式选择（直接执行 / 副本比对）。
- *
- * 两个选项各占一行整块可点：说明文字比较长，挤在同一行会被逐字折行，反而读不下去。
- * 选中项用左侧标记 + 边框表达，不靠颜色单独承载状态。
- */
-.excel-execution-mode {
-  margin: 12px 0;
-  padding: 10px 12px;
-  border: 1px solid var(--color-border, #e1dfdd);
-  border-radius: var(--radius-sm);
+.local-result-card-table thead th {
+  position: sticky;
+  top: 0;
+  background: var(--color-background);
+  color: var(--color-text-secondary);
+  border-bottom: 1.5px solid var(--color-border-strong, var(--color-border));
+  font-weight: 650;
 }
-.excel-execution-mode legend { font-size: 12px; font-weight: 700; padding: 0 4px; }
-.excel-execution-mode-preface { margin: 0 0 8px; font-size: 12px; color: var(--color-text-secondary, #787774); }
-.excel-execution-mode-option {
-  display: grid;
-  grid-template-columns: auto 1fr;
-  grid-template-areas: "radio label" ". detail";
-  gap: 2px 8px;
-  padding: 8px 8px 8px 6px;
-  border-left: 3px solid transparent;
+
+/* 1×1 标量主指标态：隐藏已在卡片抬头去重展示的单格表头，放大核心数值。 */
+.local-result-card-table[data-display-mode="scalar"] thead {
+  position: absolute;
+  width: 1px;
+  height: 1px;
+  overflow: hidden;
+  clip-path: inset(50%);
+}
+
+.local-result-card-table[data-display-mode="scalar"] td {
+  border: 0;
+  padding: 2px 0 4px;
+  text-align: left;
+  font-size: 30px;
+  font-weight: 750;
+  line-height: 1.18;
+  letter-spacing: -0.02em;
+  font-variant-numeric: tabular-nums;
+  color: var(--color-text-primary);
+  white-space: normal;
+  overflow-wrap: anywhere;
+}
+
+.local-result-card-warnings {
+  margin: 0;
+  padding-left: 18px;
+  color: var(--color-warning-text);
+  font-size: var(--font-size-caption);
+}
+
+.local-result-card-meta {
+  border-top: 1px solid var(--color-border);
+  padding-top: 6px;
+  font-size: var(--font-size-caption);
+  color: var(--color-text-secondary);
+}
+
+.local-result-card-meta-summary {
+  cursor: pointer;
+  color: var(--color-text-secondary);
+  font-weight: 500;
+  user-select: none;
+}
+
+.local-result-card-meta-summary:hover {
+  color: var(--color-brand-text);
+}
+
+.local-result-card-meta[open] .local-result-card-calculation,
+.local-result-card-meta[open] .local-result-card-note {
+  margin-top: 4px;
+  line-height: 1.55;
+  overflow-wrap: anywhere;
+}
+
+/* 待补充（Queued Supplement）顶栏胶囊与运行中输入引导条 */
+.queued-supplement-bar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 6px 10px;
+  margin: -2px -2px 6px;
+  border-radius: var(--radius-sm);
+  background: var(--color-brand-bg);
+  border: 1px solid var(--color-border);
+  color: var(--color-text-primary);
+  font-size: var(--font-size-caption);
+  line-height: 1.4;
+}
+
+.queued-supplement-bar[data-state="held"] {
+  background: #fffbeb;
+  border-color: #fde68a;
+}
+
+.queued-supplement-bar.is-typing-guide {
+  padding: 4px 8px;
+  background: var(--color-brand-bg);
+  border-color: var(--color-border);
+}
+
+.queued-supplement-main {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 6px;
+  min-width: 0;
+  flex: 1;
+}
+
+.queued-supplement-badge {
+  flex: 0 0 auto;
+  padding: 1px 6px;
+  border-radius: var(--radius-xs);
+  background: var(--color-brand-text);
+  color: #ffffff;
+  font-size: var(--font-size-caption);
+  font-weight: 700;
+}
+
+.queued-supplement-bar[data-state="held"] .queued-supplement-badge {
+  background: #b45309;
+}
+
+.queued-supplement-text {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  font-weight: 600;
+}
+
+.queued-supplement-hint {
+  color: var(--color-text-secondary);
+  font-size: var(--font-size-caption);
+}
+
+.queued-supplement-guide {
+  color: var(--color-brand-text);
+  font-weight: 600;
+  font-size: var(--font-size-caption);
+}
+
+.queued-supplement-actions {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  flex: 0 0 auto;
+}
+
+.queued-supplement-action {
+  border: 0;
+  padding: 0;
+  background: transparent;
+  color: var(--color-brand-text);
+  font: inherit;
+  font-size: var(--font-size-caption);
+  font-weight: 650;
   cursor: pointer;
 }
-.excel-execution-mode-option + .excel-execution-mode-option { margin-top: 4px; }
-.excel-execution-mode-option.selected { border-left-color: var(--color-accent, #2b6cb0); background: var(--color-subtle, rgba(0, 0, 0, 0.03)); }
-.excel-execution-mode-option.unavailable { cursor: not-allowed; opacity: 0.7; }
-.excel-execution-mode-option input { grid-area: radio; margin-top: 3px; }
-.excel-execution-mode-label { grid-area: label; font-size: 13px; font-weight: 700; }
-.excel-execution-mode-detail { grid-area: detail; font-size: 12px; line-height: 1.5; color: var(--color-text-secondary, #787774); }
-.excel-execution-mode-blocked { grid-area: detail; font-size: 12px; color: var(--color-warning, #a4262c); }
+
+.queued-supplement-action.is-muted {
+  color: var(--color-text-secondary);
+  font-weight: 500;
+}
+
+.queued-supplement-action:hover,
+.queued-supplement-action:focus-visible {
+  text-decoration: underline;
+}
+
+.clarification-resolved-footprint {
+  display: flex;
+  align-items: baseline;
+  flex-wrap: wrap;
+  gap: 6px;
+  font-size: var(--font-size-caption);
+  line-height: 1.45;
+}
+
+.clarification-resolved-badge {
+  color: var(--color-brand-text);
+  font-weight: 700;
+  flex: 0 0 auto;
+}
+
+.clarification-resolved-footprint .clarification-question {
+  margin: 0;
+  font-size: 13px;
+  font-weight: 500;
+}
+
 .result-review-bar { flex: 0 0 auto; padding: 10px 12px; border: 1px solid var(--color-border, #dce5df); border-radius: var(--radius-md); background: var(--color-surface, #fff); display: flex; flex-direction: column; gap: 5px; overflow-wrap: anywhere; }
 .result-review-bar p { margin: 0; font-size: 12px; line-height: 1.5; }
+.chat-shell-headerless:has(> .result-review-bar.result-review-composer) {
+  overflow: auto;
+  background: var(--color-background, #fff);
+}
+.chat-shell-headerless:has(> .result-review-bar.result-review-composer)::before,
+.chat-shell-headerless:has(> .result-review-bar.result-review-composer)::after {
+  display: none;
+}
+.chat-shell-headerless > .result-review-bar.result-review-composer {
+  position: relative;
+  z-index: 2;
+  align-self: start;
+}
+.chat-shell-headerless > .result-review-composer .result-review-heading {
+  flex-wrap: wrap;
+}
+.chat-shell-headerless > .result-review-composer .result-review-heading button {
+  margin-inline-start: auto;
+}
 .result-review-actions { display: flex; flex-wrap: wrap; gap: 8px; }
 .result-review-actions button { min-width: 0; white-space: normal; }
 .pause-details {
@@ -11021,24 +11504,59 @@ button.selected > .sheet-checkbox {
 }
 
 .analysis-pause-inline {
-  display: flex;
+  display: inline-flex;
   align-items: center;
   flex-wrap: wrap;
-  gap: 8px 14px;
-  padding: 4px 0;
+  gap: 6px;
+  padding: 2px 0;
   color: var(--text-secondary, #737b76);
-  font-size: 13px;
+  font-size: var(--font-size-caption, 12px);
 }
 .analysis-pause-inline button {
+  min-height: 24px;
   border: 0;
+  border-radius: var(--radius-xs);
+  corner-shape: squircle;
   background: transparent;
   box-shadow: none;
-  padding: 4px 0;
+  padding: 2px 9px;
   color: var(--accent, #2d6a49);
   font: inherit;
+  font-size: var(--font-size-caption, 12px);
+  font-weight: 650;
   cursor: pointer;
 }
-.analysis-pause-inline button:disabled { opacity: .5; cursor: default; }
+.analysis-pause-inline .analysis-pause-continue-button {
+  background: var(--color-brand-text);
+  border: 1px solid var(--color-brand-text);
+  color: #ffffff;
+}
+.analysis-pause-inline .analysis-pause-continue-button:hover:not(:disabled) {
+  background: var(--color-progress-glyph);
+  border-color: var(--color-progress-glyph);
+}
+.analysis-pause-inline .analysis-pause-cancel-button,
+.task-progress-actions .analysis-pause-cancel-button {
+  min-height: 24px;
+  padding: 2px 9px;
+  border: 1px solid #f59e0b;
+  border-radius: var(--radius-xs);
+  corner-shape: squircle;
+  background: #fef3c7;
+  color: #92400e;
+  font: inherit;
+  font-size: var(--font-size-caption, 12px);
+  font-weight: 650;
+  cursor: pointer;
+}
+.analysis-pause-inline .analysis-pause-cancel-button:hover:not(:disabled),
+.task-progress-actions .analysis-pause-cancel-button:hover:not(:disabled) {
+  background: #fde68a;
+  border-color: #d97706;
+  color: #78350f;
+}
+.analysis-pause-inline button:disabled,
+.task-progress-actions .analysis-pause-cancel-button:disabled { opacity: .5; cursor: default; }
 .analysis-pause-inline [role="alert"] { flex-basis: 100%; color: #a04b25; }
 
 /* ---------------------------------------------------------------------------
@@ -11047,15 +11565,19 @@ button.selected > .sheet-checkbox {
  * 只读展示：没有"运行"按钮，也没有任何会绕过校验的入口。
  * 窄窗格里靠 `max-width: 100%` + 内部横向滚动，不横向撑破消息列。
  * ------------------------------------------------------------------------- */
+/* Python 代码微视窗 / 只读抽屉（仿 Antigravity 深色等宽代码面板，Excel / WPS 共用）
+ * ------------------------------------------------------------------------- */
 .python-code-block {
   box-sizing: border-box;
   min-width: 0;
   max-width: 100%;
-  margin: 10px 0 0;
-  border: 1px solid var(--color-border, #e3e7e4);
-  border-radius: var(--radius-sm, 10px);
+  margin: 6px 0 2px;
+  border: 1px solid #334155;
+  border-radius: var(--radius-sm);
   corner-shape: squircle;
-  background: var(--color-background-subtle, #f7f9f8);
+  background: #0f172a;
+  color: #e2e8f0;
+  box-shadow: 0 2px 8px rgba(15, 23, 42, 0.14);
   overflow: hidden;
 }
 
@@ -11064,49 +11586,80 @@ button.selected > .sheet-checkbox {
   align-items: center;
   flex-wrap: wrap;
   gap: 6px 8px;
-  padding: 7px 10px;
-  border-bottom: 1px solid var(--color-border, #e3e7e4);
+  padding: 6px 10px;
+  background: #1e293b;
+  border-bottom: 1px solid #334155;
 }
 
 .python-code-lang {
-  padding: 1px 6px;
-  border-radius: var(--radius-xs, 6px);
-  corner-shape: squircle;
-  background: var(--color-brand-bg, #e8f2ec);
-  color: var(--color-brand-text, #2d6a49);
-  font-size: var(--font-size-caption, 12px);
+  font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+  color: color-mix(in srgb, var(--color-brand-bg) 88%, #ffffff);
+  font-size: var(--font-size-caption);
   font-weight: 600;
 }
 
+.python-code-lines {
+  color: #94a3b8;
+  font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+  font-size: var(--font-size-caption);
+  font-variant-numeric: tabular-nums;
+}
+
 .python-code-state {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
   min-width: 0;
-  color: var(--color-text-primary, #1f2a24);
-  font-size: var(--font-size-caption, 12px);
+  padding: 1px 6px;
+  border-radius: var(--radius-xs);
+  background: rgba(148, 163, 184, 0.14);
+  color: #e2e8f0;
+  font-size: var(--font-size-caption);
+}
+
+.python-code-state[data-stage="running"],
+.python-code-state[data-stage="generating"],
+.python-code-state[data-stage="validating"] {
+  background: rgba(245, 158, 11, 0.18);
+  color: #fcd34d;
 }
 
 .python-code-state[data-stage="generation_failed"],
 .python-code-state[data-stage="validation_failed"],
 .python-code-state[data-stage="execution_failed"] {
-  color: #a1261b;
+  background: rgba(239, 68, 68, 0.2);
+  color: #fca5a5;
 }
 
 .python-code-state[data-stage="paused"] {
-  color: #8a5700;
+  background: rgba(245, 158, 11, 0.18);
+  color: #fcd34d;
+}
+
+.python-code-spinner {
+  display: inline-block;
+  width: 12px;
+  height: 12px;
+  border-radius: 50%;
+  border: 2px solid rgba(252, 211, 77, 0.3);
+  border-top-color: #fbbf24;
+  animation: agy-step-spin 0.8s linear infinite;
 }
 
 .python-code-badge {
   padding: 1px 6px;
-  border-radius: var(--radius-xs, 6px);
+  border-radius: var(--radius-xs);
   corner-shape: squircle;
-  background: var(--color-brand-bg, #e8f2ec);
-  color: var(--color-brand-text, #2d6a49);
-  font-size: var(--font-size-caption, 12px);
+  background: color-mix(in srgb, var(--color-brand-text) 32%, transparent);
+  color: color-mix(in srgb, var(--color-brand-bg) 88%, #ffffff);
+  font-size: var(--font-size-caption);
+  font-weight: 600;
 }
 
 .python-code-actions {
   display: inline-flex;
   align-items: center;
-  gap: 6px;
+  gap: 8px;
   margin-left: auto;
 }
 
@@ -11116,38 +11669,38 @@ button.selected > .sheet-checkbox {
   background: transparent;
   box-shadow: none;
   padding: 2px 4px;
-  color: var(--color-text-secondary, #5c6b62);
-  font-size: var(--font-size-caption, 12px);
+  color: #cbd5e1;
   font: inherit;
-  font-size: var(--font-size-caption, 12px);
+  font-size: var(--font-size-caption);
   cursor: pointer;
 }
 
 .python-code-toggle:hover,
 .python-code-copy:hover {
-  color: var(--color-brand-text, #2d6a49);
+  color: #ffffff;
+  text-decoration: underline;
 }
 
 .python-code-note {
   margin: 0;
   padding: 6px 10px 0;
-  color: var(--color-text-secondary, #5c6b62);
-  font-size: var(--font-size-caption, 12px);
+  color: #cbd5e1;
+  font-size: var(--font-size-caption);
   line-height: 1.5;
 }
 
 .python-code-block[data-draft="true"] .python-code-body {
-  opacity: .78;
+  opacity: 0.85;
 }
 
 .python-code-body {
   box-sizing: border-box;
   max-width: 100%;
   max-height: 320px;
-  margin: 8px 0 0;
-  padding: 8px 10px 10px;
+  margin: 0;
+  padding: 8px 10px;
   overflow: auto;
-  color: var(--color-text-primary, #1f2a24);
+  color: #e2e8f0;
   font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
   font-size: 12px;
   line-height: 1.55;
@@ -11157,9 +11710,227 @@ button.selected > .sheet-checkbox {
 
 .python-code-more {
   margin: 0;
-  padding: 0 10px 8px;
-  color: var(--color-text-secondary, #5c6b62);
-  font-size: var(--font-size-caption, 12px);
+  padding: 4px 10px 6px;
+  background: #0b1120;
+  border-top: 1px solid #1e293b;
+  color: #94a3b8;
+  font-size: var(--font-size-caption);
+}
+
+/* Antigravity 式里程碑流增强（旋转微环、流光焦点、轻量单步态与代码芯片） */
+@keyframes agy-step-spin {
+  to {
+    transform: rotate(360deg);
+  }
+}
+
+@keyframes agy-focus-shimmer {
+  0% {
+    background-position: 200% 0;
+  }
+  100% {
+    background-position: -200% 0;
+  }
+}
+
+.agy-step-spinner {
+  display: inline-block;
+  width: 14px;
+  height: 14px;
+  box-sizing: border-box;
+  border-radius: 50%;
+  border: 2px solid var(--color-border-strong, #cbd5e1);
+  border-top-color: var(--color-brand-text);
+  animation: agy-step-spin 0.85s linear infinite;
+}
+
+.task-progress-timeline .activity-step-check[data-status="started"],
+.task-progress-timeline .activity-step-check[data-status="progress"] {
+  animation: none;
+  box-shadow: none;
+  background: transparent;
+}
+
+.task-progress-timeline .activity-step-check[data-status="completed"] {
+  background: var(--color-brand-bg);
+  color: var(--color-brand-text);
+}
+
+.agy-live-shimmer {
+  background: linear-gradient(
+    90deg,
+    var(--color-text-secondary) 0%,
+    var(--color-brand-text) 45%,
+    var(--color-text-primary) 52%,
+    var(--color-brand-text) 58%,
+    var(--color-text-secondary) 100%
+  );
+  background-size: 200% 100%;
+  -webkit-background-clip: text;
+  background-clip: text;
+  color: transparent;
+  animation: agy-focus-shimmer 2.4s linear infinite;
+}
+
+.task-progress-live-focus {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  margin-top: 8px;
+  padding-top: 7px;
+  border-top: 1px solid var(--color-border);
+  font-size: var(--font-size-caption);
+  font-weight: 500;
+  min-width: 0;
+}
+
+.task-progress-live-focus-main {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  min-width: 0;
+  flex: 1 1 auto;
+}
+
+.task-progress-focus-spark {
+  flex: 0 0 auto;
+  color: var(--color-brand-text);
+  font-weight: 700;
+  line-height: 1;
+}
+
+.task-progress-live-focus-main > .agy-live-shimmer {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.task-progress-focus-controls {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  flex: 0 0 auto;
+}
+
+.task-progress-focus-controls .activity-stop-button {
+  margin-top: 0;
+  min-height: 22px;
+  padding: 1px 8px;
+  border: 1px solid var(--color-border);
+  border-radius: var(--radius-xs);
+  corner-shape: squircle;
+  background: var(--color-background);
+  color: var(--color-text-secondary);
+  font-size: var(--font-size-caption);
+  cursor: pointer;
+}
+
+.task-progress-focus-controls .activity-stop-button:hover {
+  background: var(--color-surface-hover);
+  color: var(--color-text-primary);
+}
+
+.task-progress-focus-controls .activity-cancel-button {
+  min-height: 22px;
+  padding: 1px 8px;
+  border: 1px solid var(--color-danger-border);
+  border-radius: var(--radius-xs);
+  corner-shape: squircle;
+  background: var(--color-danger-bg);
+  color: var(--color-danger-text);
+  font-size: var(--font-size-caption);
+  font-weight: 600;
+  cursor: pointer;
+}
+
+.task-progress-focus-controls .activity-cancel-button:hover {
+  border-color: var(--color-danger);
+}
+
+/* 单步轻量态：紧凑展示顶栏总耗时与暂停入口，不隐藏实时秒表，不透出复杂壁纸 */
+.task-progress-timeline.is-live[data-stream-mode="lightweight"] {
+  padding-top: 4px;
+  padding-bottom: 4px;
+}
+
+.task-progress-timeline.is-live[data-stream-mode="lightweight"] > .task-progress-content {
+  margin-top: 6px;
+  padding-left: 0;
+  border-left: 0;
+}
+
+/* 运行中隐藏正常步骤下的 `依据` 折叠按钮，保持单行干净度；异常步照常展开 */
+.activity-step-audit.is-live-quiet {
+  display: none;
+}
+
+.activity-step-label {
+  flex: 1 1 auto;
+  min-width: 0;
+}
+
+.activity-step-meta {
+  flex: 0 0 auto;
+  color: var(--color-text-tertiary);
+  font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+  font-size: var(--font-size-caption);
+  font-variant-numeric: tabular-nums;
+}
+
+.activity-step-duration {
+  flex: 0 0 auto;
+  margin-left: 6px;
+  color: var(--color-text-tertiary);
+  font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+  font-size: var(--font-size-caption);
+  font-variant-numeric: tabular-nums;
+}
+
+.activity-step-duration.is-live {
+  color: var(--color-brand-text);
+  font-weight: 600;
+}
+
+.python-step-chip {
+  margin-left: auto;
+  flex: 0 0 auto;
+  border: 1px solid var(--color-border);
+  border-radius: var(--radius-xs);
+  background: var(--color-background-subtle);
+  color: var(--color-text-secondary);
+  padding: 1px 6px;
+  font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+  font-size: var(--font-size-caption);
+  cursor: pointer;
+}
+
+.python-step-chip:hover {
+  border-color: var(--color-border-strong);
+  color: var(--color-text-primary);
+}
+
+.task-progress-python-pill {
+  border: 1px solid #334155;
+  border-radius: var(--radius-xs);
+  background: #0f172a;
+  color: color-mix(in srgb, var(--color-brand-bg) 88%, #ffffff);
+  padding: 2px 8px;
+  min-height: 24px !important;
+  font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace !important;
+  font-size: var(--font-size-caption);
+  font-weight: 600;
+  cursor: pointer;
+}
+
+.task-progress-python-pill:hover {
+  background: #1e293b;
+  color: #ffffff;
+}
+
+.task-progress-settled-python {
+  margin-top: 6px;
 }
 
 /* 历史段上的"查看后续进展"定位入口：轻量、不抢主按钮位置。 */
@@ -11226,4 +11997,234 @@ button.selected > .sheet-checkbox {
   .scope-layer .scope-mode-list {
     grid-template-columns: minmax(0, 1fr);
   }
+}
+
+/* ── Antigravity 原生风格：单行胶囊步骤树、左竖线无框思考流与极简完成足迹（Excel / WPS 共用） ── */
+.task-progress-timeline.activity-log-card[data-folded="true"][data-status="completed"] {
+  background: transparent;
+  border-color: transparent;
+  box-shadow: none;
+  padding-top: 2px;
+  padding-bottom: 4px;
+}
+
+.task-progress-heading.is-clickable-trace {
+  cursor: pointer;
+}
+
+.task-progress-heading.is-clickable-trace:hover strong {
+  color: var(--color-text-primary);
+}
+
+.task-progress-step-count {
+  color: var(--color-text-tertiary);
+  font-size: var(--font-size-caption);
+  white-space: nowrap;
+}
+
+.agy-single-line-row {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  min-width: 0;
+  flex-wrap: nowrap;
+}
+
+.agy-single-line-row.is-expandable {
+  cursor: pointer;
+}
+
+.agy-single-line-row .activity-step-label {
+  flex: 0 0 auto;
+  max-width: 68%;
+  min-width: 0;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.agy-single-line-row .activity-step-label:first-child:nth-last-child(1),
+.agy-single-line-row .activity-step-label:first-child:nth-last-child(2) {
+  flex: 0 1 auto;
+  max-width: 100%;
+}
+
+.agy-single-line-row .activity-step-inline-facts {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  min-width: 0;
+  flex: 0 1 auto;
+}
+
+.activity-step-inline-pill,
+.agy-single-line-row .activity-step-inline-target {
+  display: inline-block;
+  max-width: 148px;
+  padding: 1px 6px;
+  border-radius: var(--radius-xs);
+  corner-shape: squircle;
+  background: var(--color-surface-hover);
+  color: var(--color-text-primary);
+  font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+  font-size: var(--font-size-caption);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.task-progress-timeline ol.activity-steps .activity-step-inline-summary {
+  flex: 1 1 0;
+  min-width: 0;
+  margin: 0;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  color: var(--color-text-secondary);
+  font-size: var(--font-size-caption);
+}
+
+.activity-step-inline-summary::before {
+  content: "· ";
+  color: var(--color-text-tertiary);
+}
+
+.agy-single-line-row .activity-step-duration {
+  margin-left: auto;
+  flex: 0 0 auto;
+}
+
+.activity-step-expanded-detail {
+  margin: 2px 0 2px 2px;
+  padding-left: 10px;
+  border-left: 1px solid var(--color-border);
+  color: var(--color-text-secondary);
+  font-size: var(--font-size-caption);
+  line-height: 1.5;
+  white-space: pre-wrap;
+  word-break: break-word;
+}
+
+.task-progress-thinking-pill {
+  display: inline-flex;
+  align-items: center;
+  gap: 3px;
+  padding: 1px 7px;
+  border-radius: var(--radius-full);
+  border: 1px solid var(--color-border);
+  background: transparent;
+  color: var(--color-text-secondary);
+  font-size: var(--font-size-caption);
+  font-weight: 500;
+  line-height: 1.3;
+  cursor: pointer;
+  transition: background 0.14s ease, color 0.14s ease, border-color 0.14s ease;
+}
+
+.task-progress-thinking-pill:hover {
+  background: var(--color-surface-hover);
+  border-color: var(--color-border-strong);
+  color: var(--color-text-primary);
+}
+
+.task-progress-settled-thinking {
+  padding: 4px 2px 4px;
+}
+
+.thinking-stream-rail {
+  margin-top: 2px;
+  min-width: 0;
+}
+
+.thinking-stream-trigger {
+  width: 100%;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 2px 0;
+  border: none;
+  background: transparent;
+  color: var(--color-text-secondary);
+  font-size: var(--font-size-caption);
+  text-align: left;
+  cursor: pointer;
+}
+
+.thinking-stream-trigger:hover {
+  color: var(--color-text-primary);
+}
+
+.thinking-stream-trigger-main {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  min-width: 0;
+}
+
+.thinking-stream-chevron {
+  width: 12px;
+  text-align: center;
+  color: var(--color-text-tertiary);
+  flex: 0 0 auto;
+}
+
+.thinking-stream-label {
+  font-weight: 500;
+  color: var(--color-text-secondary);
+}
+
+.thinking-stream-rail.is-streaming .thinking-stream-label {
+  font-weight: 600;
+}
+
+.thinking-stream-meta {
+  color: var(--color-text-tertiary);
+  font-size: var(--font-size-caption);
+}
+
+.thinking-stream-elapsed {
+  flex: 0 0 auto;
+  color: var(--color-text-tertiary);
+  font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+  font-size: var(--font-size-caption);
+  font-variant-numeric: tabular-nums;
+}
+
+.thinking-stream-body {
+  margin: 2px 0 2px 5px;
+  padding: 2px 6px 2px 11px;
+  border-left: 2px solid var(--color-border-strong);
+  max-height: calc(var(--thinking-preview-lines, 5) * 1.56em + 6px);
+  overflow-y: auto;
+  overscroll-behavior: contain;
+}
+
+.thinking-stream-body.is-streaming {
+  border-left-color: var(--color-brand-text);
+}
+
+.thinking-stream-rail.is-expanded-view .thinking-stream-body {
+  max-height: 200px;
+}
+
+.thinking-stream-text {
+  margin: 0;
+  white-space: pre-wrap;
+  word-break: break-word;
+  font-size: var(--font-size-caption);
+  line-height: 1.56;
+  color: var(--color-text-secondary);
+}
+
+.thinking-stream-unavailable {
+  margin: 0;
+  font-size: var(--font-size-caption);
+  font-style: italic;
+  color: var(--color-text-tertiary);
+}
+
+.activity-step-inline-fact small {
+  color: var(--color-text-tertiary, #787774);
+  font-size: var(--font-size-caption);
 }

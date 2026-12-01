@@ -6,9 +6,9 @@
   "memberSheet": "会员表",
   "orderSheet": "订单表",
   "targetSheet": "汇总表",
-  "resultRef": "res_93ba4582c55cf87832c58e81faf5ed7a",
+  "resultRef": "res_d1515fad280ba2095f6754f4a66e0d01",
   "result": {
-    "resultRef": "res_93ba4582c55cf87832c58e81faf5ed7a",
+    "resultRef": "res_d1515fad280ba2095f6754f4a66e0d01",
     "title": "Python 分析结果",
     "headers": [
       "列1",
@@ -65,7 +65,27 @@
     "scannedRows": 7
   },
   "plan": {
-    "id": "result-write-a27cfbd947",
+    "pendingTargetEvidence": null,
+    "targetWorksheetEvidence": null,
+    "calculatedResultEvidence": {
+      "version": 1,
+      "resultRef": "res_d1515fad280ba2095f6754f4a66e0d01",
+      "resultFingerprint": "calc:v1:9cdd0a98",
+      "sources": [
+        {
+          "sheetName": "会员表",
+          "range": "A1:C6",
+          "valueFingerprint": "calc:v1:353fe1e5"
+        },
+        {
+          "sheetName": "订单表",
+          "range": "A1:B5",
+          "valueFingerprint": "calc:v1:1c260710"
+        }
+      ],
+      "targets": null
+    },
+    "id": "result-write-97ec1111e1",
     "title": "写入 汇总表!A1:C8",
     "summary": "把本地结果「Python 分析结果」写入「汇总表」A1:C8（8 行 × 3 列）。",
     "sourceFingerprint": null,
@@ -83,43 +103,92 @@
       {
         "type": "writeValues",
         "sheet": "汇总表",
-        "range": "A1:C8",
+        "range": "A1:C1",
         "values": [
           [
             "列1",
             "列2",
             "列3"
-          ],
+          ]
+        ]
+      },
+      {
+        "type": "writeValues",
+        "sheet": "汇总表",
+        "range": "A2:C2",
+        "values": [
           [
             "会员等级",
             "金额合计",
             null
-          ],
+          ]
+        ]
+      },
+      {
+        "type": "writeValues",
+        "sheet": "汇总表",
+        "range": "A3:C3",
+        "values": [
           [
             "未匹配",
             400,
             null
-          ],
+          ]
+        ]
+      },
+      {
+        "type": "writeValues",
+        "sheet": "汇总表",
+        "range": "A4:C4",
+        "values": [
           [
             "金卡",
             400,
             null
-          ],
+          ]
+        ]
+      },
+      {
+        "type": "writeValues",
+        "sheet": "汇总表",
+        "range": "A5:C5",
+        "values": [
           [
             "银卡",
             200,
             null
-          ],
+          ]
+        ]
+      },
+      {
+        "type": "writeValues",
+        "sheet": "汇总表",
+        "range": "A6:C6",
+        "values": [
           [
             "空键数",
             1,
             null
-          ],
+          ]
+        ]
+      },
+      {
+        "type": "writeValues",
+        "sheet": "汇总表",
+        "range": "A7:C7",
+        "values": [
           [
             "重复键数",
             1,
             null
-          ],
+          ]
+        ]
+      },
+      {
+        "type": "writeValues",
+        "sheet": "汇总表",
+        "range": "A8:C8",
+        "values": [
           [
             "未匹配键",
             1,
@@ -136,43 +205,92 @@
       {
         "type": "rangeEquals",
         "sheet": "汇总表",
-        "range": "A1:C8",
+        "range": "A1:C1",
         "expected": [
           [
             "列1",
             "列2",
             "列3"
-          ],
+          ]
+        ]
+      },
+      {
+        "type": "rangeEquals",
+        "sheet": "汇总表",
+        "range": "A2:C2",
+        "expected": [
           [
             "会员等级",
             "金额合计",
             null
-          ],
+          ]
+        ]
+      },
+      {
+        "type": "rangeEquals",
+        "sheet": "汇总表",
+        "range": "A3:C3",
+        "expected": [
           [
             "未匹配",
             400,
             null
-          ],
+          ]
+        ]
+      },
+      {
+        "type": "rangeEquals",
+        "sheet": "汇总表",
+        "range": "A4:C4",
+        "expected": [
           [
             "金卡",
             400,
             null
-          ],
+          ]
+        ]
+      },
+      {
+        "type": "rangeEquals",
+        "sheet": "汇总表",
+        "range": "A5:C5",
+        "expected": [
           [
             "银卡",
             200,
             null
-          ],
+          ]
+        ]
+      },
+      {
+        "type": "rangeEquals",
+        "sheet": "汇总表",
+        "range": "A6:C6",
+        "expected": [
           [
             "空键数",
             1,
             null
-          ],
+          ]
+        ]
+      },
+      {
+        "type": "rangeEquals",
+        "sheet": "汇总表",
+        "range": "A7:C7",
+        "expected": [
           [
             "重复键数",
             1,
             null
-          ],
+          ]
+        ]
+      },
+      {
+        "type": "rangeEquals",
+        "sheet": "汇总表",
+        "range": "A8:C8",
+        "expected": [
           [
             "未匹配键",
             1,
@@ -181,6 +299,6 @@
         ]
       }
     ],
-    "localResultRef": "res_93ba4582c55cf87832c58e81faf5ed7a"
+    "localResultRef": "res_d1515fad280ba2095f6754f4a66e0d01"
   }
 }

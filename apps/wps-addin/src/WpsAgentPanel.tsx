@@ -1,3 +1,5 @@
+import { SOURCE_CHANGED_TASK_STOPPED } from "@excel-bro/core/planningSourceInvalidation";
+import { notifyPlanningSourceInvalidated } from "../../excel-addin/src/api";
 import { useCompactComparison } from '../../excel-addin/src/hooks/useCompactComparison';
 import {WpsNativeRecoveryNotice} from './WpsNativeRecoveryNotice';
 import { compactWpsReviewPane } from './compactReviewPane';
@@ -17,15 +19,21 @@ import {claimCellCopyRestore} from "../../excel-addin/src/api";
 import {getWpsExecutionContinuation} from "../../excel-addin/src/api";
 import {prepareWpsLatestCopy} from "./wpsCellCopyLatest";
 import {prepareWpsExecutionRecord} from "./wpsPlanExecutor";
-import {authorizeNativeSession, prepareNativeSessionPlan, nativeSessionContext, nativeBeforeResult,
+import {authorizeNativeSession, prepareNativeSessionPlan, prepareNativeCalculatedPlan, nativeSessionContext, nativeBeforeResult,
   commitNativePlan, discardNativePlan, markNativePlan, clearNativePlanMarks, showNativeComparison, suspendNativeComparison,
-  activateNativeComparison, nativeComparisonContext, nativeRecordPrepared, finishNativeRecoveryReview, recoverNativeReview} from './wpsNativeSession';
+  activateNativeComparison, nativeComparisonContext, nativeRecordPrepared, finishNativeRecoveryReview, recoverNativeReview,
+  acknowledgeNativeReviewReceipt, pendingNativeRecovery} from './wpsNativeSession';
 import {buildWpsRecoveryPackage} from "./wpsRecoveryPackage";
 import {wpsRecoveryDescriptor} from "./wpsExecutionLedger";
 import {continueWpsCellCopy} from "../../excel-addin/src/api";
 import {assertWpsTargetWorksheets} from "./wpsTargetWorksheetIdentity";
 import { attestCalculatedResult } from "@excel-bro/core/calculatedResultEvidence";
 import { ConversationMessage } from "../../excel-addin/src/components/ConversationMessage";
+import {
+  formatReadablePlanTitle,
+  mergeTurnActivityLogs,
+  shouldSuppressDuplicatePlanText
+} from "@excel-bro/core/executionReceiptView";
 import { originRequestText, restoredMessageOrigin, taskMessageOrigin, type TaskMessageOrigin } from "@excel-bro/core/taskMessageOrigin";
 import { ComposerPendingBar } from "../../excel-addin/src/components/ComposerPendingBar";
 import {ExecutionLookupHistory, ExecutionLookupNotice} from "../../excel-addin/src/components/ExecutionLookupNotice";
@@ -91,7 +99,7 @@ import { planningRecoveryCandidates, isOfferedPlanningRecovery } from "@excel-br
 import { usePrePlanningPause } from "../../excel-addin/src/hooks/usePrePlanningPause";
 import { PrePlanningPauseCard } from "../../excel-addin/src/components/PrePlanningPauseCard";
 import { PauseDetails } from "../../excel-addin/src/components/PauseDetails";
-import { wpsWriteVersionStatus } from "./wpsWriteVersionGate";
+import { wpsApplicationWriteVersionStatus } from "./wpsWriteVersionGate";
 import {
   isWorksheetDeletion,
   reconcileWorksheetDeletionScope,
@@ -108,7 +116,7 @@ import { isFormatActionType } from "./wpsPlanExecutor";
 import { agentModelAvailable, agentModelUnavailableReason } from "../../excel-addin/src/modelSelection";
 import { Fragment, type ReactNode, useCallback, useEffect, useMemo, useRef, useState, useSyncExternalStore } from "react";
 import { ResultReview, ReviewNotStartedError } from '@excel-bro/core/resultReview';
-import { ResultReviewBar, resultReviewComposerActive, resultReviewNeedsDecision, resultReviewVisible, reviewStatusBarSuppressedByRecovery } from '../../excel-addin/src/components/ResultReviewBar';
+import { ResultReviewBar, composerAppMenuVisible, resultReviewComposerActive, resultReviewNeedsDecision, resultReviewVisible, reviewStatusBarSuppressedByRecovery } from '../../excel-addin/src/components/ResultReviewBar';
 import { ControlledScriptEditor } from '../../excel-addin/src/components/ControlledScriptEditor';
 import { markWpsResult, clearWpsResultMarks, clearStoredWpsResultMarks, wpsReviewMarkRecords, type WpsResultMarks, type StoredWpsReviewMark } from './wpsResultReviewMarkers';
 import { isLegacyReviewMarkNotice } from '@excel-bro/core/reviewMarkRecords';
@@ -200,6 +208,7 @@ import {
   type RecoveryComposerFacts
 } from "@excel-bro/core/recoveryComposer";
 import { messageRowPresentation } from "@excel-bro/core/messageRows";
+import { formatMessageCopyText } from "@excel-bro/core/messageCopyText";
 import {
   selectCurrentAction,
   type CurrentActionKind
@@ -208,12 +217,20 @@ import {
   composerPrimaryAction,
   type PrimaryActionInvoke
 } from "@excel-bro/core/composerPrimaryAction";
+import {
+  decideQueuedSupplementDispatch,
+  enqueueSupplement,
+  pullSupplementIntoDraft,
+  type QueuedSupplement
+} from "@excel-bro/core";
+import { QueuedSupplementBar } from "../../excel-addin/src/components/QueuedSupplementBar";
 import { clarificationSubmission } from "@excel-bro/core/clarificationComposer";
 import { ClarificationComposer } from "../../excel-addin/src/components/ClarificationComposer";
 import { RecoveryComposer, RecoveryPendingEntry } from "../../excel-addin/src/components/RecoveryComposer";
 import { SaveToolDialog } from "../../excel-addin/src/components/SaveToolDialog";
 import MessageCopyButton from "../../excel-addin/src/components/MessageCopyButton";
 import { HistoricalExecutionText, ExecutionResultCard, ExecutionResultDetails } from "../../excel-addin/src/components/ExecutionResultCard";
+import { shouldAutoExpandExecutionReceiptDetails } from "@excel-bro/core/executionReceiptView";
 import ScrollToLatestButton from "../../excel-addin/src/components/ScrollToLatestButton";
 import ConversationNavigation from "../../excel-addin/src/components/ConversationNavigation";
 import { ChangeReviewUndoNote } from "../../excel-addin/src/components/ChangeReviewPresentation";
@@ -260,7 +277,6 @@ import {
 import { getWpsApplication, maxFocusWindowSize, type WpsApplication, type WpsShowDialog } from "./wpsHost";
 import { useWpsReviewPaneRatio } from './useWpsReviewPaneRatio';
 import { widenWpsPane } from './wpsPaneWidth';
-import { REVIEW_PANE_LIMITS } from '@excel-bro/core/reviewPaneSizing';
 import {
   createFocusSessionId,
   type FocusSnapshot,
@@ -274,32 +290,6 @@ import { actionLabel, workflowToolPresentation } from "../../excel-addin/src/for
 import { renderToolDsl } from "../../excel-addin/src/toolDsl";
 // 审阅副本生命周期：与 Excel 端同一套状态/文案，只把宿主适配留在本端。
 import { reviewCopyCleanupState, type ReviewCopyBusinessOutcome, type ReviewCopyCleanupState } from "@excel-bro/core/reviewCopyLifecycle";
-// 审阅卡的信息层级与文案口径：与 Excel 端**共用**，只把宿主差异当入参喂进去。
-import {
-  REVIEW_CARD_COMPAT_DETAIL,
-  REVIEW_CARD_COMPAT_DETAIL_TITLE,
-  REVIEW_CARD_DIAGNOSTICS_TITLE,
-  planTargetCells,
-  reviewCardBusiness,
-  reviewCardCompatNotice,
-  reviewCardHasDiagnostics,
-  reviewCardView,
-  reviewChangeSummary,
-  reviewScopeLocations,
-  type ReviewCardDiagnostics,
-  type ReviewCardScope,
-  type ReviewCardView,
-  type ReviewOutcome
-} from "@excel-bro/core/reviewCardPresentation";
-// 写回请求的现场身份（同一次审阅 / 同一计划版本 / 同一原工作簿）：两端共用同一套判据。
-import { reviewWriteBackTargetChanged, type ReviewWriteBackTarget } from "@excel-bro/core/reviewWriteBackGate";
-// 写回身份里仍带着"这一次是哪条执行路径"（与 Excel 端共用同一套判据）。
-import {
-  executionModeTargetChanged,
-  type ExecutionModeWriteBackTarget as DirectExecutionTarget,
-  type PlanExecutionMode
-} from "@excel-bro/core/executionMode";
-
 import {
   authorizeWpsSheets,
   listWpsWorksheets,
@@ -352,7 +342,6 @@ import {
   type WpsWriteEvidence
 } from "./wpsExecutionRecovery";
 import {
-  compareCommittedWpsResultToCopy,
   discardWpsNativeComparison,
   suspendWpsComparison,
   switchWpsBeforeComparison,
@@ -362,7 +351,6 @@ import {
   stageWpsBeforeComparison,
   captureWpsBeforeResult,
   type WpsBeforeResult,
-  verifyWpsNativeComparison,
   type WpsNativeComparison
 } from "./wpsNativeComparison";
 import { describeWpsFormatAction } from "./wpsFormatCapability";
@@ -492,6 +480,7 @@ type ChatMessage = {
    */
   localResultBinding?: BridgeResultLookup;
   activityLog?: ActivityLog;
+  retryPrompt?: string;
   /**
    * 这条助手回复属于哪一段展示（与执行身份分开）。
    *
@@ -503,6 +492,9 @@ type ChatMessage = {
   planPreview?: {
     title: string;
     status: "pending" | "executed" | "cancelled";
+    stoppedBeforeFirstWrite?: true;
+    // Display history only. This never restores a plan or grants native access.
+    nativeReceipt?: { executionId: string; decision?: "confirmed" | "discarded" };
     /**
      * 这份预览是"编辑计划后重新预览"的结果。跟着消息走，所以新计划、取消、
      * 执行后都会自动回到未修订态，不需要额外的组件状态。
@@ -528,6 +520,10 @@ type ChatMessage = {
      * （当时只有完全回读通过才会画卡）。
      */
     status: "recorded" | "undone";
+    /** True when restoration came from review discard ("放弃变更") rather than post-confirm undo. */
+    abandoned?: boolean;
+    /** 本次执行对应的人话具体动作标题（脱敏后随结果卡保留，避免多轮对话串用新计划标题）。 */
+    actionTitle?: string;
 
     /**
      * 这次执行到底发生了什么。旧历史没有这个字段，读取时按"完全回读通过"
@@ -582,6 +578,7 @@ type ChatMessage = {
     clientLastSequence?: number;
     resolved?: boolean;
     terminalReason?: string;
+    terminalCode?: "SOURCE_CHANGED";
   };
   clarification?: {
     summary: string;
@@ -686,6 +683,7 @@ type WpsAgentPanelProps = {
   /** 工作目录范围摘要；`null` = 这次不是工作目录范围（或还没确认）。 */
   folderScope?: { folderName: string; sheetCount: number } | null;
   onAuthorizeTarget?: (indexes: number[]) => void;
+  onFollowActiveSheet?: (indexes: number[]) => void;
   onScopeConfirmationReady?: (handler: ((target: AuthorizedTarget, options?: { isCurrent?: () => boolean; allowEmpty?: boolean }) => Promise<boolean>) | null) => void;
   scopeSelectionPending?: boolean;
   onOpenScope?: () => void;
@@ -851,209 +849,20 @@ function turnErrorMessage(error: unknown): string {
 export function wpsCopyCleanupState(business: ReviewCopyBusinessOutcome, copy: Parameters<typeof reviewCopyCleanupState>[0]["copy"]): ReviewCopyCleanupState {
   return reviewCopyCleanupState({ business, copy, tempFilePath: null });
 }
-export function wpsCopyCleanupText(state: ReviewCopyCleanupState): string {
-  return [state.copy.headline, state.copy.detail, state.file.headline].filter(Boolean).join(" ");
-}
 /** 副本是否已确认收尾（可以安全释放审阅会话）。其余结果都保留现场让用户决定。 */
 export function wpsCopyRetired(state: ReviewCopyCleanupState): boolean {
   return state.copy.outcome === "closed" || state.copy.outcome === "already_closed";
 }
 
-/**
- * 副本状态**独立**陈述：不带业务前缀。
- *
- * 写回成功时业务结论已经由执行结果卡说了，这里再念一遍"已写回并验证"就是把
- * 同一件事说两遍，还会让人以为副本状态是业务结论的一部分。
- */
-export function wpsCopyStatusLine(state: ReviewCopyCleanupState): string {
-  return [state.copy.statusText, state.copy.detail].filter(Boolean).join(" ");
-}
+type WpsWriteTarget = { plan: WpsPreparedPlan; workbookIdentity: string };
 
-/**
- * 终态的对话陈述：业务结论在前，副本处理指引与副本状态在**后**（次要）。
- *
- * 顺序就是主次：先回答"我的计划怎么了"，再说"副本还要你做什么"。
- */
-export function wpsReviewOutcomeText(view: ReviewCardView): string {
-  return [
-    view.business.headline,
-    view.business.detail,
-    view.actualResult,
-    view.copyOpenNotice,
-    view.copyStatus ? `${view.copyStatus.headline} ${view.copyStatus.detail}` : null
-  ].filter(Boolean).join(" ");
-}
-
-/**
- * WPS 端审阅卡：主卡口径与 Excel 端**共用**，只把宿主差异当入参。
- *
- * 真实宿主差异（不是文案推断）：WPS 的 `Window` 没有可写宽度成员，
- * 所以 AI 窗格宽度**只能手动拖** —— `paneWidthSettable: false`。
- */
-export function wpsReviewCard(input: {
-  outcome: ReviewOutcome;
-  scope: ReviewCardScope | null;
-  compatNotice: string | null;
-  paneNeedsResize: boolean;
-  copy: ReviewCopyCleanupState["copy"] | null;
-  executionDetail?: string | null;
-  syncScrollingEnabled?: boolean;
-  diagnostics?: Partial<ReviewCardDiagnostics>;
-}): ReviewCardView {
-  return reviewCardView({
-    ...input,
-    paneWidthSettable: false,
-    compatDetail: REVIEW_CARD_COMPAT_DETAIL["wps-native"]
-  });
-}
-
-/**
- * 终态审阅卡：放弃 / 写回成功 / 写回失败。
- *
- * 它只用来生成**对话里那段陈述**（WPS 的审阅卡在终态会被撤下），所以
- * 不再讲兼容模式怎么核对，也不带任何审阅入口。
- */
-export function wpsTerminalCard(input: {
-  outcome: Exclude<ReviewOutcome, "reviewing">;
-  scope: ReviewCardScope | null;
-  copy: ReviewCopyCleanupState["copy"] | null;
-  staged: WpsNativeComparison;
-  executionDetail?: string | null;
-  developmentWrite: boolean;
-}): ReviewCardView {
-  return wpsReviewCard({
-    outcome: input.outcome,
-    scope: input.scope,
-    compatNotice: null,
-    paneNeedsResize: false,
-    copy: input.copy,
-    executionDetail: input.executionDetail ?? null,
-    diagnostics: wpsReviewDiagnostics(input.staged, false, input.developmentWrite)
-  });
-}
-
-/**
- * 诊断层信息：开发环境提示、排列指引、副本标识、关闭诊断、磁盘清理。
- *
- * **不进首屏** —— 它们是排查用的，不是"要不要按确认"需要的。
- */
-/**
- * 写回入口的**唯一闸门**判据。
- *
- * 返回值是"为什么现在不能写回"（`null` = 可以写）。抽成纯函数是为了让它**可被直测**：
- * 「放弃之后拿着旧回调来点」与「没勾选就来点」都必须在**同一处**被拦下 ——
- * 只要判据只有一份，就不存在"界面拦了、回调没拦"的缝隙。
- *
- * 前两项是**终态**：计划或副本已经不在场（已放弃 / 已写回），写回入口整体失效。
- * 它们必须排在授权检查之前：已经决定不写的时候，连"要不要确认授权范围"都不该发起。
- */
-export type WpsWriteBackBlock = "no_review" | "busy" | "editing_plan" | "not_acknowledged";
-
-export function wpsWriteBackBlockReason(state: {
-  acknowledged: boolean;
-  hasPlan: boolean;
-  hasReview: boolean;
-  editingPlan: boolean;
-  busy: boolean;
-}): WpsWriteBackBlock | null {
-  if (!state.hasPlan || !state.hasReview) return "no_review";
-  if (state.busy) return "busy";
-  if (state.editingPlan) return "editing_plan";
-  if (!state.acknowledged) return "not_acknowledged";
-  return null;
-}
-
-/**
- * **直接执行**路径的写回闸门判据（与 `wpsWriteBackBlockReason` 分工明确）。
- *
- * 与副本路径的差别只有一条：**不要求审阅副本在场**。其余每一条都相同 ——
- * 没计划、忙、正在编辑计划，一样挡。
- *
- * 为什么不直接把 `hasReview` 改成可选：副本路径"必须先有副本"是那条路径的
- * **全部意义**（用户核对的是副本）。放松它会让"没核对就写回"重新变成可达状态。
- * 两条判据分开，直接执行才敢声明自己只跳过副本比对。
- */
-export type WpsDirectWriteBackBlock = "no_plan" | "busy" | "editing_plan";
-
-export function wpsDirectWriteBackBlockReason(state: {
-  hasPlan: boolean;
-  editingPlan: boolean;
-  busy: boolean;
-}): WpsDirectWriteBackBlock | null {
-  if (!state.hasPlan) return "no_plan";
-  if (state.busy) return "busy";
-  if (state.editingPlan) return "editing_plan";
-  return null;
-}
-
-/**
- * **异步等待回来之后**的复核：这一次写回请求还能不能继续？
- *
- * 与 `wpsWriteBackBlockReason` 分工不同 —— 那是**发起点**的闸门（能不能发起），
- * 这里是**回来后**的复核（还能不能继续）。两者不可互相顶替：
- *
- *  - 发起时"有审阅"是真的，等回来时那份审阅可能已经被放弃了；
- *  - 更险的是"有审阅"仍然为真，但已经**换成了另一份** —— 用户放弃之后又生成了
- *    新副本并勾了新的确认框。此时"计划与副本都在场 + 已勾选"全部成立，
- *    旧请求若据此继续写回，就是把**新副本的确认状态借过来**写进原表：
- *    用户核对过的那一份从来没被写，没核对过的那一份反而被写了。
- *
- * 所以除了"现场还在"，还必须逐项比对身份三元组：同一次审阅、同一计划版本、
- * 同一原工作簿。任一侧拿不到身份（`null`）一律按"已变化"处理（fail-closed）。
- *
- * 导出是为了让这条判据能被**直接**判定 —— 面板里"旧请求在途期间换副本"这条复合
- * 路径目前被 `busy` 闸门整个挡在界面之外（`busy` 含 `targetGuard.checking`：写回
- * 等待期间放弃 / 生成副本 / 发新任务的入口全是禁用的），端到端造不出来。所以它是
- * **纵深防御**：等哪天 `busy` 不再覆盖这个窗口（或出现已排队的点击 / 快捷键 /
- * 程序直调），判据已经在位，并被单独判定。
- *
- * 「现场还在」那一半由调用点判（顺带把 `plan` / `review` 的 null 收窄），这里只判
- * **还是不是同一份现场** —— 两半都在调用点各占一行，缺一不可。
- */
-export function wpsWriteBackStillCurrent(
-  issued: ReviewWriteBackTarget | null,
-  now: { target: ReviewWriteBackTarget | null }
-): boolean {
-  return !reviewWriteBackTargetChanged(issued, now.target);
-}
-
-/**
- * 直接执行请求回来之后的复核：**计划版本 + 原工作簿 + 执行方式**三项全同才继续。
- *
- * 与副本路径的差别是"同一次审阅"换成了"同一种执行方式"：直接执行没有副本，
- * 但它仍必须确认"我发起时看到的计划与授权，就是现在要写的那份"。
- * 方式也必须进身份：用户在途期间切到副本比对再回来，旧请求不该按旧前提继续。
- */
 export function wpsDirectWriteBackStillCurrent(
-  issued: DirectExecutionTarget | null,
-  now: { target: DirectExecutionTarget | null }
+  issued: WpsWriteTarget | null,
+  current: WpsWriteTarget | null
 ): boolean {
-  return !executionModeTargetChanged(issued, now.target);
-}
-
-export function wpsReviewDiagnostics(
-  staged: WpsNativeComparison,
-  paneNeedsResize: boolean,
-  developmentWrite: boolean
-): Partial<ReviewCardDiagnostics> {
-  const restart: string[] = [];
-  if (developmentWrite) restart.push("当前 WPS JSAPI 版本仅在开发调试模式开放写入；请先在独立测试工作簿验收写入与撤销。");
-  const arrangement = [
-    "WPS 不能由代码设置 AI 窗格宽度。若两张表的可见宽度差得多，请拖动「Excel Bro」左侧分隔线手动调整。",
-    "未确认窗口重新排列时，请在 WPS「视图 → 并排比较」中手动选择本次副本。"
-  ];
-  if (paneNeedsResize) arrangement.push("AI 窗格宽度尚未确认落到目标比例。");
-  return {
-    restart,
-    arrangement,
-    identity: [
-      `原表：${redactCredentials(staged.original.Name)}`,
-      `副本：${redactCredentials(staged.copy.Name)}`,
-      `副本差异格数：${staged.changedCells.length}`
-    ],
-    close: [],
-    cleanup: ["本次没有需要清理的磁盘文件：审阅副本是宿主内存中的未保存工作簿。"]
-  };
+  return issued !== null && current !== null
+    && issued.plan === current.plan
+    && issued.workbookIdentity === current.workbookIdentity;
 }
 
 function conversationTitle(messages: readonly ChatMessage[]): string {
@@ -1447,6 +1256,7 @@ export default function WpsAgentPanel({
   scopeSource = "workbook",
   folderScope = null,
   onAuthorizeTarget,
+  onFollowActiveSheet,
   onScopeConfirmationReady,
   scopeSelectionPending = false,
   onOpenScope,
@@ -1542,6 +1352,7 @@ export default function WpsAgentPanel({
   useEffect(() => {
     const { phase, key, executionId } = resultReviewState;
     if (!key || (phase !== "confirmed" && phase !== "discarded")) return;
+    if (executionId) recordNativePlanPreview(key, executionId, phase);
     /*
      * 这次 discard 是**撤销入口**造成的（`settleExternally` 只同步状态），
      * 不是用户点了「放弃变更」—— 那条路的结果文案已经由 `undoExecution` 给了
@@ -1600,25 +1411,8 @@ export default function WpsAgentPanel({
    */
   const [executedPlan, setExecutedPlan] = useState<{ messageId: string; plan: WpsPreparedPlan; revised: boolean } | null>(null);
   const resultUndoRef = useRef<(id: string, origin?: "undo" | "discard") => Promise<boolean>>(async () => false);
-  // 原生左右子窗口只活在本次面板会话；副本矩阵绝不进入聊天历史或持久存储。
-  const [stagedReview, setStagedReview] = useState<WpsNativeComparison | null>(null);
-  /**
-   * 审阅确认。**换一份副本就要重新确认** —— 用副本名做键，名字变了就归零。
-   * 与 Excel 端同一套语义：没勾选就不是"已核对"。
-   */
-  const [reviewAcknowledged, setReviewAcknowledged] = useState(false);
-  /** 执行方式：默认副本比对（多一道预览），用户可改为直接执行。 */
-  /*
-   * 执行方式只剩一种：**先在授权范围内执行，再审阅结果**。
-   *
-   * 用户已明确取消"执行方式选择器"与"先生成副本再写回"的旧流程。保留这个常量是
-   * 为了让写回身份里仍带着"这一次是哪条路径"——它不是可选项，也不需要界面。
-   */
-  const executionMode: PlanExecutionMode = "direct";
-  const stagedCopyKey = stagedReview ? stagedReview.copy.Name ?? null : null;
-  useEffect(() => { setReviewAcknowledged(false); }, [stagedCopyKey]);
   // 首次生成副本时调整窗格；消息更新不会主动重新排列。
-  const reviewPaneNeedsResize = useWpsReviewPaneRatio(resultReviewState.comparing ? null : resultReview.getComparisonCopy() ?? stagedReview);
+  const reviewPaneNeedsResize = useWpsReviewPaneRatio(resultReviewState.comparing ? null : resultReview.getComparisonCopy() ?? null);
   const [pendingPlanMessageId, setPendingPlanMessageId] = useState<string | null>(null);
   /**
    * 这份待执行计划**属于哪一次执行**。
@@ -1639,12 +1433,6 @@ export default function WpsAgentPanel({
     operationId: string;
     revised: boolean;
   } | null>(null);
-  const [planEditDraft, setPlanEditDraft] = useState<string | null>(null);
-  const [planEditError, setPlanEditError] = useState<string | null>(null);
-  useEffect(() => {
-    setPlanEditDraft(null);
-    setPlanEditError(null);
-  }, [pendingPlan?.previewRevision]);
   const [undoRecord, setUndoRecord] = useState<WpsUndoRecord | null>(null);
   /**
    * 正在撤销的那一次执行（`executionId`）。
@@ -1668,8 +1456,9 @@ export default function WpsAgentPanel({
    */
   const [wpsWrittenInspection,setWpsWrittenInspection] = useState<{operationId:string;detail:string;canUndo?:boolean}|null>(null);
   const wpsWrittenInspectionLock = useRef(false);
-  const [wpsRecovery, setWpsRecovery] = useState<{
+  const [storedWpsRecovery, setWpsRecovery] = useState<{
     operationId: string;
+    workbookIdentity: string;
     /** 这次执行所属任务。重新预览要靠它找回原始需求，不能按"最近一次任务"猜。 */
     taskId: string;
     state: WpsExecutionState | null;
@@ -1692,7 +1481,8 @@ export default function WpsAgentPanel({
    * 与 `wpsRecovery` 互斥：有候选就没有已选定的那一条。这里刻意不自动挑最新的一条 ——
    * 替用户选一次就等于替用户决定"哪次写入可以不管"。
    */
-  const [wpsRecoveryChoices, setWpsRecoveryChoices] = useState<{
+  const [storedWpsRecoveryChoices, setWpsRecoveryChoices] = useState<{
+    workbookIdentity: string;
     candidates: PendingExecutionCandidate[];
     truncated: boolean;
   } | null>(null);
@@ -1707,6 +1497,14 @@ export default function WpsAgentPanel({
   const [workbookIdentityKey, setWorkbookIdentityKey] = useState<string | null>(() =>
     currentWpsWorkbookIdentity(getWpsApplication())
   );
+  const liveWpsRecoveryIdentity = currentWpsWorkbookIdentity(getWpsApplication());
+  const reviewOwner = reviewMarkerOwner.current;
+  const ownReview = reviewOwner?.executionId === resultReviewState.executionId;
+  const otherReviewBook = ownReview && reviewOwner?.identity !== liveWpsRecoveryIdentity;
+  const reviewMarkOnAnotherBook = otherReviewBook && scopeSource === 'workbook';
+  const wpsRecovery = storedWpsRecovery?.workbookIdentity === liveWpsRecoveryIdentity ? storedWpsRecovery : null;
+  const wpsRecoveryChoices = storedWpsRecoveryChoices?.workbookIdentity === liveWpsRecoveryIdentity
+    ? storedWpsRecoveryChoices : null;
   const wpsLookup = useExecutionLookupNotices("wps", scopeSource === "workbook" ? workbookIdentityKey : null);
   /** 代数闸：身份/范围变化后，旧查询的迟到响应不得覆盖新现场。 */
   const discoveryGenerationRef = useRef(0);
@@ -1718,12 +1516,13 @@ export default function WpsAgentPanel({
    */
   const wpsRecoveryRef = useRef<{
     operationId: string;
+    workbookIdentity: string;
     /** 与 `wpsRecovery.taskId` 同一个值；重新核验要按它判断"还是不是同一条"。 */
     taskId: string;
     source: "selected" | "auto";
     state: WpsExecutionState | null;
   } | null>(null);
-  wpsRecoveryRef.current = wpsRecovery;
+  wpsRecoveryRef.current = storedWpsRecovery;
   /** 只读发现/选定去重闸：与"执行动作锁"分开 —— 读不该被写锁挡，写也不该被读放开。 */
   const discoveryBusyRef = useRef(false);
   // 双栏的完整前后矩阵只活在这里（按 executionId 索引的会话内内存）。
@@ -1822,6 +1621,7 @@ export default function WpsAgentPanel({
   const turnIdRefForStream = useRef<string | null>(null);
   const streamCursorRef = useRef<{ turnId: string; sequence: number } | null>(null);
   const pauseRequestedRef = useRef<AbortController | null>(null);
+  const cancelRequestedRef = useRef<AbortController | null>(null);
   /**
    * 暂停请求到了哪一步（三件事分开，不许互相冒充）：
    *
@@ -1842,6 +1642,7 @@ export default function WpsAgentPanel({
     prompt: string; images: PendingImage[]; taskContext?: AgentTaskContext;
     activityMessageId: string; messageUnderstanding?: Awaited<ReturnType<typeof understandMessage>>;
   }>(JSON.stringify([chatHistory.activeConversationId, scopeSource, scopeMode, selectedSheetIndexes]));
+  const stoppedRetryImagesRef = useRef(new Map<string, PendingImage[]>());
   const planningInspectionRef = useRef<AbortController | null>(null);
   const pendingInspectionMessageRef = useRef<string | null>(null);
   // 原任务的宿主身份只驻内存，不落盘、不传给模型。
@@ -1900,13 +1701,13 @@ export default function WpsAgentPanel({
     noticeTaskKey: () => JSON.stringify([chatHistory.activeConversationId, resumeCarryRef.current?.taskId ?? taskIdRef.current]),
     selectionPending: () => scopeSelectionPending,
     enabled: true,
-    reviewActive: stagedReview !== null,
     monitorPaused: progress !== null || writeProgress !== null,
-    /*
-     * 副本识别只认**本次审阅创建时登记的身份**（`wpsResultReviewTarget`）。
-     * 旧实现挂在 `stagedReview` 上，而新流程的副本由结果审阅通道创建、
-     * `stagedReview` 恒为 null —— 于是副本一获得焦点就被判成"换了工作簿"。
-     */
+    followActiveSheet: () => scopeMode === "auto",
+    rememberAuthorizedSheets: true,
+    suppressBackgroundScopeNotice: true,
+    onFollowActiveSheet: (target) => {
+      onFollowActiveSheet?.(target.selected.map(Number));
+    },
     isReviewCopy: (target) => isWpsReviewCopyTarget(target) || isWpsReviewCopyWorkbook(target.fileRef as never),
     inspect: () => inspectWpsAuthorizedTarget(scopeMode === "auto" ? null : selectedSheetIndexes),
     analysisEvidence: wpsAnalysisTargetEvidence,
@@ -1934,7 +1735,6 @@ export default function WpsAgentPanel({
       clarificationObjectIdentityRef.current = null;
       setPendingPlan(null);
       setPendingPlanMessageId(null);
-      setPlanEditDraft(null);
       setClarification(null);
       setChatHistory((current) => ({ ...current, conversations: current.conversations.map((conversation) =>
         ({ ...conversation, messages: invalidatePendingClarifications(conversation.messages).map((message) =>
@@ -2252,17 +2052,13 @@ export default function WpsAgentPanel({
     resumeSegmentRef.current = null;
     pauseRequestedRef.current = controller;
     const pauseGeneration = ++pauseRequestGenerationRef.current;
-    setPauseRequestState({ phase: "requesting", detail: "正在请求暂停…" });
+    if (taskId) {
+      setPauseRequestState({ phase: "requesting", detail: "正在请求暂停…" });
+    } else {
+      setPauseRequestState(null);
+    }
     controller.abort();
     if (!taskId) {
-      /*
-       * 还没有服务端任务身份（意图阶段就按了暂停）：没有可请求的对象，就**不请求**。
-       * 只说本端已经停止接收 —— 编一个请求发出去只会得到 404，再把 404 说成"已暂停"。
-       */
-      setPauseRequestState({
-        phase: "local-stopped",
-        detail: "已在本端停止接收进度；这次执行还没有提交到后台任务，不需要后台暂停。"
-      });
       recordPauseDiagnostic({ kind: "pause-request", source, executionId: owner ?? undefined, outcome: "skipped" });
       return;
     }
@@ -2303,6 +2099,42 @@ export default function WpsAgentPanel({
           detail: timedOut
             ? `本端已停止接收，但暂停请求在 ${Math.round(PAUSE_REQUEST_TIMEOUT_MS / 1000)} 秒内没有确认；后台可能仍在运行。`
             : "本端已停止接收，但未能确认后台暂停；请稍后核对原任务状态。"
+        });
+      }
+    })();
+  };
+
+  const cancelCurrentTurn = (source: "composer" | "card" = "card") => {
+    const controller = controllerRef.current;
+    const owner = controllerOwnerOf(controller);
+    const taskId = streamCursorRef.current?.turnId ?? turnIdRefForStream.current;
+    if (!controller || controller.signal.aborted) {
+      return;
+    }
+    manualStopFlagRef.current = true;
+    pendingSupplementRef.current = null;
+    resumeSegmentRef.current = null;
+    cancelRequestedRef.current = controller;
+    const cancelGeneration = ++pauseRequestGenerationRef.current;
+    setPauseRequestState(null);
+    controller.abort();
+    if (!taskId) {
+      recordPauseDiagnostic({ kind: "pause-request", source, executionId: owner ?? undefined, outcome: "skipped" });
+      return;
+    }
+    void (async () => {
+      try {
+        await withPauseTimeout(pausePlanningTask(taskId), PAUSE_REQUEST_TIMEOUT_MS, "取消请求");
+        if (cancelGeneration !== pauseRequestGenerationRef.current) return;
+        setPauseRequestState(null);
+      } catch (error) {
+        if (cancelGeneration !== pauseRequestGenerationRef.current) return;
+        const timedOut = error instanceof PauseTimeoutError;
+        setPauseRequestState({
+          phase: "unconfirmed",
+          detail: timedOut
+            ? `本端已取消，但停止请求在 ${Math.round(PAUSE_REQUEST_TIMEOUT_MS / 1000)} 秒内没有确认；后台可能仍在运行。`
+            : "本端已取消，但未能确认后台停止；请稍后留意状态。"
         });
       }
     })();
@@ -2490,7 +2322,7 @@ export default function WpsAgentPanel({
     requestMessageId: string | null
   ) {
     const issued = deletionLive.current;
-    if (!checkpointCapabilities.wpsWrite.enabled || wpsWriteVersionStatus(String(getWpsApplication().Version ?? "")) === "blocked") throw new Error("当前 WPS 版本或写入开关未开放，未删除工作表。");
+    if (!checkpointCapabilities.wpsWrite.enabled || wpsApplicationWriteVersionStatus(getWpsApplication()) === "blocked") throw new Error("当前 WPS 版本或写入开关未开放，未删除工作表。");
     if (issued.scopeSource === "folder") throw new Error("工作目录不能使用当前宿主的工作表删除通道。");
     const app = getWpsApplication();
     const before = listWpsWorksheets(app);
@@ -2835,6 +2667,9 @@ export default function WpsAgentPanel({
     state: WpsExecutionState,
     isCurrent: () => boolean
   ): Promise<"restorable" | "blocked" | "abandoned"> => {
+    const belongsToCurrentBook = () => isCurrent() &&
+      currentWpsWorkbookIdentity(getWpsApplication()) === state.workbookIdentity;
+    if (!belongsToCurrentBook()) return "abandoned";
     const reviewing = resultReview.getSnapshot();
     if (reviewing.executionId === state.operationId) {
       if (reviewing.phase === "retained") return "abandoned";
@@ -2864,7 +2699,7 @@ export default function WpsAgentPanel({
     } catch (error) {
       materialDetail = error instanceof Error ? error.message : "本机恢复材料不可用。";
     }
-    if (!isCurrent()) return "abandoned";
+    if (!belongsToCurrentBook()) return "abandoned";
     const verdict = reviewRestoreVerdict({
       reviewState: state.review?.state ?? null,
       recordedIdentity: state.workbookIdentity,
@@ -2896,6 +2731,7 @@ export default function WpsAgentPanel({
       const detail = verdict.blockers.map(reviewBlockerMessage).join(" ");
       setWpsRecovery({
         operationId: state.operationId,
+        workbookIdentity: state.workbookIdentity,
         taskId: state.taskId,
         state,
         identity: { kind: "match" },
@@ -2912,12 +2748,11 @@ export default function WpsAgentPanel({
      * `showBefore` 永远不会被调用（双视图需要执行前快照，重开后就没了）。
      */
     const savedBefore = await loadReviewBefore<WpsBeforeResult>('wps', state.workbookIdentity, state.operationId, recorded);
-    if (!isCurrent()) return "abandoned";
+    if (!belongsToCurrentBook()) return "abandoned";
     const placeholderBefore = { comparisonUnavailable: "重开后没有执行前快照，双视图不可用。" } as unknown as WpsBeforeResult;
-    reviewMarkerOwner.current = { identity: state.workbookIdentity, executionId: state.operationId };
-    setReviewUpdateOnly(Boolean(state.parentOperationId));
-    const adopted = await resultReview.adoptCompleted(
-      `restored-review:${state.operationId}`,
+    const reviewKey = `restored-review:${state.operationId}`;
+    const adoption = resultReview.adoptCompleted(
+      reviewKey,
       savedBefore ?? placeholderBefore,
       {
         executionId: state.operationId,
@@ -2926,7 +2761,7 @@ export default function WpsAgentPanel({
         record: null
       },
       {
-        isCurrent,
+        isCurrent: belongsToCurrentBook,
         // 恢复审阅不重建标记。持久规则需等待同簿同任务的账本终态。
         mark: async () => { throw new Error('恢复审阅不创建新高亮。'); },
         clearMarker: () => Promise.resolve(),
@@ -2977,7 +2812,7 @@ export default function WpsAgentPanel({
         },
         retain: receipt => retainExecutionReview('wps', receipt.executionId, currentWpsWorkbookIdentity(getWpsApplication()) ?? ''),
         settle: async (receipt, decision) => {
-          await sendExecutionReview("wps", receipt.executionId, decision);
+          await sendExecutionReview("wps", receipt.executionId, decision, state.workbookIdentity);
           await deleteReviewBefore('wps', state.workbookIdentity, receipt.executionId).catch(() => undefined);
         },
         /*
@@ -2988,7 +2823,12 @@ export default function WpsAgentPanel({
       },
       { restored: true, skipMarker: true }
     );
-    if (!isCurrent()) return "abandoned";
+    if (resultReview.getSnapshot().key === reviewKey) {
+      reviewMarkerOwner.current = { identity: state.workbookIdentity, executionId: state.operationId };
+      setReviewUpdateOnly(Boolean(state.parentOperationId));
+    }
+    const adopted = await adoption;
+    if (!belongsToCurrentBook()) return "abandoned";
     if (!adopted) {
       if (resultReview.getSnapshot().executionId === state.operationId && (resultReview.getSnapshot().conflict || resultReview.getSnapshot().pending)) {
         setWpsRecovery(current=>current?.operationId===state.operationId?null:current);
@@ -3018,6 +2858,7 @@ export default function WpsAgentPanel({
     if (!identityBefore) return { kind: "abandoned" };
     if (!readOnlyRecheck && candidate.taskId) setWpsRecovery({
       operationId: candidate.operationId,
+      workbookIdentity: identityBefore,
       taskId: candidate.taskId,
       state: null,
       identity: { kind: "match" },
@@ -3035,14 +2876,14 @@ export default function WpsAgentPanel({
       failure = error;
     }
     if (!isCurrent() || currentWpsWorkbookIdentity(getWpsApplication()) !== identityBefore) return { kind: "abandoned" };
-    if (!state || (readOnlyRecheck && state.workbookIdentity !== identityBefore) || state.operationId !== candidate.operationId ||
+    if (!state || state.workbookIdentity !== identityBefore || state.operationId !== candidate.operationId ||
         (candidate.taskId && candidate.taskId !== state.taskId)) {
       // 发现说"有"、状态却读不出：不许退化成"没有未完成任务"。
       setWpsRecovery(current => current?.operationId === candidate.operationId && !current.state ? null : current);
       wpsLookup.failed(identityBefore, candidate.operationId, state ? "执行记录与当前工作簿或任务不匹配。" : executionLookupDetail(failure));
       return { kind: "unavailable" };
     }
-    if (state.workbookIdentity === identityBefore) wpsLookup.resolved(identityBefore, candidate.operationId);
+    wpsLookup.resolved(identityBefore, candidate.operationId);
     setWpsRecoveryChoices(null);
     /*
      * 已完成**不是**"待续写"，但它可能是**待审阅**。
@@ -3058,9 +2899,10 @@ export default function WpsAgentPanel({
     }
     // 「首次发现」与「点选候选」在这里分开记：两者结论往往不同，混成一个 stage 就没法对照。
     const { identity, verdict } = await wpsRecoveryVerdictFor(state, source === "selected" ? "select" : "discovery");
-    if (!isCurrent()) return { kind: "abandoned" };
+    if (!isCurrent() || currentWpsWorkbookIdentity(getWpsApplication()) !== identityBefore) return { kind: "abandoned" };
     setWpsRecovery({
       operationId: candidate.operationId,
+      workbookIdentity: identityBefore,
       taskId: state.taskId,
       state,
       identity,
@@ -3099,7 +2941,7 @@ export default function WpsAgentPanel({
     const operationId = current.operationId;
     const taskId = current.taskId;
     const workbookIdentity = currentWpsWorkbookIdentity(getWpsApplication());
-    if (!workbookIdentity) return;
+    if (!workbookIdentity || workbookIdentity !== current.workbookIdentity) return;
     let latest: WpsExecutionState | null = null;
     let failure: unknown;
     try {
@@ -3154,8 +2996,7 @@ export default function WpsAgentPanel({
      */
     const current = scanOnly ? null : wpsRecoveryRef.current;
     if (current?.source === "selected" && identity !== null) {
-      const recordedIdentity = current.state?.workbookIdentity ?? null;
-      if (recordedIdentity === null || recordedIdentity === identity) {
+      if (current.workbookIdentity === identity) {
         await reverifySelectedWpsRecovery(isCurrent);
         return;
       }
@@ -3201,9 +3042,9 @@ export default function WpsAgentPanel({
     if (outcome.kind === "no_identity") return;
     const keepCurrentCard = () => {
       // 后端这条路没给出更好答案时，已经摆出来的卡**不许**被顺手清掉。
-      if (pending || scanOnly) return;
-      setWpsRecovery(null);
-      setWpsRecoveryChoices(null);
+      if (pending?.workbookIdentity === identity || scanOnly) return;
+      setWpsRecovery(previous => previous?.workbookIdentity === identity ? null : previous);
+      setWpsRecoveryChoices(previous => previous?.workbookIdentity === identity ? null : previous);
     };
     if (outcome.kind === "unavailable") {
       wpsLookup.failed(identity, null, outcome.reason || outcome.detail);
@@ -3222,7 +3063,7 @@ export default function WpsAgentPanel({
     }
     if (selection.kind === "choose") {
       setWpsRecovery(null);
-      setWpsRecoveryChoices({ candidates: selection.candidates, truncated: selection.truncated });
+      setWpsRecoveryChoices({ workbookIdentity: identity, candidates: selection.candidates, truncated: selection.truncated });
       setWpsDiscoveryFailure(null);
       return;
     }
@@ -3316,7 +3157,8 @@ export default function WpsAgentPanel({
      * 只挑暂停、同 `turnId` 取最后一条。本函数只负责"查回来挂到卡上"。
      */
     const paused = planningPausedEntriesFromHistory(
-      messages.filter((message) => !message.planningPause?.resolved),
+      messages.filter((message) => !message.planningPause?.resolved ||
+        (!!message.planningPause.terminalReason && !message.planningPause.terminalCode)),
       (turnId) => {
         const message = [...messages].reverse().find(
           (item) => item.planningPause?.turnId === turnId
@@ -3325,8 +3167,8 @@ export default function WpsAgentPanel({
       }
     );
     if (paused.length === 0) return;
-    // 只核对**最近一条**：同一次重开里把历史所有暂停都查一遍既慢又没意义，
-    // 而更早的那些任务的按钮本来就该由"是不是当前活跃暂停"来决定。
+    // 最近一条决定活跃暂停；更早的卡只投影服务端已确认的来源失效终态。
+    // 失效通知回执丢失后又出现新暂停，不能因此把旧卡永远留在可继续状态。
     const latest = paused[paused.length - 1];
     let active = true;
     const controller = new AbortController();
@@ -3336,6 +3178,20 @@ export default function WpsAgentPanel({
       blockedReason: null
     });
     void (async () => {
+      void Promise.all(paused.slice(0, -1).map(async (entry) => {
+        try {
+          const inspected = await reinspectWpsPlanningPause(
+            {turnId: entry.turnId, pausedAt: entry.payload as never}, controller.signal);
+          if (!active || inspected.status.status !== "failed" ||
+              inspected.status.error?.code !== "SOURCE_CHANGED") return;
+          invalidPlanningTurnsRef.current.add(entry.turnId);
+          updateMessages(items => items.map(item => item.planningPause?.turnId === entry.turnId &&
+              (!item.planningPause.resolved || !!item.planningPause.terminalReason)
+            ? {...item, planningPause:{...item.planningPause, resolved:true, terminalCode:"SOURCE_CHANGED",
+                terminalReason:SOURCE_CHANGED_TASK_STOPPED, reason:SOURCE_CHANGED_TASK_STOPPED,
+                detail:SOURCE_CHANGED_TASK_STOPPED, canContinue:false, awaitingStatus:false}} : item));
+        } catch { /* No receipt means no terminal assertion and no automatic continuation. */ }
+      }));
       try {
         const inspected = await reinspectWpsPlanningPause(
           { turnId: latest.turnId, pausedAt: latest.payload as never },
@@ -3355,6 +3211,25 @@ export default function WpsAgentPanel({
          * 而"不放行"时也不能重建活跃暂停：重建会让卡片重新长出按钮，
          * 按钮点下去服务端会直接拒绝。
          */
+        if (inspected.status.status === "failed" && inspected.status.error?.code === "SOURCE_CHANGED") {
+          invalidPlanningTurnsRef.current.add(latest.turnId);
+          updateMessages(items => items.map(item => item.planningPause?.turnId === latest.turnId
+            ? {...item, planningPause:{...item.planningPause, resolved:true, terminalCode:"SOURCE_CHANGED",
+                terminalReason:SOURCE_CHANGED_TASK_STOPPED, reason:SOURCE_CHANGED_TASK_STOPPED,
+                detail:SOURCE_CHANGED_TASK_STOPPED, canContinue:false, awaitingStatus:false}} : item));
+          setPlanningPause(current => current?.turnId === latest.turnId ? null : current);
+          setPlanningPauseReload(current => current?.turnId === latest.turnId
+            ? {...current,checking:false,blockedReason:SOURCE_CHANGED_TASK_STOPPED,canRecheck:false} : current);
+          return;
+        }
+        if (latest.payload.resolved && latest.payload.terminalReason) {
+          // Legacy local rejection has no server receipt. Do not revive it or
+          // describe it as a successful continuation while its state is unknown.
+          setPlanningPause(current => current?.turnId === latest.turnId ? null : current);
+          setPlanningPauseReload(current => current?.turnId === latest.turnId
+            ? {...current,checking:false,blockedReason:latest.payload.terminalReason ?? null,canRecheck:false} : current);
+          return;
+        }
         const canResumeExactly = inspected.view.canContinue === true &&
           inspected.view.action === "continue_checkpoint";
         if (canResumeExactly) {
@@ -3419,8 +3294,9 @@ export default function WpsAgentPanel({
    * 与自动发现共用 `adoptWpsRecoveryCandidate`，所以"选定"和"唯一候选自动摆卡"走的是
    * **同一套**判定 —— 不会出现"手选时宽松一点"的第二套规则。
    */
-  const selectWpsRecoveryCandidate = async (candidate: PendingExecutionCandidate): Promise<void> => {
+  const selectWpsRecoveryCandidate = async (candidate: PendingExecutionCandidate, identity: string): Promise<void> => {
     if (busy || recoveryActionLock.current || discoveryBusyRef.current) return;
+    if (currentWpsWorkbookIdentity(getWpsApplication()) !== identity) return;
     discoveryBusyRef.current = true;
     /*
      * 作废判据只看"工作簿有没有换"，**不**看发现代数。
@@ -3429,7 +3305,6 @@ export default function WpsAgentPanel({
      * 另一次发现（代数 +1），这次点击的结论就被判"作废"，界面悄悄退回候选列表 ——
      * 用户看到的就是"点了没反应"。用户显式选择只该被"换了工作簿"作废。
      */
-    const identity = currentWpsWorkbookIdentity(getWpsApplication());
     const isCurrent = () =>
       currentWpsWorkbookIdentity(getWpsApplication()) === identity;
     try {
@@ -3484,8 +3359,11 @@ export default function WpsAgentPanel({
      * 否则刷新一次就等于把用户的选择降级成自动发现，下一次自动发现又能把它改判。
      */
     const previous = wpsRecoveryRef.current;
+    const workbookIdentity = currentWpsWorkbookIdentity(getWpsApplication());
+    if (!workbookIdentity || state?.workbookIdentity !== workbookIdentity) return;
     setWpsRecovery({
       operationId,
+      workbookIdentity,
       taskId,
       state,
       identity,
@@ -3506,6 +3384,7 @@ export default function WpsAgentPanel({
    */
   const restoreWpsWrittenCopy=async()=>{
     const current=wpsRecoveryRef.current;if(!current||wpsWrittenInspectionLock.current||busy)return;
+    if (currentWpsWorkbookIdentity(getWpsApplication()) !== current.workbookIdentity) return;
     wpsWrittenInspectionLock.current=true;
     let restored=false;
     try{
@@ -3513,6 +3392,7 @@ export default function WpsAgentPanel({
       const checked=await inspectWpsCellCopy(application,state,indexes());
       if(!checked.writtenCount)throw new Error("没有已证明写入的格子。");
       const top=latestWpsUndo(application);if(top&&top.executionId!==state.operationId)throw new Error("其他任务占用恢复栈顶，未恢复。");
+      if (currentWpsWorkbookIdentity(getWpsApplication()) !== current.workbookIdentity) return;
       await claimCellCopyRestore("wps",state.operationId,state.revision);
       const fresh=await getWpsExecutionStatus(state.operationId),again=await inspectWpsCellCopy(application,fresh,indexes());
       if(again.writtenCount!==checked.writtenCount)throw new Error("领取后恢复范围变化，未恢复。");
@@ -3530,6 +3410,7 @@ export default function WpsAgentPanel({
   const continueWpsLatestCopy = async () => {
     const current=wpsRecoveryRef.current;
     if(!current||busy||recoveryActionLock.current)return;
+    if (currentWpsWorkbookIdentity(getWpsApplication()) !== current.workbookIdentity) return;
     recoveryActionLock.current=true;
     try{
       const application=getWpsApplication(),old=await getWpsExecutionStatus(current.operationId);
@@ -3541,6 +3422,7 @@ export default function WpsAgentPanel({
         const id=`wps-execution-${crypto.randomUUID()}`;
         const material=buildWpsRecoveryPackage(prepareWpsExecutionRecord(application,draft.prepared,id,old.taskId));
         if(!material)throw new Error("后继恢复材料无法完整保存，没有交接或写入。");
+        if (currentWpsWorkbookIdentity(getWpsApplication()) !== current.workbookIdentity) return;
         next=await continueWpsCellCopy(old.operationId,old.revision,{operationId:id,descriptor:wpsRecoveryDescriptor(draft.prepared),
           authorizedSheetNames:old.authorizedSheetNames,workbookIdentity:old.workbookIdentity,taskId:old.taskId},JSON.stringify(material),draft.noWrite);
         if(next.ownerToken && next.status==="running")next=await suspendWpsExecution(next.operationId,{expectedRevision:next.revision,ownerToken:next.ownerToken,
@@ -3552,7 +3434,8 @@ export default function WpsAgentPanel({
         conversationId:next.taskOrigin?.conversationId ?? pending?.conversationId ?? chatHistory.activeConversationId,activityMessageId:next.taskOrigin?.messageId ?? pending?.activityMessageId ?? `activity-${next.operationId}`,createdAt:new Date().toISOString()});
       if(next.status==="completed"&&!next.review?.state){clearPendingWpsExecution(next.operationId);setWpsRecovery(null);append({role:"system",text:"全部目标已符合最新数据；本次零写入，原执行已关联后继记录。"});return;}
       const {identity,verdict}=await wpsRecoveryVerdictFor(next,"recheck");
-      const entry={...current,operationId:next.operationId,taskId:next.taskId,state:next,identity,verdict,acting:false,checking:false};
+      const entry={...current,operationId:next.operationId,workbookIdentity:next.workbookIdentity,
+        taskId:next.taskId,state:next,identity,verdict,acting:false,checking:false};
       setWpsRecovery(entry);
       recoveryActionLock.current=false;
       await runWpsRecoveryAction("resume",entry);
@@ -3563,6 +3446,7 @@ export default function WpsAgentPanel({
   const inspectWpsWrittenPart = async () => {
     const current=wpsRecoveryRef.current;
     if(!current || wpsWrittenInspectionLock.current)return;
+    if (currentWpsWorkbookIdentity(getWpsApplication()) !== current.workbookIdentity) return;
     wpsWrittenInspectionLock.current=true;
     try {
       const state=await getWpsExecutionStatus(current.operationId);
@@ -3580,6 +3464,7 @@ export default function WpsAgentPanel({
   const refreshWpsRecovery = async () => {
     const current = wpsRecovery;
     if (!current || busy || current.acting || current.checking || recoveryActionLock.current) return;
+    if (currentWpsWorkbookIdentity(getWpsApplication()) !== current.workbookIdentity) return;
     recoveryActionLock.current = true;
     setWpsRecovery({ ...current, acting: true });
     try {
@@ -3640,6 +3525,8 @@ export default function WpsAgentPanel({
   const runWpsRecoveryAction = async (action: WpsReconcileAction, override?:NonNullable<typeof wpsRecovery>) => {
     let current = override ?? wpsRecovery;
     if (!current || current.checking || current.acting || busy || !current.state || recoveryActionLock.current) return;
+    const workbookIdentity = current.state.workbookIdentity;
+    if (currentWpsWorkbookIdentity(getWpsApplication()) !== workbookIdentity) return;
     if (action === "replan" && !recoveryScopeConfirmed) return;
     if (!wpsReconcileActions(current.verdict).includes(action)) return;
     const operationId = current.operationId;
@@ -3648,6 +3535,7 @@ export default function WpsAgentPanel({
     try {
       // Lock before the first await: two clicks can otherwise pass the same render's guard.
       if (action !== "dismiss" && !(await targetGuard.check())) return;
+      if (currentWpsWorkbookIdentity(getWpsApplication()) !== workbookIdentity) return;
       setWpsRecovery({ ...current, acting: true });
       if (action === "dismiss") {
         /*
@@ -3679,12 +3567,15 @@ export default function WpsAgentPanel({
       }
       // A displayed badge is not authority. Requery AND reread on each click.
       const fresh = await getWpsExecutionStatus(operationId);
+      if (fresh.operationId !== operationId || fresh.workbookIdentity !== workbookIdentity ||
+          currentWpsWorkbookIdentity(getWpsApplication()) !== workbookIdentity) return;
       /*
        * 复核必须与显示结论**同源**（身份 + 现场 + 本机材料）。这一处以前自己算了一份
        * 不含材料的样子，于是"材料已过期 ⇒ 界面说需要重新规划"点下去会被判成"可以继续"，
        * 判定不含该动作就直接 return —— 按钮看似失效，界面也没换说法。
        */
       const {identity, verdict} = await wpsRecoveryVerdictFor(fresh, "pre-action");
+      if (currentWpsWorkbookIdentity(getWpsApplication()) !== workbookIdentity) return;
       if (!wpsReconcileActions(verdict).includes(action)) {
         await refreshWpsRecoveryVerdict(operationId, current.taskId, fresh);
         return;
@@ -3739,6 +3630,8 @@ export default function WpsAgentPanel({
             }
             setHostStage(null);
       setWriteProgress(null);
+            const reviewIdentity = wpsWorkbookIdentity(prepared.authorization.workbookFullName);
+            if (reviewIdentity) reviewMarkerOwner.current = { identity: reviewIdentity, executionId: record.executionId };
             setUndoRecord(record);
             clearPendingWpsExecution(operationId);
             setWpsRecovery(null);
@@ -3749,8 +3642,6 @@ export default function WpsAgentPanel({
           },
           // 公式在第一次 Add 之前就到手：标记部分失败时双视图仍能按它清本次残留。
           mark: async receipt => {
-            const identity = wpsWorkbookIdentity(prepared.authorization.workbookFullName);
-            if (identity) reviewMarkerOwner.current = { identity, executionId: receipt.executionId };
             return markWpsResult(application, prepared, value => { formula = value; }, receipt.executionId);
           },
           clearMarker: async marks => { clearWpsResultMarks(application, marks); },
@@ -3982,11 +3873,6 @@ export default function WpsAgentPanel({
 
   useEffect(() => {
     if (authorizationKeyRef.current === authorizationKey) return;
-    if (stagedReview) {
-      // 授权范围变了 ⇒ 旧的审阅作废。副本已确认收尾才继续；否则保留现场让用户决定。
-      if (!wpsCopyRetired(wpsCopyCleanupState("discarded", discardWpsNativeComparison(stagedReview)))) return;
-      setStagedReview(null);
-    }
     authorizationKeyRef.current = authorizationKey;
     setPendingPlan(null);
     setPendingPlanMessageId(null);
@@ -3999,7 +3885,7 @@ export default function WpsAgentPanel({
       )
     }));
     setClarification(null);
-  }, [authorizationKey, stagedReview]);
+  }, [authorizationKey]);
 
   // 目录成功加载后才迁移旧记录：本机存过已被移除的 local、或指向已删除连接的
   // 选择，会在这里被换成当前有效模型；目录读取失败时不迁移，以免依据空列表
@@ -4596,27 +4482,50 @@ export default function WpsAgentPanel({
   };
 
   const markPlanPreview = (
-    status: "executed" | "cancelled",
+    outcome: "executed" | "not_written",
     targetMessageId: string | null | undefined = pendingPlanMessageId
   ) => {
     const messageId = targetMessageId === undefined ? pendingPlanMessageId : targetMessageId;
     if (!messageId) return;
     updateMessages((current) => current.map((message) =>
       message.id === messageId && message.planPreview
-        ? { ...message, planPreview: { ...message.planPreview, status } }
+        ? { ...message, planPreview: outcome === "not_written"
+          ? { ...message.planPreview, status: "cancelled", stoppedBeforeFirstWrite: true }
+          : { ...message.planPreview, status: "executed" } }
         : message
     ));
   };
 
-  const completeNewConversation = () => {
-    if (stagedReview) {
-      const cleanup = wpsCopyCleanupState("discarded", discardWpsNativeComparison(stagedReview));
-      if (!wpsCopyRetired(cleanup)) {
-        append({ role: "system", text: `请先处理右侧审阅副本，再新建对话；原表尚未写入。${wpsCopyCleanupText(cleanup)}` });
-        return;
+  function recordNativePlanPreview(
+    messageId: string,
+    executionId: string,
+    decision?: "confirmed" | "discarded"
+  ) {
+    // The controller's key comes from the original plan message, including
+    // when it is recovered from the same-session grant after WebView reload.
+    const owners = chatHistory.conversations.flatMap(conversation => conversation.messages
+      .filter(message => message.id === messageId)
+      .map(message => ({ conversationId: conversation.id, preview: message.planPreview })));
+    if (owners.length !== 1 || !canRecord(owners[0].preview)) return;
+    updateMessages(current => current.map(message => {
+      if (message.id !== messageId || !canRecord(message.planPreview)) return message;
+      return {
+        ...message,
+        planPreview: { ...message.planPreview, status: "executed", nativeReceipt: { executionId, decision } }
+      };
+    }), false, owners[0].conversationId);
+
+    function canRecord(preview: ChatMessage["planPreview"]): preview is NonNullable<ChatMessage["planPreview"]> {
+      if (!preview || preview.status === "cancelled") return false;
+      const previous = preview.nativeReceipt;
+      if (decision) {
+        return previous?.executionId === executionId && previous.decision !== decision && previous.decision !== "discarded";
       }
-      setStagedReview(null);
+      return !previous;
     }
+  }
+
+  const completeNewConversation = () => {
     planningInspectionRef.current?.abort();
     planningInspectionRef.current = null;
     pendingInspectionMessageRef.current = null;
@@ -4678,10 +4587,6 @@ export default function WpsAgentPanel({
   };
 
   const openConversation = (conversationId: string) => {
-    if (stagedReview) {
-      append({ role: "system", text: "请先保存或放弃右侧审阅副本，再切换对话。" });
-      return;
-    }
     planningInspectionRef.current?.abort();
     planningInspectionRef.current = null;
     pendingInspectionMessageRef.current = null;
@@ -4715,16 +4620,12 @@ export default function WpsAgentPanel({
   };
 
   const deleteConversation = (conversationId: string) => {
-    if (stagedReview) {
-      append({ role: "system", text: "请先保存或放弃右侧审阅副本，再删除对话。" });
-      return;
-    }
     if (busy || !chatHistory.conversations.some((item) => item.id === conversationId)) return;
     setPendingDeleteConversationId(conversationId);
   };
 
   const confirmDeleteConversation = () => {
-    if (busy || stagedReview || !pendingDeleteConversationId) return;
+    if (busy || !pendingDeleteConversationId) return;
     setChatHistory((current) => removeHistoryConversation(
       current, pendingDeleteConversationId, createWpsConversation
     ));
@@ -4742,10 +4643,12 @@ export default function WpsAgentPanel({
     setMoreMenuOpen(false);
   };
 
-  const copyMessage = async (message: ChatMessage) => {
-    const copied = await copyTextToClipboard(message.text.trim());
+  const copyMessage = async (messageId: string, text: string) => {
+    const trimmed = text.trim();
+    if (!trimmed) return;
+    const copied = await copyTextToClipboard(trimmed);
     if (copied) {
-      setCopiedMessageId(message.id);
+      setCopiedMessageId(messageId);
       setCopyError(false);
     } else {
       setCopyError(true);
@@ -4754,7 +4657,7 @@ export default function WpsAgentPanel({
 
   const runTurn = async (
     question: string,
-    options: { intentOverride?: SourceQueryIntent; displayText?: string; messageOnlyContinuation?: boolean; intentConfirmed?: boolean; clarificationRound?: number; showUser?: boolean; targetConfirmedRetry?: boolean; images?: PendingImage[]; messageUnderstanding?: Awaited<ReturnType<typeof understandMessage>>; taskContext?: AgentTaskContext; restartingAnalysis?: boolean; activityMessageId?: string } = {}
+    options: { intentOverride?: SourceQueryIntent; displayText?: string; messageOnlyContinuation?: boolean; intentConfirmed?: boolean; clarificationRound?: number; showUser?: boolean; targetConfirmedRetry?: boolean; retryingStoppedTurn?: boolean; images?: PendingImage[]; messageUnderstanding?: Awaited<ReturnType<typeof understandMessage>>; taskContext?: AgentTaskContext; restartingAnalysis?: boolean; activityMessageId?: string } = {}
   ) => {
     const sentImages = options.images ?? (options.showUser === false && !pendingImages.length
       ? taskImagesRef.current.get(taskIdRef.current) ?? [] : pendingImages);
@@ -4772,10 +4675,28 @@ export default function WpsAgentPanel({
       { if (!pendingSupplementRef.current) setPrompt((current) => (current.trim() === "" ? value : current)); };
     const rememberEarlyPause = () => {
       const messageId = activity.id;
-      prePlanningPause.remember({ messageId, conversationId: chatHistory.activeConversationId,
-        target: originalTarget, mode: originalMode,
-        data: { prompt: text, images: [...sentImages], taskContext: options.taskContext,
-          activityMessageId: activity.id, messageUnderstanding: completedUnderstanding } });
+      prePlanningPause.remember({
+        messageId,
+        conversationId: chatHistory.activeConversationId,
+        target: originalTarget,
+        mode: originalMode,
+        data: {
+          prompt: text,
+          images: [...sentImages],
+          taskContext: options.taskContext,
+          activityMessageId: activity.id,
+          messageUnderstanding: completedUnderstanding
+        }
+      });
+    };
+    const rememberStoppedRetry = () => {
+      const messageId = activity.id;
+      if (sentImages.length > 0) {
+        stoppedRetryImagesRef.current.set(messageId, [...sentImages]);
+      }
+      updateMessages((items) =>
+        items.map((item) => (item.id === messageId ? { ...item, retryPrompt: text } : item))
+      );
     };
     if (!options.intentOverride && sourceAuthorization.task && sourceAuthorization.task.status !== 'deferred') return;
     if (!text || busy || preparingImages) return;
@@ -4841,7 +4762,7 @@ export default function WpsAgentPanel({
       (message.planningPause.awaitingStatus !== false || message.planningPause.canContinue)
         ? message.planningPause.turnId : earlyTasks.find((entry) => entry.messageId === message.id)?.id));
     let requestMessageId: string | undefined;
-    if (options.showUser !== false && !options.targetConfirmedRetry && !options.restartingAnalysis) {
+    if (options.showUser !== false && !options.targetConfirmedRetry && !options.restartingAnalysis && !options.retryingStoppedTurn) {
       const id = messageId();
       requestMessageId = id;
       updateMessages((current) => [...current, {
@@ -4907,7 +4828,15 @@ export default function WpsAgentPanel({
         ...(recoveryTasks.length ? { recoveryTasks } : {})
       }, messageController.signal), messageController.signal);
       if (messageController.signal.aborted) throw new DOMException("Aborted", "AbortError");
-      updateActivity(activity, { id: "message-intent", label: "理解消息", phase: "intent", status: "completed" });
+      updateActivity(activity, {
+        id: "message-intent",
+        label: "理解消息",
+        phase: "intent",
+        status: "completed",
+        ...(messageUnderstanding.kind === "needs_workbook_context" && messageUnderstanding.summary?.trim()
+          ? { note: `目标判断：${messageUnderstanding.summary.trim()}` }
+          : {})
+      });
       if (messageUnderstanding.kind === "clarification") {
         const question = messageUnderstanding.clarification;
         const messageId = append({ role: "assistant", text: "", clarification: {
@@ -4952,9 +4881,24 @@ export default function WpsAgentPanel({
       needsContext = true;
       completedUnderstanding = messageUnderstanding;
     } catch (error) {
-      endActivity(activity, messageController.signal.aborted && pauseRequestedRef.current === messageController
-        ? "awaiting_input" : error instanceof DOMException && error.name === "AbortError" ? "cancelled" : "failed");
-      if (messageController.signal.aborted && pauseRequestedRef.current === messageController) {
+      const manualEarlyCancel =
+        messageController.signal.aborted && cancelRequestedRef.current === messageController;
+      const manualEarlyPause =
+        messageController.signal.aborted && pauseRequestedRef.current === messageController;
+      endActivity(
+        activity,
+        manualEarlyPause
+          ? "awaiting_input"
+          : manualEarlyCancel || (error instanceof DOMException && error.name === "AbortError")
+            ? "cancelled"
+            : "failed"
+      );
+      if (manualEarlyCancel) {
+        setPrompt((current) => current.trim() === text ? "" : current);
+        clearImages();
+        rememberStoppedRetry();
+        cancelRequestedRef.current = null;
+      } else if (manualEarlyPause) {
         setPrompt((current) => current.trim() === text ? "" : current);
         clearImages();
         rememberEarlyPause();
@@ -4983,6 +4927,7 @@ export default function WpsAgentPanel({
       streamCursorRef.current = null;
       planningTargetRef.current = null;
       pauseRequestedRef.current = null;
+      cancelRequestedRef.current = null;
       localMappingResumeRef.current = null;
       taskIdRef.current = newTaskId();
       turnIdRefForStream.current = null;
@@ -5018,11 +4963,17 @@ export default function WpsAgentPanel({
       return;
     }
     if (messageController.signal.aborted) {
-      if (pauseRequestedRef.current === messageController) {
+      if (cancelRequestedRef.current === messageController) {
+        cancelRequestedRef.current = null;
+        rememberStoppedRetry();
+        endActivity(activity, "cancelled");
+      } else if (pauseRequestedRef.current === messageController) {
         pauseRequestedRef.current = null;
         rememberEarlyPause();
         endActivity(activity, "awaiting_input");
-      } else endActivity(activity, "cancelled");
+      } else {
+        endActivity(activity, "cancelled");
+      }
       pauseBeforeContext();
       return;
     }
@@ -5058,6 +5009,11 @@ export default function WpsAgentPanel({
         nativeAuthorizationRef.current?.context.client.close();
         nativeAuthorizationRef.current=null;
         try {
+          // 这本簿已经有冻结任务在等审阅：那条会话可能是另一个窗格持有的，
+          // 再 authorize 一次会把它 revoke 掉。此时不建会话，入口是正在显示
+          // 的那条「继续」——同一任务，不新开一份许可。
+          const pendingRecovery = await pendingNativeRecovery(getWpsApplication());
+          if (pendingRecovery) throw new Error("SESSION_RECOVERY_PENDING");
           const issuedRevision=authorizationRevision,issuedTask=taskIdRef.current;
           const context=await authorizeNativeSession(getWpsApplication(),turnSheetIndexes);
           if(nativeScopeRevisionRef.current!==issuedRevision || taskIdRef.current!==issuedTask || controller.signal.aborted) {
@@ -5136,23 +5092,35 @@ export default function WpsAgentPanel({
       });
     } catch (error) {
       if (controllerRef.current !== controller) return;
-      const manualPause = error instanceof DOMException && error.name === "AbortError" && pauseRequestedRef.current === controller;
-      if (sentImages.length && !manualPause) { setPendingImages(sentImages); restorePromptUnlessEdited(text); }
+      const manualCancel =
+        error instanceof DOMException &&
+        error.name === "AbortError" &&
+        cancelRequestedRef.current === controller;
+      const manualPause =
+        error instanceof DOMException &&
+        error.name === "AbortError" &&
+        pauseRequestedRef.current === controller;
+      if (sentImages.length && !manualPause && !manualCancel) {
+        setPendingImages(sentImages);
+        restorePromptUnlessEdited(text);
+      }
       if (error instanceof TargetConfirmationRequiredError) {
         endActivity(activity, "awaiting_input");
         restorePromptUnlessEdited(text);
       } else if (error instanceof DOMException && error.name === "AbortError") {
         endActivity(activity, manualPause ? "awaiting_input" : "cancelled");
-        if (manualPause) {
-          // 已提交需求保留在原任务，不重新塞进普通发送入口。
+        if (manualCancel) {
+          setPrompt((current) => current.trim() === text ? "" : current);
+          clearImages();
+          cancelRequestedRef.current = null;
+          rememberStoppedRetry();
+        } else if (manualPause) {
           setPrompt((current) => current.trim() === text ? "" : current);
           clearImages();
           pauseRequestedRef.current = null;
           if (turnIdRefForStream.current) {
             const turnId = turnIdRefForStream.current;
             const cardId = rememberPlanningInterruption(turnId, text, turnSheetIndexes, options.clarificationRound ?? 0);
-            // 自动核对一次，只查询/取回原结果；续跑仍由用户单独确认。
-            // `attachRunning = false`：暂停不接回进度轮询，只留一条真实状态。
             await reconcileInterruptedTurn(turnId, text, turnSheetIndexes, cardId, false);
           } else {
             rememberEarlyPause();
@@ -5537,9 +5505,7 @@ export default function WpsAgentPanel({
        * `review` = 审阅栏**在等你决定**（与组件读同一份判据）：纯状态行（未执行 /
        * 正在执行 / 需要核对）不参与主视图竞争，否则它会把要点的恢复卡挤成 chip。
        */
-      review: !resultReviewState.conflict && resultReviewNeedsDecision(resultReviewState) &&
-        !(reviewMarkerOwner.current?.executionId === resultReviewState.executionId &&
-          reviewMarkerOwner.current?.identity !== workbookIdentityKey),
+      review: !resultReviewState.conflict && !otherReviewBook && resultReviewNeedsDecision(resultReviewState),
       /*
        * 恢复：写入恢复卡 / 多候选 / 读不到 / 规划暂停卡 —— 都用**已经算好的事实**，
        * 不按"有没有某张卡"猜。终态（撤销/放弃/收尾）**一律不进固定区域**：摘要已经
@@ -5666,42 +5632,99 @@ export default function WpsAgentPanel({
    * 主按钮按下去之后**唯一**的分派点（按钮点击与回车都走这里）。
    * 点击和回车各写一套 if 就会重演"同一位置两种行为"，用户只能靠试。
    */
+  const [queuedSupplement, setQueuedSupplement] = useState<QueuedSupplement | null>(null);
+  const queuedSupplementTargetRef = useRef<typeof targetGuard.binding>(null);
+  const manualStopFlagRef = useRef(false);
+
+  const wpsScopeSignature = `${scopeSource}:${scopeMode}`;
+  const wpsTaskRunning = progress !== null || writeProgress !== null;
+  const queuedSupplementTargetSame =
+    scopeSource === "folder"
+      ? true
+      : Boolean(
+          queuedSupplementTargetRef.current &&
+          targetGuard.binding &&
+          checkAuthorizedTarget(queuedSupplementTargetRef.current, targetGuard.binding) === "same"
+        );
+  const queuedSupplementDecision = decideQueuedSupplementDispatch({
+    queued: queuedSupplement,
+    taskRunning: wpsTaskRunning || busy,
+    currentConversationId: chatHistory.activeConversationId,
+    currentScopeSignature: wpsScopeSignature,
+    targetSame: queuedSupplementTargetSame,
+    awaitingReview: resultReviewNeedsDecision(resultReviewState),
+    awaitingClarification: answeringClarification,
+    awaitingRecovery: Boolean(wpsRecoveryComposerMode || taskResumeComposerMode),
+    lastTurnStoppedOrFailed: manualStopFlagRef.current
+  });
+  const queuedSupplementHoldHint =
+    queuedSupplementDecision.action === "hold_for_review" ||
+    queuedSupplementDecision.action === "hold_scope_changed" ||
+    queuedSupplementDecision.action === "hold_blocked"
+      ? queuedSupplementDecision.hint
+      : null;
+
+  const enqueueCurrentSupplement = () => {
+    const clean = prompt.trim();
+    if (!clean) return;
+    queuedSupplementTargetRef.current = targetGuard.binding;
+    manualStopFlagRef.current = false;
+    setQueuedSupplement((prev) =>
+      enqueueSupplement(prev, {
+        text: clean,
+        conversationId: chatHistory.activeConversationId,
+        scopeSignature: wpsScopeSignature
+      })
+    );
+    setPrompt("");
+  };
+
+  const editQueuedSupplement = () => {
+    const pulled = pullSupplementIntoDraft(queuedSupplement, prompt);
+    if (!pulled) return;
+    setQueuedSupplement(null);
+    manualStopFlagRef.current = false;
+    setPrompt(pulled.nextDraft);
+    window.requestAnimationFrame(() => composerInputRef.current?.focus());
+  };
+
+  const withdrawQueuedSupplement = () => {
+    setQueuedSupplement(null);
+  };
+
+  useEffect(() => {
+    if (queuedSupplementDecision.action !== "dispatch") return;
+    const nextText = queuedSupplementDecision.text;
+    setQueuedSupplement(null);
+    manualStopFlagRef.current = false;
+    void runTurn(nextText);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [queuedSupplementDecision.action]);
+
   const invokeComposerPrimary = async (invoke: NonNullable<PrimaryActionInvoke>) => {
     if (taskResumeComposerMode) return; // Recovery owns the input; stale send/Enter cannot create a new task.
     if (invoke === "answer") return submitClarificationAnswer();
-    if (invoke === "pause") return pauseCurrentTurn("composer");
+    if (invoke === "pause") {
+      manualStopFlagRef.current = true;
+      return pauseCurrentTurn("composer");
+    }
+    if (invoke === "supplement") {
+      enqueueCurrentSupplement();
+      return;
+    }
     if (invoke === "resume") {
-      /*
-       * 走到这里的 `resume` 只剩两种含义：从规划检查点继续分析 / 普通续聊。
-       * **写入续跑不在这里**（2026-11-02）：它住在输入框里的恢复操作区，
-       * 由 `RecoveryComposer` 的 `onPrimary` 直接交给 `runWpsRecoveryAction`
-       * （同一个处理器、同样一次点击一次调用）。
-       */
+      manualStopFlagRef.current = false;
       if (planningPause?.view?.canContinue && planningPause.view.action === "continue_checkpoint") {
         return resumePlanningFromPause(planningPause);
       }
       return resumeComposerTask();
     }
     if (invoke === "reconcile") {
-      /*
-       * 只剩规划暂停这一档（`inspectPlanningMessage`，原处理器，自带身份/终态/防重入守卫）。
-       * 写入核对同样搬走了：万一被重新接回这颗按钮，也**不能**落进这里去查规划状态。
-       */
       const paused = planningPauseTarget;
       if (paused) await inspectPlanningMessage(paused);
       return;
     }
-    if ((progress !== null || writeProgress !== null) && prompt.trim() && !answeringClarification) {
-      const controller = controllerRef.current;
-      if (hostStage !== null || !controller || controller.signal.aborted || pendingSupplementRef.current) return;
-      pendingSupplementRef.current = {
-        text: prompt.trim(), base: activePromptRef.current,
-        conversationId: chatHistory.activeConversationId, mode: `${scopeSource}:${scopeMode}`,
-        target: targetGuard.binding, images: [...activeImagesRef.current]
-      };
-      controller.abort();
-      return;
-    }
+    manualStopFlagRef.current = false;
     await submitComposer();
   };
   /** 输入框下方提示的**唯一**来源：只描述回车会发生什么，跟着同一份判据走。 */
@@ -5713,17 +5736,16 @@ export default function WpsAgentPanel({
         : composerPrimary.kind === "pause" && composerPrimary.disabled
           ? (composerPrimary.reason ?? "正在处理，请稍候")
           : composerPrimary.kind === "send-supplement"
-            ? "运行中：Enter 打断并转向 · 右下角 ■ 暂停"
-            : /*
-             * 这里**没有**"要核对请先清空输入框"那条分支了（2026-11-02）：
-             * 写入恢复的入口已经不在右下角，有草稿时输入框整块不被接管，
-             * 待办退成一行入口（`RecoveryPendingEntry`），切换是**点**出来的。
-             */
-            resultReviewState.phase === "reviewing" && !resultReviewState.pending
-              ? "等待审阅结果：可确认变更、放弃变更或打开双视图"
-              : busy
-                ? "正在处理，请稍候"
-                : "Enter 发送 · Shift + Enter 换行 · 可粘贴截图";
+            ? "按 Enter 收作待补充 · 点 ■ 停止当前任务"
+            : queuedSupplement && wpsTaskRunning
+              ? "按 ↑ 键可快速取回编辑上方待补充 · 按 Esc 停止当前任务"
+              : resultReviewState.phase === "reviewing" && !resultReviewState.pending
+                ? reviewMarkOnAnotherBook
+                  ? "请返回原工作簿审阅结果"
+                  : "等待审阅结果：可确认变更、放弃变更或打开双视图"
+                : busy
+                  ? ""
+                  : "Enter 发送 · Shift + Enter 换行 · 可粘贴截图";
   /**
    * 宿主侧**额外**的禁用条件（判据本身不认为它该禁用），每条都带原因。
    *
@@ -5774,6 +5796,132 @@ export default function WpsAgentPanel({
         await runTurn(saved.prompt, { images: saved.images, taskContext: saved.taskContext,
           messageUnderstanding: saved.messageUnderstanding, activityMessageId: saved.activityMessageId, restartingAnalysis: true });
       }, () => controllerRef.current === issued);
+  };
+
+  const retryStoppedTurn = async (message: ChatMessage) => {
+    const promptToRetry = message.retryPrompt?.trim();
+    if (!promptToRetry || busy || preparingImages) return;
+    const savedImages = stoppedRetryImagesRef.current.get(message.id) ?? [];
+    if (savedImages.length > 0 && !selectedModel?.supportsVision) {
+      setImageError("原需求包含图片，请切换到支持视觉输入的模型后重试。");
+      setModelMenuOpen(true);
+      return;
+    }
+    stoppedRetryImagesRef.current.delete(message.id);
+    manualStopFlagRef.current = false;
+    const msgIndex = messages.findIndex((item) => item.id === message.id);
+    const hasLaterUserMessage =
+      msgIndex >= 0 && messages.slice(msgIndex + 1).some((item) => item.role === "user");
+    updateMessages((items) =>
+      items.map((item) => (item.id === message.id ? { ...item, retryPrompt: undefined } : item))
+    );
+    await runTurn(promptToRetry, {
+      images: savedImages,
+      retryingStoppedTurn: !hasLaterUserMessage
+    });
+  };
+
+  const cancelPausedWpsTask = (targetMessage: ChatMessage) => {
+    if (busy || preparingImages) return;
+    pauseRequestGenerationRef.current += 1;
+    setPauseRequestState(null);
+
+    const earlyEntry = prePlanningPause.entries.find(
+      (entry) =>
+        entry.messageId === targetMessage.id &&
+        entry.conversationId === chatHistory.activeConversationId
+    );
+    if (earlyEntry) {
+      if (earlyEntry.data.images.length > 0) {
+        stoppedRetryImagesRef.current.set(targetMessage.id, [...earlyEntry.data.images]);
+      }
+      prePlanningPause.discard(earlyEntry.id);
+      updateMessages((items) =>
+        items.map((item) =>
+          item.id === targetMessage.id
+            ? {
+                ...item,
+                retryPrompt: earlyEntry.data.prompt,
+                activityLog: item.activityLog
+                  ? {
+                      ...item.activityLog,
+                      outcome: "cancelled",
+                      connectionState: undefined,
+                      connectionMessage: undefined,
+                      steps: item.activityLog.steps.map((step) =>
+                        step.status === "completed"
+                          ? step
+                          : { ...step, status: "cancelled", note: "已取消" }
+                      )
+                    }
+                  : item.activityLog
+              }
+            : item
+        )
+      );
+      return;
+    }
+
+    const metadata = targetMessage.planningPause;
+    if (metadata && !metadata.resolved) {
+      const saved = planningContextsRef.current.get(metadata.turnId);
+      const fallbackUserPrompt =
+        [...messages]
+          .slice(0, Math.max(0, messages.findIndex((item) => item.id === targetMessage.id)))
+          .reverse()
+          .find((item) => item.role === "user")
+          ?.text?.trim() ?? "";
+      const origPrompt =
+        saved?.carry?.originalPrompt ||
+        (pauseCarryRef.current?.turnId === metadata.turnId ? pauseCarryRef.current.originalPrompt : "") ||
+        (planningPause?.turnId === metadata.turnId ? planningPause.originalPrompt : "") ||
+        fallbackUserPrompt;
+      void pausePlanningTask(metadata.turnId).catch(() => {});
+      setPlanningPause(null);
+      setPlanningPauseReload(null);
+      const targetActivityMsg = [...messages]
+        .slice(0, messages.findIndex((item) => item.id === targetMessage.id) + 1)
+        .reverse()
+        .find((item) => Boolean(item.activityLog));
+      const retryHolderId = targetActivityMsg?.id ?? targetMessage.id;
+      updateMessages((items) =>
+        items.map((item) => {
+          const isPauseCard = item.id === targetMessage.id && item.planningPause;
+          const isActivityCard = item.id === retryHolderId;
+          if (!isPauseCard && !isActivityCard) return item;
+          return {
+            ...item,
+            ...(isPauseCard
+              ? {
+                  planningPause: {
+                    ...item.planningPause!,
+                    resolved: true,
+                    canContinue: false,
+                    awaitingStatus: false,
+                    terminalReason: "已取消"
+                  }
+                }
+              : {}),
+            ...(isActivityCard && origPrompt ? { retryPrompt: origPrompt } : {}),
+            ...(isActivityCard && item.activityLog
+              ? {
+                  activityLog: {
+                    ...item.activityLog,
+                    outcome: "cancelled",
+                    connectionState: undefined,
+                    connectionMessage: undefined,
+                    steps: item.activityLog.steps.map((step) =>
+                      step.status === "completed"
+                        ? step
+                        : { ...step, status: "cancelled", note: "已取消" }
+                    )
+                  }
+                }
+              : {})
+          };
+        })
+      );
+    }
   };
 
   const continuePlanningMessage = async (message: ChatMessage) => {
@@ -5915,20 +6063,32 @@ export default function WpsAgentPanel({
       expectedFingerprint &&
       evidence.sourceFingerprint !== expectedFingerprint
     ) {
-      // 读到了但与原任务记录的不同：数据变过，不能沿用旧现场。
-      const reason = "来源数据已变化，请按当前数据重新发送需求。";
-      invalidPlanningTurnsRef.current.add(turnId);
-      updateMessages((items) => items.map((item) => item.planningPause?.turnId === turnId
-        ? { ...item, planningPause: { ...item.planningPause, resolved: true,
-            terminalReason: reason, canContinue: false, awaitingStatus: false, detail: reason } }
-        : item));
-      setPlanningPause((current) => current?.turnId === turnId ? null : current);
-      setPlanningPauseReload((current) => current?.turnId === turnId ? null : current);
-
-      append({
-        role: "system",
-        text: "原任务使用的数据已经变化，不能继续旧的规划现场；请按当前数据重新发送需求。"
-      });
+      let stopped = false;
+      try {
+        if (!status.sourceInvalidationKey) throw new Error("Missing checkpoint identity");
+        const receipt = await notifyPlanningSourceInvalidated({
+          turnId, hostId: "wps-et", expectedRevision: status.revision,
+          workbookIdentity: evidence.workbookIdentity, authorizedSheetNames: evidence.authorizedSheetNames,
+          checkpointSourceFingerprint: expectedFingerprint, checkpointKey: status.sourceInvalidationKey,
+          sourceVerification: "verified", sourceFingerprint: evidence.sourceFingerprint ?? null,
+        }, signal);
+        stopped = receipt.invalidated;
+      } catch { /* An unknown receipt does not make the paused task terminal. */ }
+      if (signal.aborted || controllerRef.current?.signal !== signal) return null;
+      if (invalidPlanningTurnsRef.current.has(turnId)) return null;
+      if (stopped) {
+        invalidPlanningTurnsRef.current.add(turnId);
+        updateMessages((items) => items.map((item) => item.planningPause?.turnId === turnId
+          ? { ...item, planningPause: { ...item.planningPause, resolved: true, terminalCode: "SOURCE_CHANGED",
+              terminalReason: SOURCE_CHANGED_TASK_STOPPED, reason: SOURCE_CHANGED_TASK_STOPPED,
+              canContinue: false, awaitingStatus: false, detail: SOURCE_CHANGED_TASK_STOPPED } } : item));
+        setPlanningPause((current) => current?.turnId === turnId ? null : current);
+        setPlanningPauseReload((current) => current?.turnId === turnId ? null : current);
+      } else {
+        setPlanningPauseReload({turnId, checking:false, canRecheck:true,
+          blockedReason:"来源已变化，尚未确认服务端停止状态。请重新核对。"});
+      }
+      append({role:"system",text:stopped ? SOURCE_CHANGED_TASK_STOPPED : "来源已变化，原任务未继续；停止状态尚未确认，可重试核对。"});
       return null;
     }
     /*
@@ -6541,9 +6701,18 @@ export default function WpsAgentPanel({
           return;
         }
         const nativeAuthorization=nativeAuthorizationRef.current;
+        const computedSingleCell = Boolean(
+          anchoredPlan.localResultRef && anchoredPlan.calculatedResultEvidence &&
+          anchoredPlan.calculatedResultEvidence.sources?.length === 1 &&
+          anchoredPlan.actions.length === 1 &&
+          anchoredPlan.actions[0].type === 'writeValues' &&
+          anchoredPlan.actions[0].sheet !== anchoredPlan.calculatedResultEvidence.sources[0].sheetName
+        );
         const prepared = nativeAuthorization && nativeAuthorization.taskId===taskIdRef.current &&
           isTrustedLiteralPlan(anchoredPlan) && anchoredPlan.actions.length>0 && anchoredPlan.actions.every(action=>action.type==='writeValues')
           ? await prepareNativeSessionPlan(nativeAuthorization.context,anchoredPlan)
+          : nativeAuthorization && nativeAuthorization.taskId===taskIdRef.current && computedSingleCell
+          ? await prepareNativeCalculatedPlan(nativeAuthorization.context, anchoredPlan, result.turnId ?? turnIdRefForStream.current ?? "")
           : prepareWpsPlan(application, turnSheetIndexes, anchoredPlan, result.sourceSnapshots, { requireSourceAnchor: !result.computedLocally });
         updateActivity(activity, { id: "preflight-plan", label: "写入计划与授权已校验", phase: "preflight", status: "completed" });
         endActivity(activity, "awaiting_input");
@@ -6937,20 +7106,35 @@ export default function WpsAgentPanel({
           text: "数据范围在继续过程中发生了变化，已暂停本次继续；原表未写入。请重新确认数据范围。"
         });
       } else if (error instanceof DOMException && error.name === "AbortError") {
-        if (pauseRequestedRef.current === controller) {
-          /*
-           * **先把自己的三样资源收干净，再做后台状态核对 —— 而且不等它回来。**
-           *
-           * 顺序反过来就会漏：核对第一件事是把 `controllerRef` 换成自己的
-           * controller，等它返回时"这一轮还归我吗"已经不成立 —— 活动于是永远停在
-           * 运行中（卡一直转、耗时继续涨），桥也没人收（迟到的读表进度还能把按钮
-           * 点亮）。
-           *
-           * 更不能"等核对回来再收"：核对是一次真实的状态读取，它慢、它失败、它
-           * 卡住都只说明**服务端状态未确认**，与"本端是否已经停下"无关。用户按下
-           * 暂停那一刻，本端就该立刻停。所以这里按归属收尾（`settleExecution`），
-           * 后面 `finally` 里那次是同一条判据的**幂等**兜底。
-           */
+        if (cancelRequestedRef.current === controller) {
+          settleExecution({
+            owner: executionOwner,
+            activity,
+            activitySettled,
+            outcome: "cancelled"
+          });
+          activitySettled = true;
+          const carry = pauseCarryRef.current;
+          const text = carry?.originalPrompt ?? pause.originalPrompt;
+          cancelRequestedRef.current = null;
+          setPlanningPause(null);
+          setPlanningPauseReload(null);
+          updateMessages((items) =>
+            items.map((item) => {
+              if (pause.sourceMessageId && item.id === pause.sourceMessageId && item.planningPause) {
+                return {
+                  ...item,
+                  planningPause: { ...item.planningPause, resolved: true, terminalReason: "已取消" },
+                  ...(activity?.id === item.id ? { retryPrompt: text } : {})
+                };
+              }
+              if (activity && item.id === activity.id) {
+                return { ...item, retryPrompt: text };
+              }
+              return item;
+            })
+          );
+        } else if (pauseRequestedRef.current === controller) {
           settleExecution({
             owner: executionOwner,
             activity,
@@ -6961,8 +7145,13 @@ export default function WpsAgentPanel({
           const carry = pauseCarryRef.current;
           const text = carry?.originalPrompt ?? pause.originalPrompt;
           const indexes = carry?.selectedSheetIndexes ?? selectedSheetIndexes;
-          const cardId = rememberPlanningInterruption(pause.turnId, text,
-            carry?.selectedSheetIndexes ?? selectedSheetIndexes, carry?.clarificationRound ?? 0, pause.sourceMessageId);
+          const cardId = rememberPlanningInterruption(
+            pause.turnId,
+            text,
+            carry?.selectedSheetIndexes ?? selectedSheetIndexes,
+            carry?.clarificationRound ?? 0,
+            pause.sourceMessageId
+          );
           pauseRequestedRef.current = null;
           await reconcileInterruptedTurn(pause.turnId, text, indexes, cardId, false);
         } else append({ role: "system", text: "已停止继续；未确认的计划不会修改工作表。" });
@@ -6992,92 +7181,12 @@ export default function WpsAgentPanel({
     }
   };
 
-  const discardStagedPlan = () => {
-    if (!stagedReview || busy) return;
-    /*
-     * 「放弃变更」是**终态**：确认框与写回入口立刻撤下，同一份副本此后不可能再写回。
-     *
-     * 副本清理失败**不恢复审阅状态** —— 它只作为**次要**状态跟在"计划已取消"后面，
-     * 绝不冲淡主结论。
-     */
-    const cleanup = wpsCopyCleanupState("discarded", discardWpsNativeComparison(stagedReview));
-    const outcomeText = wpsReviewOutcomeText(wpsTerminalCard({
-      outcome: "discarded",
-      scope: pendingPlan ? {
-        locations: reviewScopeLocations(pendingPlan.plan.actions),
-        changes: reviewChangeSummary(pendingPlan.plan.actions),
-        totalCells: pendingPlan.totalCells
-      } : null,
-      copy: cleanup.copy,
-      staged: stagedReview,
-      developmentWrite
-    }));
-    setStagedReview(null);
-    markPlanPreview("cancelled");
-    /*
-     * 用户显式放弃：这是**终态**，而且是在任何宿主写入之前。
-     * 置成 `unavailable` 之后，重开面板也不会再把它摆成"可以继续"。
-     */
-    advanceTaskResume(pendingPlanMessageId, {
-      phase: "preview_ready",
-      blocker: "none",
-      resumability: "unavailable",
-      writeState: "not_written"
-    });
-    setPendingPlan(null);
-    setPendingPlanMessageId(null);
-    append({ role: "assistant", text: outcomeText });
-  };
-
-  /**
-   * 写回入口的**实时**事实。
-   *
-   * `confirmPendingPlan` 是渲染期闭包：旧闭包会一直看到它诞生那一刻的
-   * `pendingPlan` / `stagedReview` / `reviewAcknowledged`。放弃之后若有人拿着
-   * 放弃之前那个闭包再调用一次（已排队的点击、快捷键、程序直调），闭包里的
-   * "计划还在"就是**过期事实** —— 拿它当判据会把已经放弃的计划写进原表。
-   *
-   * 所以写回闸门**只读这里的实时值**，闭包变量一个字都不参与判断。
-   * 每次渲染都会刷新，包括放弃（计划与副本被清空）那一次。
-   *
-   * `target` 是这份现场的**身份三元组**（同一次审阅 / 同一计划版本 / 同一原工作簿），
-   * 供异步授权检查回来后复核用：光看"当前有审阅"会把**新副本**的确认状态借给旧请求。
-   */
-  const liveWriteBack = useRef({
-    acknowledged: reviewAcknowledged,
+  // Re-read this target after the asynchronous authorization check.
+  const liveWriteTarget = useRef<WpsWriteTarget | null>(null);
+  liveWriteTarget.current = pendingPlan ? {
     plan: pendingPlan,
-    review: stagedReview,
-    editingPlan: planEditDraft !== null,
-    busy: baseBusy,
-    executionMode,
-    target: null as ReviewWriteBackTarget | null,
-    directTarget: null as DirectExecutionTarget | null
-  });
-  liveWriteBack.current = {
-    acknowledged: reviewAcknowledged,
-    plan: pendingPlan,
-    review: stagedReview,
-    editingPlan: planEditDraft !== null,
-    busy: baseBusy,
-    executionMode,
-    // 计划与副本都在场才谈得上"同一份现场"；任一缺席 ⇒ 身份为 null ⇒ 一律按已变化处理。
-    target: stagedReview && pendingPlan
-      ? {
-          review: stagedReview,
-          plan: pendingPlan,
-          workbookIdentity: String(pendingPlan.authorization.workbookFullName ?? "")
-        }
-      : null,
-    // 直接执行的身份里**没有审阅**（没有副本），但有执行方式：切到副本比对再回来时前提已变。
-    directTarget: pendingPlan
-      ? {
-          review: null,
-          plan: pendingPlan,
-          workbookIdentity: String(pendingPlan.authorization.workbookFullName ?? ""),
-          mode: executionMode
-        }
-      : null
-  };
+    workbookIdentity: String(pendingPlan.authorization.workbookFullName ?? "")
+  } : null;
 
   /**
    * 一次写回正在跑。
@@ -7091,7 +7200,7 @@ export default function WpsAgentPanel({
   /**
    * 本次写入尝试**在进入宿主写入之前**被中止的原因（一个单元格都没写）。
    *
-   * 为什么要有它：`confirmPendingPlan` 的写前中止走的是 `return`（不抛错），而它外面
+   * 为什么要有它：`executePendingPlan` 的写前中止走的是 `return`（不抛错），而它外面
    * 那一层 `catch` 是"写入可能已经发生"的证据分类器。若把中止做成抛错，会被那个
    * `catch` 吞掉并分类成"写入状态未知，需要核对" —— 正是要纠正的过时状态。
    * 所以原因经这个 ref 传给主执行通道（审阅通道的 `execute`），由它决定抛
@@ -7108,119 +7217,17 @@ export default function WpsAgentPanel({
    */
   const wpsReviewExecutionOperationIdRef = useRef<{ key: string | null; operationId: string } | null>(null);
 
-  /**
-   * 异步等待回来之后，这一次写回请求还能不能继续？
-   *
-   * 判两件事，缺一不可：
-   *  1. 现场还在（勾选未撤、计划与副本都在场）；
-   *  2. **还是同一份现场** —— 同一次审阅、同一计划版本、同一原工作簿
-   *     （`reviewWriteBackTargetChanged`）。
-   *
-   * 只判第 1 条是不够的：用户放弃之后又生成了**新副本**并勾了新的确认框时，现场
-   * 同样"在"，但那是**别人的**确认 —— 旧请求借它继续写回，结果是用户核对过的那一份
-   * 从来没被写，没核对过的那一份反而被写进原表。
-   *
-   * 导出是为了让这条判据能被**直接**判定：面板里"旧请求在途期间换副本"这条复合路径
-   * 目前被 `busy` 闸门整个挡在界面之外（`busy` 含 `targetGuard.checking`：写回等待期间
-   * 放弃 / 生成副本 / 发新任务的入口全是禁用的，`runTurn` 自己也挡 `busy`），端到端
-   * 造不出来。所以这段防护是**纵深防御**：等哪天 `busy` 不再覆盖这个窗口（或出现
-   * 已排队的点击 / 快捷键 / 程序直调），判据已经在位并被单独判定。
-   */
-  /**
- * 一次 WPS 写入。
- *
- * `direct = true` 表示「直接执行到原表」：**只**跳过副本比对这一步 ——
- * 不做 `verifyWpsNativeComparison`、不做与副本的最终对照、不关任何副本。
- * 授权闸、执行前计划复核、授权范围复核、恢复标记、服务端账本首写前登记、
- * 动作回读、撤销入口、失败证据分级**全部共用同一段代码**，这是"直接执行没跳过
- * 任何守卫"唯一可靠的证据形式：守卫只有一份实现，副本路径也没有多跑一步。
- *
- * 参数化而不是复制一份函数，就是为这个：复制出来的"直接执行版"迟早会少一两道闸，
- * 而且没人能一眼看出少在哪。
- */
-const confirmPendingPlan = async (direct = false, afterExecutionReview = false, onReviewRegistration?: (registered: boolean) => void): Promise<WpsUndoRecord | undefined> => {
-    /*
-     * 写回入口的**唯一闸门**（见 `wpsWriteBackBlockReason`）。
-     *
-     * 本地判据先跑、授权检查后跑：
-     *  - 「没勾选就是没核对」——确认框是真闸，不是装饰；按钮已禁用，这里再挡一次，
-     *    旧闭包、快捷键、测试直调都绕不过去。
-     *  - 「放弃 / 写回已成功」是终态：计划与副本都不在场，写回入口整体失效 ——
-     *    这条路径连授权确认都不该发起。
-     */
-    /*
-     * **"忙"的口径按调用方区分。**
-     *
-     * 结果审阅通道（`afterExecutionReview`）本身就是"pending"的制造者：它置
-     * `resultReviewState.pending = true` 之后才发起这次执行。若这里把那个 pending
-     * 也算成"忙"，闸门就会拦下自己发起的写入 —— 而它拦不拦得住取决于这之间有没有
-     * 恰好发生一次重渲染，于是表现为**时灵时不灵**：同一份代码，有的用例能写、
-     * 有的用例报"执行未完成"。真实用户那边就是"有时执行不了、重试一次又好了"。
-     * 所以这条通道只认自己的在途锁 `writeBackInFlight`；界面忙态由调用方（结果是
-     * 否已有审阅在跑）在**发起点**判定，不在这里和它互相否决。
-     */
-    const gateBusy = afterExecutionReview
-      ? writeBackInFlight.current
-      : (liveWriteBack.current.busy || writeBackInFlight.current);
-    const block = direct
-      ? wpsDirectWriteBackBlockReason({
-        hasPlan: liveWriteBack.current.plan !== null,
-        editingPlan: liveWriteBack.current.editingPlan,
-        busy: gateBusy
-      })
-      : wpsWriteBackBlockReason({
-        acknowledged: liveWriteBack.current.acknowledged,
-        hasPlan: liveWriteBack.current.plan !== null,
-        hasReview: liveWriteBack.current.review !== null,
-        editingPlan: liveWriteBack.current.editingPlan,
-        busy: gateBusy
-      });
-    if (block === "not_acknowledged") {
-      append({ role: "system", text: "请先勾选确认已核对副本，再写回原表；原表尚未写入。" });
-      return;
-    }
-    if (block) return;
-    /*
-     * **发起点**的现场身份：这一次请求只认这一份审阅 / 这个计划版本 / 这一本原工作簿。
-     * 必须在 `await` **之前**取，`await` 之后再取就等于"跟着新副本走"了。
-     */
-    // 发起点的现场身份：**按本次走的那条路径**取，不能两条都取再挑一条用 ——
-    // 直接执行没有副本，取副本身份会得到 null，回来后一律判"已变化"，直接执行永远发不出去。
-    const issuedTarget = direct
-      ? liveWriteBack.current.directTarget
-      : liveWriteBack.current.target;
+  const executePendingPlan = async (onReviewRegistration: (registered: boolean) => void): Promise<WpsUndoRecord | undefined> => {
+    const issuedTarget = liveWriteTarget.current;
+    // The outer review controller already marks its own operation pending.
+    // Only the write lock blocks duplicate dispatches here.
+    if (!issuedTarget || writeBackInFlight.current) return;
     if (!(await targetGuard.check())) return;
-    /*
-     * 授权检查是异步的：等它回来时用户可能已经点了「放弃变更」，甚至放弃之后又生成了
-     * 一份**新副本**并勾了新的确认框。
-     *
-     * 所以这里做两件事，缺一不可：
-     *  1. 再判一次实时事实（放弃之后计划与副本都不在场）；
-     *  2. **核对身份三元组**：仍是同一次审阅、同一计划版本、同一原工作簿。
-     *     只判"当前有审阅"是不够的 —— 新副本的确认状态会被旧请求借走：用户核对过的
-     *     那一份从来没被写，没核对过的那一份反而被写进了原表。
-     */
-    const now = liveWriteBack.current;
-    if (!now.plan) return;
-    // 副本路径：勾选未撤、计划与副本都在场（顺带把类型收窄）。
-    // 直接执行：没有副本，只需计划在场 —— 但**执行方式必须仍是 direct**。
-    if (direct) {
-      // ② 直接执行的身份：同一计划版本、同一原工作簿、**同一种执行方式**。
-      //    方式进身份是因为在途期间切到副本比对再回来时，前提已经变了。
-      if (!afterExecutionReview && now.executionMode !== "direct") return;
-      if (!wpsDirectWriteBackStillCurrent(issuedTarget as DirectExecutionTarget | null,
-        { target: now.directTarget })) return;
-    } else {
-      if (!now.acknowledged || !now.review) return;
-      // ② 副本路径的身份三元组：同一次审阅、同一计划版本、同一原工作簿。
-      if (!wpsWriteBackStillCurrent(issuedTarget, now)) return;
-    }
+    if (!wpsDirectWriteBackStillCurrent(issuedTarget, liveWriteTarget.current)) return;
     if (writeBackInFlight.current) return;
     writeBackInFlight.current = true;
-    const plan = now.plan;
+    const plan = issuedTarget.plan;
     const writeTaskId = taskIdRef.current;
-    // 直接执行没有副本会话：`review` 为 null，后续所有副本专属步骤都据此跳过。
-    const review = direct ? null : now.review!;
     const activity = beginActivity({
       id: "preflight",
       label: "复核计划与授权范围",
@@ -7307,13 +7314,11 @@ const confirmPendingPlan = async (direct = false, afterExecutionReview = false, 
        * 用户此刻重开窗格会读到还没改过来的 `unknown` —— 那正是这一步留下的假象。
        */
       persistTaskResumeNow(pendingPlanMessageId, WPS_NOT_EXECUTED_PATCH);
-      markPlanPreview("cancelled");
+      markPlanPreview("not_written");
       setPendingPlan(null);
       setPendingPlanMessageId(null);
     };
     try {
-      // 副本未被改动这一项只属于副本路径；直接执行没有副本可核对。
-      if (review) verifyWpsNativeComparison(getWpsApplication(), review);
       const currentSheetIndexes = [...(resolveSelectedSheetIndexes?.() ?? selectedSheetIndexes)].sort((a, b) => a - b);
       const previewSheetIndexes = plan.authorization.sheets.map((sheet) => sheet.index).sort((a, b) => a - b);
       if (JSON.stringify(currentSheetIndexes) !== JSON.stringify(previewSheetIndexes)) {
@@ -7509,26 +7514,11 @@ const confirmPendingPlan = async (direct = false, afterExecutionReview = false, 
           persistMaterial: persistWpsRecoveryPackage
         },
         (entry) => { hostWriteAudits.push(entry); });
-      let comparison: "matched" | "different" | "unavailable" = "unavailable";
-      let comparisonFailed = false;
-      if (review) {
-        try {
-          comparison = compareCommittedWpsResultToCopy(review);
-        } catch {
-          comparisonFailed = true;
-        }
-      }
       updateActivity(activity, {
         id: "verified-result",
-        label: !review
-          ? "写入与回读核对完成"
-          : comparison === "matched" ? "写入与回读核对完成" : "写入完成，计算结果仍需核对",
+        label: "写入与回读核对完成",
         phase: "verifying",
-        note: !review
-          ? "本次直接执行未生成副本，因此没有与副本比对；动作回读与恢复点已核对。"
-          : comparison === "matched"
-            ? "目标与审阅副本的公式和值均匹配；恢复点仅保证当前加载项会话内可用。"
-            : "动作回读已完成，但无法证明原表计算值与审阅副本一致；请检查并按需撤销。",
+        note: "动作回读与恢复点已核对。",
         facts: [
           { label: "操作", value: `${record.actions.length} 步` },
           { label: "已核对", value: `${plan.totalCells} 个单元格` },
@@ -7545,7 +7535,7 @@ const confirmPendingPlan = async (direct = false, afterExecutionReview = false, 
           wpsLedgerState = await finishWpsExecution(operationId, {
             expectedRevision: wpsLedgerState.revision,
             ownerToken: wpsLedgerState.ownerToken,
-            result: { actionCount: record.actions.length, cellCount: plan.totalCells }
+            result: { actionCount: record.actions.length, cellCount: plan.totalCells, verified: record.state === "verified" }
           });
           clearPendingWpsExecution(operationId);
         } catch (error) {
@@ -7553,36 +7543,12 @@ const confirmPendingPlan = async (direct = false, afterExecutionReview = false, 
         }
         flushHostWriteAudits();
       }
-      if (!review) {
-        // 直接执行：如实说"没有副本可比"，而不是让"与副本不同"这类话缺席 ——
-        // 缺席会被读成"核对过了"。
-        append({ role: "system", text: "原表已按计划写入并完成动作回读；本次直接执行未生成副本，未与副本比对。" });
-      } else if (comparisonFailed) {
-        append({ role: "system", text: "原表已按计划写入，但无法完成与审阅副本的最终逐格对照；请检查原表。" });
-      } else if (comparison === "different") {
-        append({ role: "system", text: "原表已按计划写入并通过动作回读，但计算结果与右侧副本不同。请检查原表；如不符合预期，可使用本次恢复点撤销。" });
-      } else if (comparison === "unavailable") {
-        append({ role: "system", text: "原表已按计划写入，但宿主未提供完整显示值，无法证明计算结果与审阅副本完全相同。" });
-      }
-      /*
-       * 业务结论已由上面的执行结果卡说了；这里**只**陈述副本状态，独立成一条。
-       * 副本关不掉绝不能把上面那条"原表已按计划写入"改写掉 —— 两者是两件事。
-       */
-      if (review) {
-        append({ role: "assistant", text: wpsCopyStatusLine(wpsCopyCleanupState("verified", discardWpsNativeComparison(review))) });
-      }
-      /*
-       * 写入与回读都完成了：这条任务到此**结束**，不再是"可以继续的任务"。
-       * 置成 `unavailable` 而不是删记录 —— 保留"这件事做过、结果已确认"的事实，
-       * 同时让它不再出现在中断卡里（已完成的任务不该再被兜售"继续"按钮）。
-       */
       advanceTaskResume(pendingPlanMessageId, {
         phase: "executing",
         blocker: "none",
         resumability: "unavailable",
         writeState: "confirmed_result"
       });
-      setStagedReview(null);
       /*
        * 执行完成之后**保留这份计划的摘要**。
        *
@@ -7595,30 +7561,8 @@ const confirmPendingPlan = async (direct = false, afterExecutionReview = false, 
       markPlanPreview("executed");
       setPendingPlan(null);
       setPendingPlanMessageId(null);
-      /*
-       * 「完全通过」的判据按**执行方式**取，两条都要求动作回读一致：
-       *  - 副本路径：还要与副本计算值一致（多一道比对才敢说得更满）；
-       *  - 直接执行：没有副本可比，只以动作回读为准 —— 少了那一层就说"未获证实"，
-       *    会让用户以为直接执行跳过了验证，而它并没有。
-       * 两种情况下失败 / 部分完成 / 回读未过都记成 `unverified`。
-       */
-      const outcome: WpsExecutionOutcome =
-        !comparisonFailed && (review ? comparison === "matched" : true) ? "readback_passed" : "unverified";
-      // 只有「完全通过」（回读一致且与副本计算值一致）才具备保存为工具的资格：
-      // 把已实际验证的计划版本连同其执行身份一并记下，供结果卡里的「保存为工具」使用。
-      // 失败 / 部分完成 / 未验证的写入绝不写入这里，也就拿不到保存入口。
-      if (outcome === "readback_passed" && !afterExecutionReview) {
-        verifiedPlanForSaveRef.current = {
-          plan: plan.originalPlan ?? plan.plan,
-          sourceSheetNames: plan.authorization.sheets.map((sheet) => sheet.name),
-          executionId: record.executionId
-        };
-      }
-      append({
-        role: "assistant",
-        text: outcome === "readback_passed"
-          ? `已执行「${plan.plan.title}」，并完成目标区域回读核对。`
-          : `已执行「${plan.plan.title}」，但最终计算值未获证实；请检查原表，必要时使用恢复点撤销。`,
+      updateMessages((current) => current.map((item) => item.id === activity.id ? {
+        ...item,
         verification: {
           executionId: record.executionId,
           actionCount: plan.actions.length,
@@ -7626,15 +7570,16 @@ const confirmPendingPlan = async (direct = false, afterExecutionReview = false, 
           // `status` 只表达"这张卡记录的是哪次已执行写入 / 后来被撤销了"，
           // 写入本身好不好由 `outcome` 说，别拿它冒充"验证通过"。
           status: "recorded",
-          outcome,
+          actionTitle: redactCredentials(formatReadablePlanTitle(plan.plan).title),
+          outcome: "readback_passed",
           targets: plan.actions.map((action) => ({
             type: action.type,
             sheetName: redactCredentials(action.sheetName),
             range: action.range
           }))
         }
-      });
-      onReviewRegistration?.(wpsLedgerState !== null);
+      } : item));
+      onReviewRegistration(wpsLedgerState !== null);
       return record;
     } catch (error) {
       // CAP-03：写失败时把服务端账本挂起（有在途动作则 needs_reconciliation）。
@@ -7793,6 +7738,7 @@ const confirmPendingPlan = async (direct = false, afterExecutionReview = false, 
                 actionCount: plan.actions.length,
                 cellCount: plan.totalCells,
                 status: "recorded" as const,
+                actionTitle: redactCredentials(formatReadablePlanTitle(plan.plan).title),
                 outcome: "partial" as WpsExecutionOutcome,
                 targets: plan.actions.map((action) => ({
                   type: action.type,
@@ -7803,7 +7749,7 @@ const confirmPendingPlan = async (direct = false, afterExecutionReview = false, 
             }
           : {})
       });
-      if (afterExecutionReview && zeroWriteProven)
+      if (zeroWriteProven)
         throw new ReviewNotStartedError(error instanceof Error ? error.message : "写前恢复准备失败；原表未被修改。");
     } finally {
       settleRecoveryProbe((import.meta.env.DEV || import.meta.env.VITE_ENABLE_RECOVERY_PROBE === "true"), operationId);
@@ -7812,42 +7758,6 @@ const confirmPendingPlan = async (direct = false, afterExecutionReview = false, 
       setWriteProgress(null);
     }
     return completedRecord ?? undefined;
-  };
-
-  const applyEditedPlan = async () => {
-    if (!pendingPlan || planEditDraft === null || busy) return;
-    if (!(await targetGuard.check())) return;
-    setWriteProgress("正在重新校验修改后的计划…");
-    try {
-      const parsed: unknown = JSON.parse(planEditDraft);
-      assertEditablePlan(parsed);
-      const application = getWpsApplication();
-      const currentSheetIndexes = [...(resolveSelectedSheetIndexes?.() ?? selectedSheetIndexes)];
-      const metadata = listWpsWorksheets(application);
-      const selectedNames = metadata.sheets
-        .filter((sheet) => currentSheetIndexes.includes(sheet.index))
-        .map((sheet) => sheet.name);
-      // Locally computed mapping values must never be sent to plan validation.
-      const validated = pendingPlan.sourceSnapshots.length
-        ? parsed
-        : await validatePlan(parsed, selectedNames, metadata.sheets.map((sheet) => sheet.name));
-      const updated = prepareWpsPlan(application, currentSheetIndexes, validated, pendingPlan.sourceSnapshots, { requireSourceAnchor: pendingPlan.sourceAnchorRequired });
-      setPendingPlan(updated);
-      if (pendingPlanMessageId) {
-        updateMessages((current) => current.map((message) =>
-          message.id === pendingPlanMessageId && message.planPreview
-            ? { ...message, planPreview: { ...message.planPreview, title: updated.plan.title, revised: true } }
-            : message
-        ));
-      }
-      setPlanEditDraft(null);
-      setPlanEditError(null);
-    } catch (error) {
-      setPlanEditError(error instanceof Error ? error.message : "计划编辑内容无效。");
-    } finally {
-      setHostStage(null);
-      setWriteProgress(null);
-    }
   };
 
   /**
@@ -7953,7 +7863,14 @@ const confirmPendingPlan = async (direct = false, afterExecutionReview = false, 
       // 结果卡回标「已撤销并恢复」—— 这是撤销成功的唯一权威展示位。
       updateMessages((current) => current.map((message) =>
         message.verification?.executionId === record.executionId
-          ? { ...message, verification: { ...message.verification, status: "undone" } }
+          ? {
+              ...message,
+              verification: {
+                ...message.verification,
+                status: "undone",
+                abandoned: origin === "discard"
+              }
+            }
           : message
       ));
       /*
@@ -8061,10 +7978,27 @@ const confirmPendingPlan = async (direct = false, afterExecutionReview = false, 
   const resultFacts = useRef({ pendingPlan, pendingPlanMessageId, authorizationRevision });
   resultFacts.current = { pendingPlan, pendingPlanMessageId, authorizationRevision };
   useEffect(() => {
-    if (scopeSource!=='workbook' || !workbookIdentityKey || baseBusy || pendingPlan || resultReview.getSnapshot().phase==='reviewing') return;
+    const id=resultReviewState.executionId;
+    if(scopeSource!=='workbook' || !id || resultReviewState.phase!=='reviewing' || resultReviewState.pending) return;
+    const prepared=nativeRecordPrepared(id);
+    try {
+      if(!prepared || String(wpsReadWorkbook(getWpsApplication())?.FullName ?? '')!==prepared.authorization.workbookFullName) return;
+    } catch {return;} // Closed/replaced host wrappers cannot acknowledge receipt.
+    // This effect follows the rendered, usable original review, not send_json.
+    // Failure keeps the original recovery grant; it never retries a write.
+    void acknowledgeNativeReviewReceipt(id).catch(()=>undefined);
+  }, [scopeSource,workbookIdentityKey,resultReviewState.executionId,resultReviewState.phase,resultReviewState.pending]);
+  useEffect(() => {
+    const snapshot = resultReview.getSnapshot();
+    if (scopeSource!=='workbook' || !workbookIdentityKey || baseBusy || pendingPlan || snapshot.pending || snapshot.phase==='reviewing') return;
     let active=true;
-    void recoverNativeReview(getWpsApplication(),()=>active && !resultFacts.current.pendingPlan).then(recovered=>{
-      if(!active || !recovered || resultFacts.current.pendingPlan) return;
+    const isCurrent = () => {
+      const liveSnapshot = resultReview.getSnapshot();
+      return active && !resultFacts.current.pendingPlan && !liveSnapshot.pending && liveSnapshot.phase!=='reviewing' &&
+        currentWpsWorkbookIdentity(getWpsApplication()) === workbookIdentityKey;
+    };
+    void recoverNativeReview(getWpsApplication(),isCurrent).then(recovered=>{
+      if(!recovered || !isCurrent()) return;
       setPendingPlan(recovered.prepared);
       setPendingPlanMessageId(recovered.messageId);
     }).catch(()=>undefined);
@@ -8077,12 +8011,13 @@ const confirmPendingPlan = async (direct = false, afterExecutionReview = false, 
    * 为什么不再有"写入前确认"这一步：用户已明确授权"先执行、后审阅、可选双视图"。
    * 执行仍受全部守卫约束（授权边界、计划校验、执行前复核、恢复点、回读），
    * 变化只在**确认时机**——确认的对象从"这份计划"变成"主表中的实际结果"。
-   * 因此 `confirmPendingPlan(true, true)` 的第二参数为真：不在执行期改写保存工具资格，
+   * 因此执行期不改写保存工具资格，
    * 那件事由 `accepted()` 在用户确认之后做。
    */
   useEffect(() => {
     if (!pendingPlan || !pendingPlanMessageId || baseBusy || resultReviewState.pending || resultReviewState.phase === 'reviewing') return;
     const prepared = pendingPlan, key = pendingPlanMessageId, revision = authorizationRevision;
+    const reviewIdentity = wpsWorkbookIdentity(prepared.authorization.workbookFullName);
     const planKey = JSON.stringify(prepared.plan);
     // 本次审阅标记的**完整随机公式**：mark 阶段生成、showBefore 建副本时用来按完整公式
     // 清掉被 Copy() 带进副本的本次规则（不用前缀匹配，避免误删另一轮审阅的标记）。
@@ -8124,6 +8059,9 @@ const confirmPendingPlan = async (direct = false, afterExecutionReview = false, 
       execute: async before => {
         if (nativeSessionContext(prepared)) {
           const record=await commitNativePlan(prepared,key);
+          // A verified receipt belongs to its original book even when marking is skipped after a switch.
+          if (reviewIdentity) reviewMarkerOwner.current = { identity: reviewIdentity, executionId: record.executionId };
+          recordNativePlanPreview(key, record.executionId);
           setUndoRecord(record);
           setPendingPlan(null);
           append({role:'assistant',text:'已在当前原生会话执行一次并回读；放弃仅在本会话有效。',verification:{
@@ -8132,12 +8070,12 @@ const confirmPendingPlan = async (direct = false, afterExecutionReview = false, 
           return {record,executionId:record.executionId,persistence:'session',verified:true,undoable:true};
         }
         let persistence: 'session' | 'ledger' = 'ledger';
-        const record = await confirmPendingPlan(true, true, registered => { persistence = registered ? 'ledger' : 'session'; });
+        const record = await executePendingPlan(registered => { persistence = registered ? 'ledger' : 'session'; });
         if (!record) {
           /*
            * **写前中止 = 未执行**（`not_started`），不是"需要核对"。
            *
-           * 与 `confirmPendingPlan` 里那条 `noActionStarted` 的差别是证据来源：那里靠
+           * 与 `executePendingPlan` 里那条 `noActionStarted` 的差别是证据来源：那里靠
            * 账本现场（动作序号仍是 0、没有在途动作、写入权已失效）证明"一个动作都没
            * 开始"；这里更早 —— 连登记都没成功，账本里根本没有这次执行
            * （`wpsLedgerState` 为 null），没有任何现场可读。结论相同，但**不能合并**：
@@ -8149,13 +8087,12 @@ const confirmPendingPlan = async (direct = false, afterExecutionReview = false, 
             ? new ReviewNotStartedError(zeroWriteReason)
             : new Error('执行未完成，请检查执行记录与恢复入口；不会自动重试。');
         }
-        if (!await saveReviewBefore('wps', currentWpsWorkbookIdentity(getWpsApplication()) ?? '', record.executionId, prepared.authorization.sheets.map(sheet => sheet.name), before))
+        if (reviewIdentity) reviewMarkerOwner.current = { identity: reviewIdentity, executionId: record.executionId };
+        if (!await saveReviewBefore('wps', reviewIdentity ?? '', record.executionId, prepared.authorization.sheets.map(sheet => sheet.name), before))
           append({ role: 'system', text: '执行前快照保留在当前窗格；本机持久存储不可用，刷新后可能无法重新打开完整比对。' });
         return { record, executionId: record.executionId, persistence, verified: true, undoable: true };
       },
       mark: receipt => {
-        const identity = wpsWorkbookIdentity(prepared.authorization.workbookFullName);
-        if (identity) reviewMarkerOwner.current = { identity, executionId: receipt.executionId };
         if (nativeSessionContext(prepared)) return markNativePlan(prepared);
         // 公式在**第一次 Add 之前**就交给这里：标记建到一半失败时双视图仍能按它
         // 精确清掉本次残留（`markWpsResult` 会先回调公式、再抛错）。
@@ -9441,11 +9378,6 @@ const confirmPendingPlan = async (direct = false, afterExecutionReview = false, 
       ? `${pendingPlan.actions[0].sheetName}!${pendingPlan.actions[0].range}`
       : pendingPlan.actions.map((action) => `${action.sheetName}!${action.range}`).join("、")
     : "";
-  const stagedWriteKind = stagedReview
-    ? stagedReview.plan.actions.every((action) => action.type === "writeFormulas")
-      ? "formula"
-      : "fixed"
-    : null;
   /**
    * 首屏「位置 / 修改前 / 修改后」预览。
    *
@@ -9455,29 +9387,6 @@ const confirmPendingPlan = async (direct = false, afterExecutionReview = false, 
   const planChangePreview = pendingPlan
     ? buildPlanChangePreview(pendingPlan)
     : { actions: [], totalCells: 0 };
-
-  /**
-   * 审阅卡视图。**只在副本已生成后**才有 —— 没生成副本时展示的是"写入前确认"，
-   * 那不是审阅卡，不能套用审阅中的标题与确认框。
-   *
-   * `reviewPaneNeedsResize` 是真实回读结论：为假时首屏一句调宽提示都不出现。
-   */
-  const reviewCard: ReviewCardView | null = pendingPlan && stagedReview
-    ? wpsReviewCard({
-      outcome: "reviewing",
-      scope: {
-        locations: reviewScopeLocations(pendingPlan.plan.actions),
-        changes: reviewChangeSummary(pendingPlan.plan.actions),
-        // 已备好的计划里 `totalCells` 是权威计数；测试另有一条守卫断言它与
-        // 按范围重算的面积一致，防止两个口径悄悄漂移。
-        totalCells: pendingPlan.totalCells
-      },
-      compatNotice: reviewCardCompatNotice("WPS"),
-      paneNeedsResize: reviewPaneNeedsResize,
-      copy: null,
-      diagnostics: wpsReviewDiagnostics(stagedReview, reviewPaneNeedsResize, developmentWrite)
-    })
-    : null;
 
   /** 「修改前 → 修改后」预览体。审阅中会被折叠，所以单独抽出来复用。 */
   const planChangePreviewBodyFor = (preview: ReturnType<typeof buildPlanChangePreview>) => (
@@ -9525,12 +9434,14 @@ const confirmPendingPlan = async (direct = false, afterExecutionReview = false, 
     </>
   );
 
-  const planCard = pendingPlan && (
+  const planCard = pendingPlan && (() => {
+    const readablePendingPlan = formatReadablePlanTitle(pendingPlan.plan);
+    return (
     <section className="wps-plan-card" aria-label="WPS 写入计划预览">
       {/* 执行已由结果审阅通道自动完成：这张卡是**本次执行的记录**，不是确认入口。 */}
       <span className="clarification-eyebrow">本次执行计划</span>
-      <strong>{pendingPlan.plan.title}</strong>
-      <p>{pendingPlan.plan.summary}</p>
+      <strong>{readablePendingPlan.title}</strong>
+      {readablePendingPlan.summary && <p>{readablePendingPlan.summary}</p>}
       {planRevised && (
         <p className="wps-plan-revised">已按你的修改更新；写入前请重新核对下面的目标与内容。</p>
       )}
@@ -9549,30 +9460,9 @@ const confirmPendingPlan = async (direct = false, afterExecutionReview = false, 
       <div className="wps-plan-meta">
         <span>{SESSION_RECOVERY_LABEL}</span>
       </div>
-      {/*
-        决策必需的事实：**到底改了什么**。
-        未生成副本时留在首屏 —— 用户要在按下「生成右侧副本并排审阅」之前做决定。
-        **审阅中**则收进折叠：那时首屏留给审阅卡（标题/说明/范围/确认框/按钮），
-        否则"改了什么"会把真正的决策项挤下去。
-        数据全部来自已在内存里的计划与授权读取快照 —— 这里**不做**额外宿主读取。
-      */}
-      {stagedReview ? (
-        <details className="wps-plan-disclosure">
-          <summary>查看本次计划的改动（修改前 → 修改后）</summary>
-          <div className="wps-plan-change-preview" aria-label="本次修改的修改前与修改后">
-            {planChangePreviewBodyFor(planChangePreview)}
-          </div>
-        </details>
-      ) : (
-        <div className="wps-plan-change-preview" aria-label="本次修改的修改前与修改后">
-          {planChangePreviewBodyFor(planChangePreview)}
-        </div>
-      )}
-      {/*
-        审阅中：**首屏只留主卡**。
-        标题 / 说明 / 范围 / 兼容模式必要说明 / 可收起提示 / 确认框 / 按钮 ——
-        其余（重启提示、副本标识、关闭诊断、磁盘清理）全部下沉到「诊断详情」。
-      */}
+      <div className="wps-plan-change-preview" aria-label="本次修改的修改前与修改后">
+        {planChangePreviewBodyFor(planChangePreview)}
+      </div>
       {/*
         结果状态由固定操作条（`ResultReviewBar`）承担：它常驻在滚动区之外，
         所以"确认变更"这个入口不会随对话滚走。这里不再重复一遍状态，
@@ -9654,36 +9544,6 @@ const confirmPendingPlan = async (direct = false, afterExecutionReview = false, 
           ))}
         </div>
       </details>
-      {stagedReview && (
-        <details className="wps-plan-disclosure">
-          <summary>查看副本回读结果（已试算）</summary>
-          <p className="wps-plan-disclosure-note">
-            以下是<strong>副本</strong>试算后的真实回读值 —— 与上面的"预计"是两回事，原表尚未写入。
-            {stagedWriteKind === "formula" ? "本次副本已试算公式并回读计算值。" : "本次副本已写入固定值并回读。"}
-            副本共标记 {stagedReview.changedCells.length} 处差异；此处是副本回读结果，不是预计值。
-          </p>
-          <div className="wps-plan-preview">
-            {stagedReview.copyAfter.map((after, index) => (
-              <div key={`readback:${index}`}>
-                <strong>回读值 · {stagedReview.plan.actions[index]?.sheetName}!{stagedReview.plan.actions[index]?.range}</strong>
-                <div className="wps-plan-values">
-                  <table><tbody>
-                    {after.values.map((row, rowIndex) => (
-                      <tr key={rowIndex}>
-                        <th scope="row">{rowIndex + 1}</th>
-                        {row.map((value, columnIndex) => (
-                          <td key={columnIndex}>{value === null ? "空单元格" : value === "" ? "空字符串" : String(value)}</td>
-                        ))}
-                      </tr>
-                    ))}
-                  </tbody></table>
-                  {!after.valuesCaptured && <small>宿主本次未交出显示值。</small>}
-                </div>
-              </div>
-            ))}
-          </div>
-        </details>
-      )}
       {pendingPlan.plan.warnings.length > 0 && (
         <div className="wps-plan-notes warning">
           <strong>{PLAN_NOTE_SECTIONS.warnings}</strong>
@@ -9692,55 +9552,9 @@ const confirmPendingPlan = async (direct = false, afterExecutionReview = false, 
           </ul>
         </div>
       )}
-      {planEditDraft !== null && (
-        <div className="wps-plan-editor">
-          <ControlledScriptEditor getAuthorizedSheets={scriptAuthorizedSheets}
-            draft={planEditDraft} onApply={value => { setPlanEditDraft(value); setPlanEditError(null); }} disabled={busy} />
-          <label htmlFor="wps-plan-edit-json">编辑写入计划 JSON</label>
-          <textarea
-            id="wps-plan-edit-json"
-            aria-label="编辑写入计划 JSON"
-            rows={12}
-            value={planEditDraft}
-            disabled={busy}
-            onChange={(event) => { setPlanEditDraft(event.target.value); setPlanEditError(null); }}
-          />
-          {planEditError && <p role="alert">{planEditError}</p>}
-        </div>
-      )}
-      {/*
-        兼容模式说明：格式恢复与"为什么加载项读不回副本"的技术解释。
-        默认收起 —— 它是"为什么"，不是"要不要按确认"。
-      */}
-      {reviewCard && reviewCard.compatDetail.length > 0 && (
-        <details className="wps-plan-disclosure">
-          <summary>{REVIEW_CARD_COMPAT_DETAIL_TITLE}</summary>
-          <ul className="wps-plan-diagnostics-list">
-            {reviewCard.compatDetail.map((entry) => <li key={entry}>{entry}</li>)}
-          </ul>
-        </details>
-      )}
-      {/*
-        诊断详情：重启/开发环境提示、排列指引、副本标识、关闭诊断、磁盘清理。
-        **只在**这里出现 —— 首屏不摆排查材料。
-      */}
-      {reviewCard && reviewCardHasDiagnostics(reviewCard.diagnostics) && (
-        <details className="wps-plan-disclosure">
-          <summary>{REVIEW_CARD_DIAGNOSTICS_TITLE}</summary>
-          {(["restart", "arrangement", "identity", "close", "cleanup"] as const).map((group) =>
-            reviewCard.diagnostics[group].length > 0 && (
-              <ul key={group} className={`wps-plan-diagnostics-list ${group}`}>
-                {reviewCard.diagnostics[group].map((entry) => <li key={entry}>{entry}</li>)}
-              </ul>
-            ))}
-        </details>
-      )}
-      {/*
-        操作区**只放按钮**：长说明留在上面的 `.wps-native-review-status`。
-        宽窗格水平排列、窄窗格整行纵排（见 styles.css），按钮文案不逐字断行。
-      */}
     </section>
-  );
+    );
+  })();
 
   /**
    * 已执行计划的摘要卡。
@@ -9749,55 +9563,82 @@ const confirmPendingPlan = async (direct = false, afterExecutionReview = false, 
    * 行高列宽影响整行），只是没有任何按钮：执行已经发生，确认入口属于结果操作条。
    * 没有它，用户事后只能看到"已执行"，看不到"按什么口径改的"。
    */
-  const executedPlanCard = executedPlan && (() => {
-    const planned = executedPlan.plan;
-    const preview = buildPlanChangePreview(planned);
-    const targets = planned.actions.length === 1
-      ? `${planned.actions[0].sheetName}!${planned.actions[0].range}`
-      : planned.actions.map(action => `${action.sheetName}!${action.range}`).join("、");
-    return (
-      <section className="wps-plan-card" aria-label="本次执行的计划摘要">
-        <span className="clarification-eyebrow">本次执行计划</span>
-        <strong>{planned.plan.title}</strong>
-        <p>{planned.plan.summary}</p>
-        {executedPlan.revised && <p className="wps-plan-revised">已按你的修改更新。</p>}
-        <div className="wps-plan-target" title={targets}>
-          <span>{targets}</span>
-          <small>{planned.totalCells} 格 · {planned.actions.length} 个操作</small>
-        </div>
-        <div className="wps-plan-meta"><span>{SESSION_RECOVERY_LABEL}</span></div>
-        <div className="wps-plan-change-preview" aria-label="本次修改的修改前与修改后">
-          {planChangePreviewBodyFor(preview)}
-        </div>
-        {planned.plan.assumptions.length > 0 && (
-          <div className="wps-plan-notes">
-            <strong>{PLAN_NOTE_SECTIONS.assumptions}</strong>
-            <ul className="wps-plan-assumptions">
-              {planned.plan.assumptions.map(item => <li key={item}>{item}</li>)}
-            </ul>
-          </div>
-        )}
-        {planned.plan.warnings.length > 0 && (
-          <div className="wps-plan-notes warning">
-            <strong>{PLAN_NOTE_SECTIONS.warnings}</strong>
-            <ul className="wps-plan-warnings">
-              {planned.plan.warnings.map(warning => <li key={warning}>{warning}</li>)}
-            </ul>
-          </div>
-        )}
-        {/*
-          完整计划的**只读**入口。执行已经发生，所以这里不再提供编辑 ——
-          但"到底按哪份动作写的"必须可查：这是事后复核与排查的唯一依据。
-        */}
-        <details className="wps-plan-disclosure">
-          <summary>查看本次执行的完整计划</summary>
-          <pre className="wps-plan-json" aria-label="本次执行计划 JSON">
-            {JSON.stringify(planned.plan, null, 2)}
-          </pre>
-        </details>
-      </section>
-    );
-  })();
+  const renderExecutedPlanCard = (compactInReceipt = false) =>
+    executedPlan && (() => {
+      const planned = executedPlan.plan;
+      const readableExecutedPlan = formatReadablePlanTitle(planned.plan);
+      const preview = buildPlanChangePreview(planned);
+      const targets = planned.actions.length === 1
+        ? `${planned.actions[0].sheetName}!${planned.actions[0].range}`
+        : planned.actions.map(action => `${action.sheetName}!${action.range}`).join("、");
+      return (
+        <section
+          className={`wps-plan-card${compactInReceipt ? " is-executed-compact" : ""}`}
+          aria-label="本次执行的计划摘要"
+        >
+          {!compactInReceipt && (
+            <>
+              <span className="clarification-eyebrow">本次执行计划</span>
+              <strong>{readableExecutedPlan.title}</strong>
+              {readableExecutedPlan.summary && <p>{readableExecutedPlan.summary}</p>}
+              <div className="wps-plan-target" title={targets}>
+                <span>{targets}</span>
+                <small>{planned.totalCells} 格 · {planned.actions.length} 个操作</small>
+              </div>
+            </>
+          )}
+          {executedPlan.revised && <p className="wps-plan-revised">已按你的修改更新。</p>}
+          {planned.plan.assumptions.length > 0 && (
+            <div className="wps-plan-notes">
+              <strong>{PLAN_NOTE_SECTIONS.assumptions}</strong>
+              <ul className="wps-plan-assumptions">
+                {planned.plan.assumptions.map(item => <li key={item}>{item}</li>)}
+              </ul>
+            </div>
+          )}
+          {planned.plan.warnings.length > 0 && (
+            <div className="wps-plan-notes warning">
+              <strong>{PLAN_NOTE_SECTIONS.warnings}</strong>
+              <ul className="wps-plan-warnings">
+                {planned.plan.warnings.map(warning => <li key={warning}>{warning}</li>)}
+              </ul>
+            </div>
+          )}
+          {compactInReceipt ? (
+            <details className="wps-plan-disclosure">
+              <summary>
+                查看本次执行计划
+                <span>{planned.actions.length} 步</span>
+              </summary>
+              <div className="wps-plan-meta"><span>{SESSION_RECOVERY_LABEL}</span></div>
+              <div className="wps-plan-change-preview" aria-label="本次修改的修改前与修改后">
+                {planChangePreviewBodyFor(preview)}
+              </div>
+              <details className="wps-plan-raw-json">
+                <summary>查看动作结构</summary>
+                <pre className="wps-plan-json" aria-label="本次执行计划 JSON">
+                  {JSON.stringify(planned.plan, null, 2)}
+                </pre>
+              </details>
+            </details>
+          ) : (
+            <>
+              <div className="wps-plan-meta"><span>{SESSION_RECOVERY_LABEL}</span></div>
+              <div className="wps-plan-change-preview" aria-label="本次修改的修改前与修改后">
+                {planChangePreviewBodyFor(preview)}
+              </div>
+              <details className="wps-plan-disclosure">
+                <summary>查看动作结构</summary>
+                <pre className="wps-plan-json" aria-label="本次执行计划 JSON">
+                  {JSON.stringify(planned.plan, null, 2)}
+                </pre>
+              </details>
+            </>
+          )}
+        </section>
+      );
+    })();
+  const executedPlanCard = renderExecutedPlanCard(false);
 
   const progressCard = (progress || writeProgress) && (
     <section className="agent-progress" aria-label="任务执行过程">
@@ -9814,7 +9655,12 @@ const confirmPendingPlan = async (direct = false, afterExecutionReview = false, 
           于是出现过"按钮在那儿、点下去没反应"。不能停时如实说明原因，不留死按钮。
         */}
         {cardPauseButton.canPause
-          ? <button type="button" onClick={() => pauseCurrentTurn("card")}>暂停</button>
+          ? (
+            <>
+              <button type="button" className="activity-stop-button" onClick={() => pauseCurrentTurn("card")}>暂停</button>
+              <button type="button" className="activity-cancel-button" onClick={() => cancelCurrentTurn("card")}>取消</button>
+            </>
+          )
           : cardPauseButton.kind === "unavailable" && !writeProgress
             ? <span className="agent-progress-note" role="status">{cardPauseButton.reason}</span>
             : null}
@@ -9855,18 +9701,50 @@ const confirmPendingPlan = async (direct = false, afterExecutionReview = false, 
   });
   const liveMarkFailure = useLiveReviewMarkFailure('wps', reviewMarkIdentity, reviewMarkerOwner.current,
     resultReviewState, readReviewMarkIdentity, () => resultReview.retryMarkerCleanup(resultReviewState.key ?? ''));
-  const ownReview = reviewMarkerOwner.current?.executionId === resultReviewState.executionId;
-  const reviewMarkOnAnotherBook = ownReview && reviewMarkerOwner.current?.identity !== reviewMarkIdentity && scopeSource === 'workbook';
   const visibleReviewState = reviewMarkOnAnotherBook
     ? { ...resultReviewState, phase: 'idle' as const, markerPending: false, notice: null, conflict: null }
     : resultReviewState.markerPending && ownReview
       ? { ...resultReviewState, markerPending: false, notice: resultReviewState.decisionPending ? resultReviewState.notice : null }
       : resultReviewState;
   const reviewComposerMode = !visibleReviewState.conflict && resultReviewComposerActive(visibleReviewState, answeringClarification, composerComposing) && !taskResumeComposerMode;
+  /*
+   * 待审阅期间不画 EB 菜单 —— 判据唯一出处 `composerAppMenuVisible`，与 Excel 同源。
+   * 卡片以「双视图对比 / 放弃全部变更 / 确认全部变更」收尾，菜单图标留在这里
+   * 只会多一条只有图标的空行。
+   */
+  const showComposerAppMenu = composerAppMenuVisible(visibleReviewState);
+  const usableNativeReview = scopeSource === "workbook" && ownReview && !reviewMarkOnAnotherBook
+    && visibleReviewState.phase === "reviewing" && !visibleReviewState.conflict && !visibleReviewState.pending
+    && (reviewComposerMode || currentAction.kind === "review");
+  const planPreviewOutcome = (message: ChatMessage) => {
+    const preview = message.planPreview;
+    // Changing scope also retires a plan card after a verified partial write.
+    if (preview?.status === "cancelled") {
+      return preview.stoppedBeforeFirstWrite ? "计划已停止，未写入工作表。" : "计划卡已关闭。请在原表核对写入结果。";
+    }
+    const receipt = preview?.nativeReceipt;
+    if (preview?.status === "executed" && receipt) {
+      if (receipt.decision === "confirmed") return "写入已完成，变更已确认。";
+      if (receipt.decision === "discarded") return "本次写入已撤销。";
+      if (usableNativeReview && visibleReviewState.key === message.id &&
+          visibleReviewState.executionId === receipt.executionId) return "写入已完成，请在下方审阅。";
+      return "写入已完成并回读。";
+    }
+    return preview?.status === "executed" ? "计划已执行并回读确认" : "计划预览已失效，请核对原任务结果。";
+  };
   const outcomeExecutionIds=messages.map(m=>m.changeReviewExecutionId);
   const reviewHistoryStatus = useReviewHistoryStatus('wps', workbookIdentityKey, outcomeExecutionIds, resultReviewState);
+  const wpsReviewPlan = executedPlan?.plan.plan ?? pendingPlan?.plan ?? null;
   const wpsReviewBarNode = (
-      <ResultReviewBar stripIssue={compactComparison.stripIssue} updateOnly={reviewUpdateOnly} inComposer={reviewComposerMode} paneNeedsResize={reviewPaneNeedsResize} state={visibleReviewState} title={resultTitle}
+      <ResultReviewBar
+        stripIssue={compactComparison.stripIssue}
+        updateOnly={reviewUpdateOnly}
+        inComposer={reviewComposerMode}
+        paneNeedsResize={reviewPaneNeedsResize}
+        state={visibleReviewState}
+        title={resultTitle}
+        inlineSummary={wpsReviewPlan ? formatReadablePlanTitle(wpsReviewPlan).title : resultTitle || null}
+        singleTarget={Boolean(wpsReviewPlan && wpsReviewPlan.actions.length === 1)}
       onComparisonSheet={sheet => void compactComparison.compare(sheet)}
       onCompare={() => void compactComparison.compare()}
       onExitComparison={() => void compactComparison.exit()}
@@ -10016,7 +9894,7 @@ const confirmPendingPlan = async (direct = false, afterExecutionReview = false, 
                 type="button"
                 className="wps-recovery-candidate"
                 disabled={busy}
-                onClick={() => void selectWpsRecoveryCandidate(candidate)}
+                onClick={() => void selectWpsRecoveryCandidate(candidate, wpsRecoveryChoices.workbookIdentity)}
               >
                 <span className="wps-recovery-candidate-id">{shortWpsOperationId(candidate.operationId)}</span>
                 <span className="wps-recovery-candidate-progress">{pendingExecutionCandidateLabel(candidate)}</span>
@@ -10065,15 +9943,55 @@ const confirmPendingPlan = async (direct = false, afterExecutionReview = false, 
    */
   const feedbackGrouping = groupOperationFeedback(messages);
   const displayedMessages = messages.filter(message => !isLegacyReviewMarkNotice(message));
+  const { suppressedWpsPlanIds, absorbedWpsPlanByReceiptId } = (() => {
+    const suppressed = new Set<string>();
+    const byReceipt = new Map<string, ChatMessage>();
+    for (let i = 0; i < displayedMessages.length; i += 1) {
+      const candidate = displayedMessages[i];
+      if (
+        candidate.planPreview?.status !== "executed" ||
+        candidate.planPreview.nativeReceipt ||
+        (pendingPlan && pendingPlanMessageId === candidate.id) ||
+        candidate.verification ||
+        candidate.clarification ||
+        candidate.localResult ||
+        candidate.resultContext ||
+        candidate.planningPause ||
+        candidate.errorDetail ||
+        candidate.changeReviewExecutionId ||
+        activeActivityMessageId === candidate.id
+      ) {
+        continue;
+      }
+      const planForEcho =
+        executedPlan?.messageId === candidate.id
+          ? executedPlan.plan.plan
+          : { title: candidate.planPreview.title };
+      if (!(shouldSuppressDuplicatePlanText(candidate.text, planForEcho) || !candidate.text.trim())) {
+        continue;
+      }
+      for (let j = i + 1; j < displayedMessages.length; j += 1) {
+        const later = displayedMessages[j];
+        if (later.role === "user") break;
+        if (later.role === "assistant" && later.verification && !byReceipt.has(later.id)) {
+          suppressed.add(candidate.id);
+          byReceipt.set(later.id, candidate);
+          break;
+        }
+      }
+    }
+    return { suppressedWpsPlanIds: suppressed, absorbedWpsPlanByReceiptId: byReceipt };
+  })();
   const messageRowChrome = messageRowPresentation(displayedMessages.map((message) => ({
     role: message.role,
     text: message.text,
     segmentId: message.replySegment?.id ?? null,
     badge: messageAuthorBadge(message),
     processLog: message.activityLog,
-    // 原问题保留为只读消息；仅已归属的操作反馈不再单独占行。
+    // 原问题保留为只读消息；已归属的操作反馈与已合入回执卡的过渡计划壳不再单独占行。
     skipped: Boolean(
-      feedbackGrouping.suppressed.has(message.id)
+      feedbackGrouping.suppressed.has(message.id) ||
+        suppressedWpsPlanIds.has(message.id)
     )
   })));
 
@@ -10187,8 +10105,33 @@ const confirmPendingPlan = async (direct = false, afterExecutionReview = false, 
   );
   pushPending(
     { id: "task-status", label: "任务状态", kind: "status" },
-    !wpsRecoveryComposerMode && !reviewComposerMode && Boolean(taskExecutionNoticeText(composerPrimary, visibleReviewState.phase === "reviewing", visibleReviewState.conflict)) && <TaskExecutionNotice
-      action={composerPrimary} reviewing={visibleReviewState.phase === "reviewing"} reviewConflict={visibleReviewState.conflict} />
+    !wpsRecoveryComposerMode &&
+      !reviewComposerMode &&
+      Boolean(
+        taskExecutionNoticeText(
+          composerPrimary,
+          visibleReviewState.phase === "reviewing",
+          visibleReviewState.conflict
+        )
+      ) && (
+        <div className="task-execution-notice-row">
+          <TaskExecutionNotice
+            action={composerPrimary}
+            reviewing={visibleReviewState.phase === "reviewing"}
+            reviewConflict={visibleReviewState.conflict}
+          />
+          {composerPrimary.kind === "continue" && composerPausedMessage && (
+            <button
+              type="button"
+              className="task-execution-cancel-button"
+              disabled={busy || preparingImages}
+              onClick={() => cancelPausedWpsTask(composerPausedMessage)}
+            >
+              取消任务
+            </button>
+          )}
+        </div>
+      )
   );
   const composerPendingItems = pendingNodes.map(({ item }) => item);
 
@@ -10432,22 +10375,217 @@ const confirmPendingPlan = async (direct = false, afterExecutionReview = false, 
           </article>
         )}
 
-        {displayedMessages.map((message, messageIndex) => (
-          feedbackGrouping.suppressed.has(message.id) ? null :
+        {displayedMessages.map((message, messageIndex) => {
+          if (feedbackGrouping.suppressed.has(message.id) || suppressedWpsPlanIds.has(message.id)) return null;
+          const absorbedPlanMsg = absorbedWpsPlanByReceiptId.get(message.id) ?? null;
+          const effectiveWpsActivityLog = absorbedPlanMsg
+            ? mergeTurnActivityLogs(absorbedPlanMsg.activityLog, message.activityLog)
+            : message.activityLog;
+          const anchorFeedback = feedbackGrouping.byAnchor.get(message.id);
+          const hasOutcomeSummary = Boolean(
+            effectiveWpsActivityLog || message.verification || message.changeReviewExecutionId
+          );
+          const outcomeLive = activeActivityMessageId === message.id;
+          const wasAbandoned = Boolean(
+            message.verification?.abandoned ||
+              anchorFeedback?.some((item) => item.kind === "discarded")
+          );
+          const outcomePhase = processOutcomePhaseFrom({
+            currentExecutionPhase: reviewHistoryStatus.executionPhase(
+              processMessageExecutionId(message, outcomeExecutionIds)
+            ),
+            undone: Boolean(message.verification?.status === "undone" && !wasAbandoned),
+            abandoned: wasAbandoned,
+            reviewPhase:
+              message.id === lastExecutionMessageId && !reviewMarkOnAnotherBook
+                ? resultReviewState.phase
+                : null
+          });
+          const summaryShowsConfirmed =
+            hasOutcomeSummary && !outcomeLive && outcomePhase === "confirmed";
+          const visibleFeedback = anchorFeedback?.filter(
+            (record) =>
+              record.kind !== "confirmed" ||
+              !summaryShowsConfirmed ||
+              anchorFeedback.some((item) => item.kind === "copy_cleanup_failed")
+          );
+          const activePlanForMessage =
+            pendingPlan && pendingPlanMessageId === message.id
+              ? pendingPlan.plan
+              : executedPlan?.messageId === message.id
+                ? executedPlan.plan.plan
+                : message.planPreview
+                  ? { title: message.planPreview.title }
+                  : null;
+          const suppressWpsPlanEcho = shouldSuppressDuplicatePlanText(message.text, activePlanForMessage);
+          const wpsCopyText = message.feedback
+            ? ""
+            : formatMessageCopyText({
+                text: message.text,
+                suppressText: suppressWpsPlanEcho,
+                clarification: message.clarification
+                  ? {
+                      summary: message.clarification.summary,
+                      question: message.clarification.question,
+                      reason: message.clarification.reason,
+                      status: message.clarification.status,
+                      resolvedLabel: message.clarification.answer,
+                      options: message.clarification.options
+                    }
+                  : null,
+                localResult: message.localResult
+                  ? {
+                      title: message.localResult.title,
+                      rowCount: message.localResult.rowCount,
+                      columnCount: message.localResult.columnCount,
+                      headers: message.localResult.headers,
+                      sourceSheets: message.localResult.sourceSheets
+                    }
+                  : null,
+                resultContext: message.resultContext
+                  ? {
+                      title: message.resultContext.title,
+                      headers: message.resultContext.headers,
+                      rows: message.resultContext.rows,
+                      sourceSheets: message.resultContext.sourceSheets,
+                      warnings: message.resultContext.warnings
+                    }
+                  : null,
+                plan: message.planPreview
+                  ? {
+                      title: message.planPreview.title,
+                      summary: planPreviewOutcome(message)
+                    }
+                  : null,
+                verification: message.verification
+                  ? {
+                      title:
+                        message.verification.status === "undone"
+                          ? "已撤销并恢复"
+                          : WPS_EXECUTION_OUTCOME_LABEL[normalizeWpsExecutionOutcome(message.verification.outcome)],
+                      summary: `${message.verification.actionCount} 个动作 · ${message.verification.cellCount} ${WPS_EXECUTION_OUTCOME_DETAIL_SUFFIX[normalizeWpsExecutionOutcome(message.verification.outcome)]}`,
+                      targets: message.verification.targets.map(
+                        (target) => `${planActionLabel(target.type)} · ${target.sheetName}!${target.range}`
+                      )
+                    }
+                  : null,
+                planningResume: message.planningPause
+                  ? {
+                      heading: message.planningPause.resolved
+                        ? message.planningPause.terminalReason ?? "本段已接续，查看后续结果"
+                        : message.planningPause.awaitingStatus
+                          ? "已暂停接收，待核对原任务"
+                          : WPS_PLANNING_PAUSE_LABEL[message.planningPause.pauseType],
+                      reason: message.planningPause.reason,
+                      detail: message.planningPause.detail
+                    }
+                  : null,
+                activity:
+                  activeActivityMessageId !== message.id && effectiveWpsActivityLog?.steps.length
+                    ? { steps: effectiveWpsActivityLog.steps }
+                    : null,
+                errorDetail: message.errorDetail ?? null,
+                attachmentNames: message.attachmentNames ?? null
+              });
+          return (
           <Fragment key={message.id}>
             <ConversationMessage id={message.id} role={message.role}
               origin={message.role === "system" ? message.taskOriginLabel : undefined}
               workbookName={targetGuard.binding?.name}
               requestText={originRequestText(message.taskOriginLabel, messages)}
-              actions={message.text.trim() && !message.feedback ? <MessageCopyButton
+              actions={wpsCopyText ? <MessageCopyButton
                 copied={copiedMessageId === message.id}
-                onClick={() => void copyMessage(message)}
+                onClick={() => void copyMessage(message.id, wpsCopyText)}
               /> : null}
               groupStart={messageRowChrome[messageIndex]?.groupStart}
               author={messageRowChrome[messageIndex]?.author} badge={messageAuthorBadge(message)}
-              executionResult={Boolean(message.verification)}
-              feedback={feedbackGrouping.byAnchor.has(message.id)
-                ? <ExecutionFeedbackSummary records={feedbackGrouping.byAnchor.get(message.id)!} /> : undefined}>
+              executionResult={Boolean(message.verification || message.planPreview)}
+              feedback={visibleFeedback && visibleFeedback.length > 0
+                ? <ExecutionFeedbackSummary records={visibleFeedback} /> : undefined}>
+              {effectiveWpsActivityLog && effectiveWpsActivityLog.steps.length > 0 && (() => {
+                const isLiveActivity = activeActivityMessageId === message.id;
+                const hasPrePlanningPause =
+                  message.replySegment?.status !== "superseded" &&
+                  prePlanningPause.entries.some(
+                    (entry) =>
+                      entry.messageId === message.id &&
+                      entry.conversationId === chatHistory.activeConversationId
+                  );
+                const linkedWpsPauseMessage =
+                  !isLiveActivity && message.replySegment?.status !== "superseded"
+                    ? messages.find(
+                        (item) =>
+                          item.planningPause &&
+                          !item.planningPause.resolved &&
+                          (item.planningPause.awaitingStatus || item.planningPause.canContinue) &&
+                          (item.id === message.id || composerPausedMessage?.id === item.id)
+                      )
+                    : undefined;
+                return (
+                  <TaskProgressTimeline
+                    log={effectiveWpsActivityLog}
+                    live={isLiveActivity}
+                    segment={{
+                      live: isLiveActivity,
+                      continuesTask: message.replySegment?.continuesTask,
+                      ...(message.replySegment?.nextSegmentId
+                        ? {
+                            onShowLater: () => jumpToMessage(message.replySegment!.nextSegmentId!),
+                            laterLabel: "查看后续进展"
+                          }
+                        : {})
+                    }}
+                    onRetry={
+                      message.retryPrompt && message.replySegment?.status !== "superseded"
+                        ? () => void retryStoppedTurn(message)
+                        : undefined
+                    }
+                    retryDisabled={busy || preparingImages}
+                    onContinue={
+                      hasPrePlanningPause
+                        ? () => void restartEarlyAnalysis(`preplanning-${message.id}`)
+                        : undefined
+                    }
+                    onCancelPaused={
+                      hasPrePlanningPause
+                        ? () => cancelPausedWpsTask(message)
+                        : linkedWpsPauseMessage && linkedWpsPauseMessage.id === message.id
+                          ? () => cancelPausedWpsTask(linkedWpsPauseMessage)
+                          : undefined
+                    }
+                    continueBusy={busy}
+                    continuationError={prePlanningPause.entries.find((entry) => entry.messageId === message.id)?.error}
+                    onStop={
+                      isLiveActivity && cardPauseButton.canPause
+                        ? () => pauseCurrentTurn("card")
+                        : undefined
+                    }
+                    onCancel={
+                      isLiveActivity && cardPauseButton.canPause
+                        ? () => cancelCurrentTurn("card")
+                        : undefined
+                    }
+                    awaitingAnswer={message.clarification?.status === "pending"}
+                  />
+                );
+              })()}
+              {message.localResult && (
+                <LocalResultCardView
+                  card={message.localResult}
+                  assistantNote={
+                    !message.errorDetail &&
+                    !message.planningPause &&
+                    !prePlanningPause.entries.some((entry) => entry.messageId === message.id)
+                      ? message.text
+                      : null
+                  }
+                  load={(resultRef) =>
+                    message.localResultBinding
+                      ? loadWpsBridgeResult(message.localResultBinding, resultRef)
+                      : Promise.resolve(null)
+                  }
+                />
+              )}
               {message.resultContext ? (
                 <section className="query-result-card">
                   <HistoricalExecutionText status={reviewHistoryStatus(message.changeReviewExecutionId)} text={message.text} />
@@ -10482,15 +10620,10 @@ const confirmPendingPlan = async (direct = false, afterExecutionReview = false, 
                     </ul>
                   )}
                 </section>
-              ) : message.text && !message.planningPause &&
+              ) : message.text && !suppressWpsPlanEcho && !(message.localResult && !message.errorDetail) && !message.planningPause &&
                   !prePlanningPause.entries.some((entry) => entry.messageId === message.id) ? (
                 <>
                   <HistoricalExecutionText status={reviewHistoryStatus(message.changeReviewExecutionId)} text={message.text} />
-                  {/*
-                    失败/冲突的诊断详情：默认折叠，用户点开才看。
-                    首屏只放真实状态的结论，不被诊断文字淹没；但结论与详情同在一条
-                    消息里，不存在"静默隐藏"。
-                  */}
                   {message.errorDetail && (
                     <details className="message-error-detail">
                       <summary>查看错误详情</summary>
@@ -10499,94 +10632,34 @@ const confirmPendingPlan = async (direct = false, afterExecutionReview = false, 
                   )}
                 </>
               ) : null}
-              {message.localResult && (
-                <LocalResultCardView
-                  card={message.localResult}
-                  load={(resultRef) =>
-                    message.localResultBinding
-                      ? loadWpsBridgeResult(message.localResultBinding, resultRef)
-                      : Promise.resolve(null)
-                  }
-                />
-              )}
-              {message.activityLog && message.activityLog.steps.length > 0 && (
-                <TaskProgressTimeline
-                  log={message.activityLog}
-                  live={activeActivityMessageId === message.id}
-                  segment={{
-                    live: activeActivityMessageId === message.id,
-                    continuesTask: message.replySegment?.continuesTask,
-                    ...(message.replySegment?.nextSegmentId
-                      ? {
-                          onShowLater: () => jumpToMessage(message.replySegment!.nextSegmentId!),
-                          laterLabel: "查看后续进展"
-                        }
-                      : {})
-                  }}
-                  onContinue={
-                    // 已被后续段接管的段是历史：不再给"继续"入口（否则用户会对一个
-                    // 已经继续过的任务再点一次）。
-                    message.replySegment?.status === "superseded"
-                      ? undefined
-                      : prePlanningPause.entries.some((entry) => entry.messageId === message.id && entry.conversationId === chatHistory.activeConversationId)
-                        ? () => void restartEarlyAnalysis(`preplanning-${message.id}`) : undefined
-                  }
-                  continueBusy={busy}
-                  continuationError={prePlanningPause.entries.find((entry) => entry.messageId === message.id)?.error}
-                  /*
-                   * 卡片上的「停止」与输入框按钮读**同一份判据**：只有真的能停时才给入口。
-                   * 以前写成 `activeActivityMessageId === message.id && progress`，只要还有
-                   * 进度就画按钮 —— 本端已经没有可中止对象时点它等于什么都没发生。
-                   */
-                  onStop={activeActivityMessageId === message.id && cardPauseButton.canPause
-                    ? () => pauseCurrentTurn("card")
-                    : undefined}
-                  awaitingAnswer={message.clarification?.status === "pending"}
-                />
-              )}
-              {/*
-                结果摘要**在过程框之外**（与 Excel 同一组件、同一份判据）：
-                过程框收起后只剩一行"已完成 · 12s"，而"改了哪里 / 验证结果 /
-                下一步点哪"必须一直看得见。
-              */}
-              {(message.activityLog || message.verification || message.changeReviewExecutionId) && (
-                <ProcessResultSummary reviewStatus={reviewHistoryStatus(message.changeReviewExecutionId)} input={{
-                  live: activeActivityMessageId === message.id,
-                  phase: processOutcomePhaseFrom({
-                    currentExecutionPhase:reviewHistoryStatus.executionPhase(processMessageExecutionId(message,outcomeExecutionIds)),
-                    undone: message.verification?.status === "undone",
-                    reviewPhase: message.id === lastExecutionMessageId && !reviewMarkOnAnotherBook ? resultReviewState.phase : null
-                  }),
+              {hasOutcomeSummary && !message.verification && (
+                <ProcessResultSummary
+                  reviewStatus={reviewHistoryStatus(message.changeReviewExecutionId)}
+                  dedupeWithReceiptCard={false}
+                  suppressWhileReviewDockOpen={reviewComposerMode && message.id === lastExecutionMessageId && !reviewMarkOnAnotherBook}
+                  input={{
+                  live: outcomeLive,
+                  phase: outcomePhase,
                   reviews: message.changeReviewExecutionId
                     ? changeReviewsRef.current.get(message.changeReviewExecutionId) ?? null
                     : null,
-                  /*
-                   * WPS 的回执是**档位**不是计数（回读通过 / 计算值未获证实 /
-                   * 部分写入），没有"通过了几项"可数。硬凑一个分母就是在编数字，
-                   * 所以这里传它自己已有的那句结论（`WPS_EXECUTION_OUTCOME_LABEL`）。
-                   */
                   verification: null,
-                  verificationNote: message.verification &&
-                    message.verification.status !== "undone"
-                    ? WPS_EXECUTION_OUTCOME_LABEL[
-                        normalizeWpsExecutionOutcome(message.verification.outcome)
-                      ]
-                    : null,
-                  /*
-                   * 输入框里还摆着一件恢复待办时，**任何**一条消息都不许说
-                   * 「本次没有需要你处理的后续操作」—— 那句只由 `phase === "idle"`
-                   * 说出，而 WPS 的 `phase` 只看撤销与审阅，恢复结论不参与折算，
-                   * 于是跨重启找回来的卡会和这句话同屏打脸（2026-11-02）。
-                   *
-                   * 只让"没有待办"这句话闭嘴，不把别人的待办算到这条执行头上
-                   * （文案是 `PENDING_RECOVERY_NEXT_STEP`：指路，不冒认）。
-                   */
+                  verificationNote: null,
                   pendingRecovery: Boolean(wpsRecovery) && wpsRecoveryTerminal === null
                 }} />
               )}
               {message.clarification && (
                 <section className={`clarification-card ${message.clarification.status}`} aria-label="需求澄清">
-                  <ClarificationMessageIntro {...message.clarification} />
+                  <ClarificationMessageIntro
+                    {...message.clarification}
+                    activeInComposer={Boolean(
+                      clarification &&
+                      !clarification.localMapping &&
+                      clarification.messageId === message.id &&
+                      answeringClarification
+                    )}
+                    hasLocalMapping={Boolean(clarification?.localMapping)}
+                  />
                   {message.clarification.status === "pending" && clarification?.messageId === message.id ? (
                     <>
                       {clarification.localMapping ? (
@@ -10602,17 +10675,11 @@ const confirmPendingPlan = async (direct = false, afterExecutionReview = false, 
                           onResolve={(rule) => resolveLocalMapping(rule)}
                           onCancel={cancelClarification}
                         />
-                      ) : (<>
-                      {/*
-                        选项与自由输入都搬到输入框内部了（`ClarificationComposer`）：
-                        那是"正在回答"的地方，紧贴输入框；消息里只留问题本身当上下文。
-                        这里给一句话指路，不画第二份按钮 —— 同一个动作只该有一个入口。
-                      */}
-                      <p className="clarification-answer-hint">
-                        在输入框上方选择或补充，按右下角「发送回答」提交。
-                      </p>
-
-                      </>)}
+                      ) : !answeringClarification ? (
+                        <p className="clarification-answer-hint">
+                          在输入框上方选择或补充，按右下角「发送回答」提交。
+                        </p>
+                      ) : null}
                     </>
                   ) : resolvedOrCancelledOutcome(message) ? (
                     <div className="clarification-outcome">
@@ -10628,24 +10695,21 @@ const confirmPendingPlan = async (direct = false, afterExecutionReview = false, 
                 </section>
               )}
               {message.planPreview && (
-                pendingPlan && pendingPlanMessageId === message.id && !stagedReview
+                pendingPlan && pendingPlanMessageId === message.id
                   ? planCard
                   : executedPlan?.messageId === message.id
                     // 执行完成后留住计划摘要：用户仍要能核对"按什么口径改的"。
                     ? executedPlanCard
                     : <div className="wps-plan-outcome" role="status">
                         <strong>{message.planPreview.title}</strong>
-                        <span>{message.planPreview.status === "executed"
-                          ? "计划已执行并回读确认"
-                          : message.planPreview.status === "cancelled"
-                            ? "计划已取消，未写入工作表"
-                            : "计划预览已失效；如需写入，请重新提出任务"}</span>
+                        <span>{planPreviewOutcome(message)}</span>
                       </div>
               )}
               {!message.activityLog && prePlanningPause.entries.filter((entry) => entry.messageId === message.id &&
                 entry.conversationId === chatHistory.activeConversationId).map((entry) =>
                 <PrePlanningPauseCard key={entry.id} busy={busy} error={entry.error}
-                  onContinue={() => void restartEarlyAnalysis(entry.id)} />)}
+                  onContinue={() => void restartEarlyAnalysis(entry.id)}
+                  onCancel={() => cancelPausedWpsTask(message)} />)}
               {message.planningPause && (() => {
                 /*
                  * 规划暂停卡（CAP-02）。
@@ -10677,8 +10741,8 @@ const confirmPendingPlan = async (direct = false, afterExecutionReview = false, 
                     ? planningPauseReload.blockedReason
                     : null;
                 return (
-                  <PauseDetails active={reloading || continuing} resolved={message.planningPause!.resolved}
-                    blocked={message.planningPause!.awaitingStatus === false && !message.planningPause!.canContinue && !message.planningPause!.resolved}>
+                  <PauseDetails active={reloading || continuing} sourceStopped={message.planningPause!.terminalCode === "SOURCE_CHANGED"} resolved={message.planningPause!.resolved && !message.planningPause!.terminalReason}
+                    blocked={!!message.planningPause!.terminalReason || message.planningPause!.awaitingStatus === false && !message.planningPause!.canContinue && !message.planningPause!.resolved}>
                   <section
                     className="wps-planning-pause-card"
                     aria-label="规划已暂停"
@@ -10735,17 +10799,53 @@ const confirmPendingPlan = async (direct = false, afterExecutionReview = false, 
                   </section></PauseDetails>
                 );
               })()}
-              {message.changeReviewExecutionId && (
+              {!message.verification && message.changeReviewExecutionId && (
                 <ReviewMarkHistoryAction disabled={running} hint={reviewMarks.historyHint(message.id)}
                   onOpen={() => void reviewMarks.inspectHistory(message.id, message.changeReviewExecutionId!)} />
               )}
-              {message.verification && (
-                <ExecutionResultCard reviewStatus={reviewHistoryStatus(message.changeReviewExecutionId)}
+              {message.verification && (() => {
+                const execId = message.changeReviewExecutionId ?? message.verification.executionId;
+                const wpsRevStatus = reviewHistoryStatus(message.changeReviewExecutionId);
+                const wpsTone = wpsExecutionCardTone({
+                  outcome: normalizeWpsExecutionOutcome(message.verification.outcome),
+                  undone: message.verification.status === "undone"
+                });
+                const wpsReviews = changeReviewsRef.current.get(execId) ?? [];
+                const wpsActionTitle =
+                  message.verification.actionTitle ??
+                  (verifiedPlanForSaveRef.current?.executionId === message.verification.executionId
+                    ? formatReadablePlanTitle(verifiedPlanForSaveRef.current.plan).title
+                    : null);
+                const canSaveWpsTool =
+                  message.verification.status !== "undone" &&
+                  normalizeWpsExecutionOutcome(message.verification.outcome) === "readback_passed" &&
+                  verifiedPlanForSaveRef.current?.executionId === message.verification.executionId;
+                const saveWpsToolButton = canSaveWpsTool ? (
+                  <button
+                    type="button"
+                    className="execution-save-tool-button"
+                    disabled={busy}
+                    onClick={() => openSaveToolDialog(message.verification!.executionId)}
+                  >
+                    保存为工具
+                  </button>
+                ) : null;
+                const wpsCardState = wpsRecoveryCardStateFor(message.verification);
+                return (
+                <>
+                <ExecutionResultCard
+                  reviewStatus={wpsRevStatus}
                   className="wps-verification-card"
-                  tone={wpsExecutionCardTone({
-                    outcome: normalizeWpsExecutionOutcome(message.verification.outcome),
-                    undone: message.verification.status === "undone"
-                  })}
+                  tone={wpsTone}
+                  actionTitle={wpsActionTitle}
+                  reviews={wpsReviews}
+                  headerAction={
+                    <ReviewMarkHistoryAction
+                      disabled={running}
+                      hint={reviewMarks.historyHint(message.id)}
+                      onOpen={() => void reviewMarks.inspectHistory(message.id, execId)}
+                    />
+                  }
                   title={message.verification.status === "undone"
                       ? "已撤销并恢复"
                       : WPS_EXECUTION_OUTCOME_LABEL[normalizeWpsExecutionOutcome(message.verification.outcome)]}
@@ -10754,27 +10854,29 @@ const confirmPendingPlan = async (direct = false, afterExecutionReview = false, 
                     {WPS_EXECUTION_OUTCOME_DETAIL_SUFFIX[normalizeWpsExecutionOutcome(message.verification.outcome)]}
                   </>}
                 >
-                  {message.changeReviewExecutionId && (
-                    <ChangeReviewSummaryCard
-                      reviews={changeReviewsRef.current.get(message.changeReviewExecutionId) ?? []}
-                    />
-                  )}
-                  <ExecutionResultDetails open={!["verified", "undone"].includes(wpsExecutionCardTone({
-                    outcome: normalizeWpsExecutionOutcome(message.verification.outcome),
-                    undone: message.verification.status === "undone"
-                  }))}>
-                  <ul>
-                    {message.verification.targets.slice(0, 5).map((target, index) => (
-                      <li key={`${message.id}-target-${index}`}>
-                        {planActionLabel(target.type)} · {target.sheetName}!{target.range}
-                      </li>
-                    ))}
-                  </ul>
-                  {message.verification.targets.length > 5 && (
-                    <small>另有 {message.verification.targets.length - 5} 个目标，详见执行过程。</small>
-                  )}
+                  <ExecutionResultDetails
+                    open={shouldAutoExpandExecutionReceiptDetails({
+                      tone: wpsTone,
+                      reviews: wpsReviews,
+                      reviewStatus: wpsRevStatus
+                    })}
+                    auditNote={`${SESSION_RECOVERY_NOTICE_PREFIX}；关闭后不能从此卡片撤销。`}
+                  >
+                    {wpsReviews.length > 0 &&
+                      normalizeWpsExecutionOutcome(message.verification.outcome) !== "readback_passed" && (
+                        <ChangeReviewSummaryCard reviews={wpsReviews} />
+                      )}
+                    <ul>
+                      {message.verification.targets.slice(0, 5).map((target, index) => (
+                        <li key={`${message.id}-target-${index}`}>
+                          {planActionLabel(target.type)} · {target.sheetName}!{target.range}
+                        </li>
+                      ))}
+                    </ul>
+                    {message.verification.targets.length > 5 && (
+                      <small>另有 {message.verification.targets.length - 5} 个目标，详见执行过程。</small>
+                    )}
                   </ExecutionResultDetails>
-                  <small>{SESSION_RECOVERY_NOTICE_PREFIX}；关闭后不能从此卡片撤销。</small>
                   {/*
                     终态摘要：这条执行的恢复记录已经结束（撤销确认 / 放弃 / 收尾），
                     固定区域**不再**显示那张恢复卡 —— 结论、进度与边界说明留在这里，
@@ -10795,45 +10897,56 @@ const confirmPendingPlan = async (direct = false, afterExecutionReview = false, 
                     </RecoveryTerminalRecord>
                   )}
                   {/*
-                    撤销入口就挂在这张卡里，归属靠 `executionId`。
-                    只有"当前会话里的活跃恢复点正是这一次、且允许撤销"才给可点按钮；
-                    被新执行取代、面板重开、或已撤销之后，这里只会留一句状态说明。
+                    撤销与保存工具双按钮统一收口在此行，归属靠 `executionId`。
                   */}
-                  <div className={`wps-undo-inline execution-recovery-footer ${wpsRecoveryCardStateFor(message.verification)}`}>
-                    <span>{WPS_RECOVERY_CARD_LABEL[wpsRecoveryCardStateFor(message.verification)]}</span>
-                    {wpsRecoveryCardStateFor(message.verification) === "undoable" && (
-                      <button
-                        type="button"
-                        aria-label="撤销本次执行"
-                        className="secondary-button"
-                        disabled={busy || undoingExecutionId === message.verification!.executionId}
-                        onClick={() => void undoExecution(message.verification!.executionId)}
-                      >
-                        {undoingExecutionId === message.verification!.executionId ? "↶ 正在撤销…" : "↶ 撤销本次执行"}
-                      </button>
+                  <div className={`wps-undo-inline execution-recovery-footer ${wpsCardState}`}>
+                    <span>
+                      {summaryShowsConfirmed && wpsCardState === "undoable"
+                        ? `已确认变更 · ${WPS_RECOVERY_CARD_LABEL.undoable} · 落盘请保存`
+                        : WPS_RECOVERY_CARD_LABEL[wpsCardState]}
+                    </span>
+                    {(wpsCardState === "undoable" || saveWpsToolButton) && (
+                      <div className="execution-recovery-actions">
+                        {wpsCardState === "undoable" && (
+                          <button
+                            type="button"
+                            aria-label="撤销本次执行"
+                            className="secondary-button execution-undo-button"
+                            disabled={busy || undoingExecutionId === message.verification!.executionId}
+                            onClick={() => void undoExecution(message.verification!.executionId)}
+                          >
+                            {undoingExecutionId === message.verification!.executionId ? "↶ 正在撤销…" : "↶ 撤销本次执行"}
+                          </button>
+                        )}
+                        {saveWpsToolButton}
+                      </div>
                     )}
                   </div>
-                  {/*
-                    只有「完全通过」且尚未撤销的写入才提供保存为工具入口。
-                    资格绑定实际已验证的计划版本与执行身份（verifiedPlanForSaveRef）；
-                    同 planId 的旧版本验证通过也不放行已修改的版本。
-                  */}
-                  {message.verification.status !== "undone" &&
-                    normalizeWpsExecutionOutcome(message.verification.outcome) === "readback_passed" &&
-                    verifiedPlanForSaveRef.current?.executionId === message.verification.executionId && (
-                    <div className="wps-save-tool-inline">
-                      <button
-                        type="button"
-                        className="secondary-button"
-                        disabled={busy}
-                        onClick={() => openSaveToolDialog(message.verification!.executionId)}
-                      >
-                        保存为工具
-                      </button>
-                    </div>
-                  )}
                 </ExecutionResultCard>
-              )}
+                {absorbedPlanMsg && executedPlan?.messageId === absorbedPlanMsg.id && renderExecutedPlanCard(true)}
+                {hasOutcomeSummary && (
+                  <ProcessResultSummary
+                    reviewStatus={reviewHistoryStatus(message.changeReviewExecutionId)}
+                    dedupeWithReceiptCard
+                    suppressWhileReviewDockOpen={reviewComposerMode && message.id === lastExecutionMessageId && !reviewMarkOnAnotherBook}
+                    input={{
+                      live: outcomeLive,
+                      phase: outcomePhase,
+                      reviews: message.changeReviewExecutionId
+                        ? changeReviewsRef.current.get(message.changeReviewExecutionId) ?? null
+                        : null,
+                      verification: null,
+                      verificationNote:
+                        message.verification.status !== "undone"
+                          ? WPS_EXECUTION_OUTCOME_LABEL[normalizeWpsExecutionOutcome(message.verification.outcome)]
+                          : null,
+                      pendingRecovery: Boolean(wpsRecovery) && wpsRecoveryTerminal === null
+                    }}
+                  />
+                )}
+                </>
+                );
+              })()}
               {!message.verification && message.changeReviewExecutionId && (
                 <ChangeReviewSummaryCard
                   reviews={changeReviewsRef.current.get(message.changeReviewExecutionId) ?? []}
@@ -10875,7 +10988,8 @@ const confirmPendingPlan = async (direct = false, afterExecutionReview = false, 
 
             </ConversationMessage>
           </Fragment>
-        ))}
+          );
+        })}
 
         {/*
           这里**不再**放撤销卡。它曾经无条件挂在消息流末尾，于是永远出现在
@@ -10972,7 +11086,15 @@ const confirmPendingPlan = async (direct = false, afterExecutionReview = false, 
             }`}
             onSubmit={(event) => {
               event.preventDefault();
-              if (!taskResumeComposerMode && !reviewComposerMode && (composerPrimary.invoke === "send" || composerPrimary.invoke === "answer")) void invokeComposerPrimary(composerPrimary.invoke);
+              if (
+                !taskResumeComposerMode &&
+                !reviewComposerMode &&
+                (composerPrimary.invoke === "send" ||
+                  composerPrimary.invoke === "supplement" ||
+                  composerPrimary.invoke === "answer")
+              ) {
+                void invokeComposerPrimary(composerPrimary.invoke);
+              }
             }}
           >
             {sourceAuthorization.task && sourceAuthorization.task.status !== 'deferred' && sourceAuthorization.task.status !== 'running' && !reviewComposerMode && !wpsRecoveryComposerMode ? (
@@ -11000,7 +11122,17 @@ const confirmPendingPlan = async (direct = false, afterExecutionReview = false, 
                   onResume={() => resumeInterruptedTask(interruptedClarificationMessage)}
                   onCancel={() => cancelInterruptedTask(interruptedClarificationMessage)} />
               </>
-            ) : reviewComposerMode ? wpsReviewBarNode : wpsRecoveryComposerMode && wpsRecoveryComposer?.mode === "recovery" ? (
+            ) : reviewComposerMode ? (
+              <>
+                <QueuedSupplementBar
+                  queued={queuedSupplement}
+                  holdHint={queuedSupplementHoldHint}
+                  onEdit={editQueuedSupplement}
+                  onWithdraw={withdrawQueuedSupplement}
+                />
+                {wpsReviewBarNode}
+              </>
+            ) : wpsRecoveryComposerMode && wpsRecoveryComposer?.mode === "recovery" ? (
               /*
                * **置换**：普通输入整块让给恢复操作区。判据保证走到这里时输入框里
                * 没有草稿（有草稿只退成上面那枚入口），换下去的不是他正在写的东西。
@@ -11054,11 +11186,18 @@ const confirmPendingPlan = async (direct = false, afterExecutionReview = false, 
           <div className={answeringClarification ? "clarification-answer-region" : "clarification-answer-region is-bypassed"}>
             {answeringClarification ? (
               <>
-              <p role="status">{messages.find(message => message.id === clarification.messageId)?.clarification?.reason}</p>
               <ClarificationComposer
                 question={
                   messages.find((message) => message.id === clarification.messageId)
                     ?.clarification?.question ?? ""
+                }
+                summary={
+                  messages.find((message) => message.id === clarification.messageId)
+                    ?.clarification?.summary
+                }
+                reason={
+                  messages.find((message) => message.id === clarification.messageId)
+                    ?.clarification?.reason
                 }
                 options={clarification.options.map((option, index) => ({
                   id: String(index), label: option.label, description: option.description,
@@ -11086,6 +11225,13 @@ const confirmPendingPlan = async (direct = false, afterExecutionReview = false, 
 
           </div>
         )}
+            <QueuedSupplementBar
+              queued={queuedSupplement}
+              holdHint={queuedSupplementHoldHint}
+              typingWhileRunning={wpsTaskRunning && Boolean(prompt.trim()) && !answeringClarification}
+              onEdit={editQueuedSupplement}
+              onWithdraw={withdrawQueuedSupplement}
+            />
             <textarea
               ref={composerInputRef}
               aria-label="给 Excel Bro 发消息"
@@ -11106,12 +11252,25 @@ const confirmPendingPlan = async (direct = false, afterExecutionReview = false, 
                 if (event.nativeEvent.isComposing ||
                   (event.nativeEvent as unknown as { isComposing?: boolean }).isComposing ||
                   event.nativeEvent.keyCode === 229) return;
+                if (event.key === "Escape" && cardPauseButton.canPause) {
+                  event.preventDefault();
+                  manualStopFlagRef.current = true;
+                  pauseCurrentTurn("composer");
+                  return;
+                }
+                if (event.key === "ArrowUp" && !prompt && queuedSupplement) {
+                  event.preventDefault();
+                  editQueuedSupplement();
+                  return;
+                }
                 if (event.key !== "Enter" || event.shiftKey) return;
-                /*
-                 * 回车只表达"把这段话发出去"：分派跟着右下角那颗按钮的判据走。
-                 * 暂停/继续/核对形态下回车什么也不做 —— 绝不顺手暂停或继续。
-                 */
-                if (composerPrimary.invoke !== "send" && composerPrimary.invoke !== "answer") return;
+                if (
+                  composerPrimary.invoke !== "send" &&
+                  composerPrimary.invoke !== "supplement" &&
+                  composerPrimary.invoke !== "answer"
+                ) {
+                  return;
+                }
                 event.preventDefault();
                 void invokeComposerPrimary(composerPrimary.invoke);
               }}
@@ -11127,7 +11286,7 @@ const confirmPendingPlan = async (direct = false, afterExecutionReview = false, 
             {pendingImages.length > 0 && !selectedModel?.supportsVision &&
               <div className="composer-image-error" role="status">当前模型不支持图片，请切换到支持视觉输入的模型后发送。附件不会自动发送。</div>}
             {imageError && <div className="composer-image-error" role="alert">{imageError}</div>}
-            <div className="composer-toolbar">
+            <div className={`composer-toolbar${showComposerAppMenu ? "" : " is-app-menu-hidden"}`}>
               <input ref={imageInputRef} className="image-file-input" type="file"
                 aria-label="选择图片附件" accept="image/png,image/jpeg,image/webp" multiple
                 onChange={(event) => {
@@ -11135,10 +11294,9 @@ const confirmPendingPlan = async (direct = false, afterExecutionReview = false, 
                   event.target.value = "";
                   if (!busy) void addImageFiles(files);
                 }} />
-              <div className="composer-tools-left" hidden={answeringClarification}>
+              {showComposerAppMenu && <div className="composer-tools-left" hidden={answeringClarification}>
                 {composerAppMenu}
-
-              </div>
+              </div>}
               <span hidden={answeringClarification} className="composer-shortcut-hint">{composerHint}</span>
               {answeringClarification && (<button type="button" className="clarification-bypass-toggle" disabled={busy}
               onClick={() => { cancelClarification(); setPrompt(""); setClarificationFieldDrafts({}); }}>
@@ -11226,6 +11384,11 @@ const confirmPendingPlan = async (direct = false, afterExecutionReview = false, 
                 className="send-button composer-send-button"
                 action={composerPrimary}
                 onInvoke={(invoke) => void invokeComposerPrimary(invoke)}
+                canStopWhileTyping={cardPauseButton.canPause}
+                onStopWhileTyping={() => {
+                  manualStopFlagRef.current = true;
+                  pauseCurrentTurn("composer");
+                }}
                 disabled={composerPrimaryBlocked !== null}
                 disabledHint={composerPrimaryBlocked ?? undefined}
               />
@@ -11237,13 +11400,20 @@ const confirmPendingPlan = async (direct = false, afterExecutionReview = false, 
               `acknowledged` 只说明请求被接受，仍要看任务状态。
             */}
             {pauseRequestState && (
-              <span className="composer-pause-note" role="status" data-phase={pauseRequestState.phase}>
+              <span
+                className="composer-pause-note"
+                role="status"
+                data-phase={pauseRequestState.phase}
+                hidden={
+                  pauseRequestState.phase === "local-stopped" ||
+                  pauseRequestState.phase === "acknowledged"
+                }
+              >
                 {pauseRequestState.detail}
               </span>
             )}
               </>
             )}
-            {(reviewComposerMode || wpsRecoveryComposerMode) && <div className="composer-utility-toolbar">{composerAppMenu}</div>}
           </form>
         </div>
         </div>{/* /.composer-dock：工具栏与输入框到此为止，中间没有第三个子节点 */}

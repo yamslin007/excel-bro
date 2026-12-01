@@ -42,16 +42,21 @@ class WpsInstanceComponent:
     expected=65542
     relative_binary='native/wps-review-strip/build/ExcelBro.WpsReviewStrip.xll'
 
+    @classmethod
+    def verified_binary(cls, error):
+        path = Path(__file__).resolve().parents[2] / cls.relative_binary
+        metadata = path.with_name('component.json')
+        if not path.is_file() or not metadata.is_file():raise error('SESSION_STRIP_ARTIFACT_MISSING')
+        manifest=json.loads(metadata.read_text(encoding='utf-8-sig'))
+        if (manifest.get('filename')!=path.name or manifest.get('protocolVersion')!=1
+            or manifest.get('implementationVersion')!=cls.expected
+            or hashlib.sha256(path.read_bytes()).hexdigest()!=manifest.get('sha256')):
+            raise error('SESSION_STRIP_ARTIFACT_MISMATCH')
+        return path
+
     def __init__(self,application,error):
         self.app,self.error=application,error
-        self.path=Path(__file__).resolve().parents[2]/self.relative_binary
-        metadata=self.path.with_name('component.json')
-        if not self.path.is_file() or not metadata.is_file():raise error('SESSION_STRIP_ARTIFACT_MISSING')
-        manifest=json.loads(metadata.read_text(encoding='utf-8-sig'))
-        if (manifest.get('filename')!=self.path.name or manifest.get('protocolVersion')!=1
-            or manifest.get('implementationVersion')!=self.expected
-            or hashlib.sha256(self.path.read_bytes()).hexdigest()!=manifest.get('sha256')):
-            raise error('SESSION_STRIP_ARTIFACT_MISMATCH')
+        self.path=self.verified_binary(error)
         self.user=ctypes.WinDLL('user32',use_last_error=True)
         self.user.FindWindowExW.argtypes=[wintypes.HWND,wintypes.HWND,wintypes.LPCWSTR,wintypes.LPCWSTR]
         self.user.FindWindowExW.restype=wintypes.HWND

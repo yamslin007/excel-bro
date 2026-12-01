@@ -4,18 +4,14 @@ import type { WpsApplication, WpsRange, WpsWorkbook, WpsWorksheet } from "./wpsH
 import { executeWpsPlan, latestWpsUndo, prepareWpsPlan, undoWpsExecution } from "./wpsPlanExecutor";
 import {
   changedWpsCellAddresses,
-  compareCommittedWpsResultToCopy,
   discardWpsNativeComparison,
   rearrangeWpsComparison,
-  stageWpsNativeComparison,
   captureWpsBeforeResult,
   stageWpsBeforeComparison,
   suspendWpsComparison,
   switchWpsBeforeComparison,
   activateWpsBeforeComparison,
-  verifyWpsNativeComparison,
   wpsCopyContentVerdict,
-  WpsFormulaTrialError
 } from "./wpsNativeComparison";
 import type { WpsNativeComparison } from "./wpsNativeComparison";
 
@@ -429,7 +425,7 @@ describe("WPS 原生双窗口的隔离审阅", () => {
     expect(host.originalSheet.Copy).toHaveBeenCalledTimes(1);
     expect(host.originalCell.value).toBe('原值');
   });
-  it("数字文本在副本、原表写回与撤销中保持类型和原数字格式", async () => {
+  it("数字文本在原表执行与撤销中保持类型和原数字格式", async () => {
     const host = multiSheetHost((value, format) =>
       typeof value === "string" && /^\d+$/.test(value) && format !== "@" ? Number(value) : value);
     const sheet = host.application.ActiveWorkbook!.Worksheets.Item(3);
@@ -439,8 +435,6 @@ describe("WPS 原生双窗口的隔离审阅", () => {
     cell.NumberFormat = "General";
     host.plan.actions = [{ type: "writeValues", sheet: "汇总表", range: "D8:F8", values: [["7", "007", 400]] }];
     const prepared = prepareWpsPlan(host.application, [1, 2, 3], host.plan);
-    const staged = stageWpsNativeComparison(host.application, prepared);
-    expect(staged.copyAfter[0].values).toEqual([["7", "007", 400]]);
     expect(host.matrix("汇总表")[7][3]).toBe("0009");
     const record = await executeWpsPlan(host.application, prepared);
     expect(record.state).toBe("verified");
@@ -449,26 +443,6 @@ describe("WPS 原生双窗口的隔离审阅", () => {
     await undoWpsExecution(host.application, record.executionId);
     expect(host.matrix("汇总表")[7].slice(3, 6)).toEqual(["0009", null, null]);
     expect(sheet.Range!("D8").NumberFormat).toBe("General");
-  });
-  it.each([
-    { expected: "007", actual: 7, diagnostic: "计划为文本，回读为数值" },
-    { expected: null, actual: "", diagnostic: "计划为空单元格，回读为空字符串" },
-    { expected: "private-before", actual: "private-after", diagnostic: "计划为文本，回读为文本（内容不同）" }
-  ])("回读失败定位到真实坐标，不泄露内容或放松拒绝: $diagnostic", ({ expected, actual, diagnostic }) => {
-    const host = multiSheetHost((value) => value === expected ? actual : value);
-    host.plan.actions = [{ type: "writeValues", sheet: "汇总表", range: "C4:D5", values: [[1, 2], [3, expected]] }];
-    const prepared = prepareWpsPlan(host.application, [1, 2, 3], host.plan);
-    let message = "";
-    try { stageWpsNativeComparison(host.application, prepared); } catch (error) {
-      message = (error as Error).message;
-    }
-    expect(message).toContain(`首个差异 D5：${diagnostic}`);
-    expect(message).toContain("原表未写入");
-    expect(message).not.toContain("private-before");
-    expect(message).not.toContain("private-after");
-    expect(host.matrix("汇总表")).toEqual([]);
-    expect(host.copyClosed()).toBe(true);
-    expect(latestWpsUndo(host.application)).toBeNull();
   });
   it("只标真正变化的同坐标单元格，公式变化即使显示值相同也标记", () => {
     const host = fakeHost();
@@ -488,274 +462,6 @@ describe("WPS 原生双窗口的隔离审阅", () => {
       values: [["旧"], ["相同"]], formulas: [["=1+1"], ["相同"]], valuesCaptured: true
     })).toEqual(["A1"]);
   });
-  it("左原表不写、右副本回读后只标记变化位置，保存前仍待确认", () => {
-    const host = fakeHost();
-    const prepared = prepareWpsPlan(host.application, [1], host.plan);
-    const staged = stageWpsNativeComparison(host.application, prepared);
-    expect(host.originalSheet.Copy).toHaveBeenCalledWith();
-    expect(host.originalCell.value).toBe("原值");
-    expect(host.originalCell.color).toBeUndefined();
-    expect(latestWpsUndo(host.application)).toBeNull();
-    expect(host.copiedCell.value).toBe("结果");
-    expect(host.copiedCell.color).toBe(0xE8F5EA);
-    expect(staged.changedCells).toEqual(["A1"]);
-    expect(staged.reviews[0].status).toBe("applied");
-    expect(host.compare).toHaveBeenCalledWith("Book1");
-    verifyWpsNativeComparison(host.application, staged);
-    expect(host.originalCell.value).toBe("原值");
-    discardWpsNativeComparison(staged);
-    expect(host.copyClosed()).toBe(true);
-    expect(host.copy.Close).toHaveBeenCalledWith(false);
-    expect(host.originalCell.value).toBe("原值");
-  });
-
-  it("空白单格的 null 是已取得的原值，允许副本预览但不写原表", () => {
-    const host = fakeHost();
-    host.originalCell.value = null;
-    host.originalCell.formula = null;
-    const prepared = prepareWpsPlan(host.application, [1], host.plan);
-    expect(prepared.actions[0].beforeValuesCaptured).toBe(true);
-    const staged = stageWpsNativeComparison(host.application, prepared);
-    expect(staged.originalBefore[0].values).toEqual([[null]]);
-    expect(staged.originalBefore[0].valuesCaptured).toBe(true);
-    expect(host.originalCell.value).toBeNull();
-    expect(host.copiedCell.value).toBe("结果");
-    discardWpsNativeComparison(staged);
-    expect(host.originalCell.value).toBeNull();
-  });
-
-  it("缺失 Value2 仍拒绝审阅，不把未知值当作空白", () => {
-    const host = fakeHost();
-    host.originalCell.value = undefined;
-    const prepared = prepareWpsPlan(host.application, [1], host.plan);
-    expect(prepared.actions[0].beforeValuesCaptured).toBe(false);
-    expect(() => stageWpsNativeComparison(host.application, prepared)).toThrow("宿主未提供原表目标区域的显示值");
-    expect(host.originalSheet.Copy).not.toHaveBeenCalled();
-  });
-
-  it("同一本已保存工作簿返回新的 JSAPI 包装对象时仍能生成、复核并提交", async () => {
-    const host = fakeHost({ freshWorkbookWrappers: true });
-    const prepared = prepareWpsPlan(host.application, [1], host.plan);
-    const staged = stageWpsNativeComparison(host.application, prepared);
-    expect(host.originalSheet.Copy).toHaveBeenCalledOnce();
-    expect(host.originalCell.value).toBe("原值");
-    verifyWpsNativeComparison(host.application, staged);
-    const record = await executeWpsPlan(host.application, prepared);
-    expect(record.state).toBe("verified");
-    expect(host.originalCell.value).toBe("结果");
-    expect(compareCommittedWpsResultToCopy(staged)).toBe("matched");
-  });
-
-  it("同名同内容但不同路径的工作簿不应被误当成原表", () => {
-    const host = fakeHost({ freshWorkbookWrappers: true });
-    const prepared = prepareWpsPlan(host.application, [1], host.plan);
-    host.setActiveWorkbook({
-      ...host.original,
-      FullName: "D:\\Other\\测试.xlsx",
-      Path: "D:\\Other"
-    });
-    expect(() => stageWpsNativeComparison(host.application, prepared))
-      .toThrow("当前活动工作簿已不是预览时的原表");
-    expect(host.originalSheet.Copy).not.toHaveBeenCalled();
-    expect(host.originalCell.value).toBe("原值");
-  });
-
-  it("副本被保存为磁盘文件后拒绝当作未保存的审阅副本写回", () => {
-    const host = fakeHost({ freshWorkbookWrappers: true });
-    const staged = stageWpsNativeComparison(host.application, prepareWpsPlan(host.application, [1], host.plan));
-    host.copy.Path = "C:\\Data";
-    host.copy.FullName = "C:\\Data\\Book1.xlsx";
-    expect(() => verifyWpsNativeComparison(host.application, staged)).toThrow("审阅副本身份已变化");
-    expect(host.originalCell.value).toBe("原值");
-  });
-
-  it("原表在并排审阅期间改变时拒绝写回", () => {
-    const host = fakeHost();
-    const staged = stageWpsNativeComparison(host.application, prepareWpsPlan(host.application, [1], host.plan));
-    host.originalCell.value = "他人新值";
-    expect(() => verifyWpsNativeComparison(host.application, staged)).toThrow("原表或授权范围在预览后发生变化");
-    expect(host.originalCell.value).toBe("他人新值");
-  });
-
-  it("原表在生成副本前已变或计划被篡改时，连副本都不生成", () => {
-    const host = fakeHost();
-    const prepared = prepareWpsPlan(host.application, [1], host.plan);
-    host.originalCell.value = "预览后外部修改";
-    expect(() => stageWpsNativeComparison(host.application, prepared)).toThrow("原表或授权范围在预览后发生变化");
-    expect(host.originalSheet.Copy).not.toHaveBeenCalled();
-    host.originalCell.value = "原值";
-    prepared.actions[0].values[0][0] = "未经预览的值";
-    expect(() => stageWpsNativeComparison(host.application, prepared)).toThrow("写入计划或预览已变化");
-    expect(host.originalSheet.Copy).not.toHaveBeenCalled();
-  });
-
-  it("多表授权不会退化为复制整本工作簿：副本只承载写入目标那一张表", () => {
-    /*
-     * 判据是"**写入**只落在一张已授权表上"，不是"授权表只有一张"。
-     *
-     * 两表关联后汇总到第三张表时，授权表里两张是只读来源、一张是写入目标；
-     * 把授权张数当成写入张数会把这类计划整片挡在确认写回之外（Excel 端有等价的
-     * 显式执行入口，两端就此分叉）。安全性质**没有放宽**：副本仍然只有一张表，
-     * 绝不把来源表或任何未授权的表复制出去。
-     */
-    const host = multiSheetHost();
-    const prepared = prepareWpsPlan(host.application, [1, 2, 3], host.plan);
-    expect(prepared.authorization.sheets.map((sheet) => sheet.name)).toEqual(["会员表", "订单表", "汇总表"]);
-    const staged = stageWpsNativeComparison(host.application, prepared);
-    // 复制出去的只有**写入目标**那一张。
-    expect(host.copiedSheets()).toEqual(["汇总表"]);
-    expect(staged.writeSheet.name).toBe("汇总表");
-    expect(staged.copy.Worksheets.Count).toBe(1);
-    expect(staged.copy.Worksheets.Item(1).Name).toBe("汇总表");
-    // 副本上试写了目标矩阵，原表一格未写；来源表也一格未动。
-    expect(staged.copyAfter[0].values).toEqual(TARGET_MATRIX);
-    expect(host.matrix("汇总表").flat().every((value) => value === null)).toBe(true);
-    expect(host.matrix("会员表")).toEqual(MULTI_MEMBERS);
-    expect(host.matrix("订单表")).toEqual(MULTI_ORDERS);
-    verifyWpsNativeComparison(host.application, staged);
-    discardWpsNativeComparison(staged);
-    expect(host.copyClosed()).toBe(true);
-    expect(host.matrix("汇总表").flat().every((value) => value === null)).toBe(true);
-  });
-
-  it("跨表写入仍拒绝并排审阅：不会把整本工作簿复制成副本", () => {
-    const host = multiSheetHost();
-    host.plan.actions = [
-      { type: "writeValues", sheet: "汇总表", range: "A1:C6", values: TARGET_MATRIX },
-      { type: "writeValues", sheet: "会员表", range: "A1:C6", values: TARGET_MATRIX }
-    ];
-    const prepared = prepareWpsPlan(host.application, [1, 2, 3], host.plan);
-    expect(() => stageWpsNativeComparison(host.application, prepared))
-      .toThrow("只支持单张工作表上的写入计划");
-    expect(host.copiedSheets()).toHaveLength(0);
-    expect(host.matrix("汇总表").flat().every((value) => value === null)).toBe(true);
-    expect(host.matrix("会员表")).toEqual(MULTI_MEMBERS);
-  });
-
-  it("右侧副本被手动改动后拒绝把未确认内容写回", () => {
-    const host = fakeHost();
-    const staged = stageWpsNativeComparison(host.application, prepareWpsPlan(host.application, [1], host.plan));
-    host.copiedCell.value = "手工改动";
-    expect(() => verifyWpsNativeComparison(host.application, staged)).toThrow("审阅副本在生成对照后发生变化");
-    expect(host.originalCell.value).toBe("原值");
-  });
-
-  it("常量单元格在预览后被改动，拒绝写回且新增写入为 0", () => {
-    // Constant cell: only the displayed value exists (no formula linkage), so a drift is a real
-    // external change and must be intercepted. Which guard fires first is not the point — the
-    // assertion only requires that the write-back is rejected and no new write happens.
-    const host = fakeHost();
-    const staged = stageWpsNativeComparison(host.application, prepareWpsPlan(host.application, [1], host.plan));
-    const before = host.originalCell.value;
-    host.originalCell.value = "他人改的值";
-    expect(() => verifyWpsNativeComparison(host.application, staged)).toThrow();
-    // 新增写入为 0：原表仍是外部改动的值，没有被覆盖成计划值
-    expect(host.originalCell.value).toBe("他人改的值");
-    expect(host.originalCell.value).not.toBe(before);
-  });
-
-  it("原表公式文本未变但计算值漂移时拒绝写回（公式重算，不是常量改动）", () => {
-    // Real formula baseline on the original, established *before* the plan is prepared so the
-    // preview snapshot binds the formula. Write the formula through the range setter (the same
-    // path a real host uses), giving formula "=1+1" with calculated value "2".
-    //
-    // 原表侧漂移由两道合法守卫共同保证：`assertOriginalUnchanged`（重新读原表、比对快照 →
-    // 「原表或授权范围在预览后发生变化」）在后道复核之前先触发。本用例断言**前一道**的确切
-    // 文案，从而针对 `assertOriginalUnchanged` 形成独立判别力；后道快照守卫是同性质的冗余层，
-    // 不在此用例中冒充独立证据（拆任一道仍可能被另一道拒绝，见 docs/DEVELOPMENT.md 记录）。
-    const host = fakeHost({ formulaDisplayOnOriginal: "2" });
-    host.originalSheet.Range("A1").Formula = "=1+1";
-    expect(host.originalCell.formula).toBe("=1+1");
-    const staged = stageWpsNativeComparison(host.application, prepareWpsPlan(host.application, [1], host.plan));
-    // 基线：公式文本 + 计算值都拿到了
-    expect(host.originalCell.formula).toBe("=1+1");
-    expect(host.originalCell.value).toBe("2");
-    // 公式文本不变，仅计算值漂移（真实公式重算，非常量编辑）
-    host.originalCell.value = "99";
-    expect(host.originalCell.formula).toBe("=1+1");
-    expect(host.originalCell.value).toBe("99");
-    expect(() => verifyWpsNativeComparison(host.application, staged))
-      .toThrow("原表或授权范围在预览后发生变化");
-    // 新增写入为 0：漂移的计算值保留，未被计划值覆盖
-    expect(host.originalCell.value).toBe("99");
-  });
-
-  it("副本公式文本未变但计算值漂移时拒绝审阅写回（副本侧指纹绑定公式）", () => {
-    // Formula cell on the disposable copy: after staging the formula text stays "=1+1" while the
-    // calculated display value drifts. The copy-side check reads this before the original-side
-    // snapshot, so it is reached without any original change.
-    const host = fakeHost();
-    host.plan.actions = [{ type: "writeFormulas", sheet: "Sheet1", range: "A1", formulas: [["=1+1"]] }];
-    const staged = stageWpsNativeComparison(host.application, prepareWpsPlan(host.application, [1], host.plan));
-    host.copiedCell.formula = "=1+1";
-    host.copiedCell.value = "3"; // formula text unchanged, calculated value drifted
-    expect(() => verifyWpsNativeComparison(host.application, staged))
-      .toThrow("审阅副本在生成对照后发生变化");
-    // 原表未被写入
-    expect(host.originalCell.value).toBe("原值");
-  });
-
-  it("明确保存后才用原执行器写回，并逐格核对副本与原表结果", async () => {
-    const host = fakeHost();
-    const prepared = prepareWpsPlan(host.application, [1], host.plan);
-    const staged = stageWpsNativeComparison(host.application, prepared);
-    expect(host.originalCell.value).toBe("原值");
-    verifyWpsNativeComparison(host.application, staged);
-    const record = await executeWpsPlan(host.application, prepared);
-    expect(record.state).toBe("verified");
-    expect(host.originalCell.value).toBe("结果");
-    expect(host.originalCell.color).toBeUndefined();
-    expect(compareCommittedWpsResultToCopy(staged)).toBe("matched");
-    host.originalCell.value = "计算结果发生偏差";
-    expect(compareCommittedWpsResultToCopy(staged)).toBe("different");
-  });
-
-  it("公式文本相同但原表计算值不同，明确报告副本与提交结果不一致", async () => {
-    const host = fakeHost({ formulaDisplayOnOriginal: "另一计算值" });
-    host.plan.actions = [{ type: "writeFormulas", sheet: "Sheet1", range: "A1", formulas: [["=1+1"]] }];
-    const prepared = prepareWpsPlan(host.application, [1], host.plan);
-    const staged = stageWpsNativeComparison(host.application, prepared);
-    expect(host.originalCell.value).toBe("原值");
-    expect(host.copiedCell.formula).toBe("=1+1");
-    expect(host.copiedCell.color).toBe(0xE8F5EA);
-    verifyWpsNativeComparison(host.application, staged);
-    const record = await executeWpsPlan(host.application, prepared);
-    expect(record.state).toBe("verified");
-    expect(compareCommittedWpsResultToCopy(staged)).toBe("different");
-  });
-
-  it("公式文本回读相同但副本计算值错误时拒绝审阅与写回，并关闭试写副本", () => {
-    const host = fakeHost();
-    host.plan.id = "wps-map-column-test";
-    host.plan.actions = [{ type: "writeFormulas", sheet: "Sheet1", range: "A1", formulas: [["=IF(EXACT(B1,\"甲\"),\"正确\",NA())"]] }];
-    host.plan.acceptanceCriteria = [{ type: "rangeEquals", sheet: "Sheet1", range: "A1", expected: [["正确"]] }];
-    expect(() => stageWpsNativeComparison(host.application, prepareWpsPlan(host.application, [1], host.plan)))
-      .toThrow(WpsFormulaTrialError);
-    expect(host.copyClosed()).toBe(true);
-    expect(host.originalCell.value).toBe("原值");
-    expect(host.compare).not.toHaveBeenCalled();
-  });
-
-  it("公式与本地预期计算值都相同才开放右侧副本审阅", () => {
-    const host = fakeHost({ formulaDisplayOnCopy: "正确" });
-    host.plan.id = "wps-map-column-test";
-    host.plan.actions = [{ type: "writeFormulas", sheet: "Sheet1", range: "A1", formulas: [["=IF(EXACT(B1,\"甲\"),\"正确\",NA())"]] }];
-    host.plan.acceptanceCriteria = [{ type: "rangeEquals", sheet: "Sheet1", range: "A1", expected: [["正确"]] }];
-    const staged = stageWpsNativeComparison(host.application, prepareWpsPlan(host.application, [1], host.plan));
-    expect(staged.copyAfter[0].values).toEqual([["正确"]]);
-    expect(staged.reviews[0].status).toBe("applied");
-    expect(host.originalCell.value).toBe("原值");
-    expect(host.compare).toHaveBeenCalledOnce();
-  });
-
-  it("宿主并排失败时关闭自己创建的副本且不碰原表", () => {
-    const host = fakeHost();
-    host.compare.mockReturnValueOnce(false);
-    expect(() => stageWpsNativeComparison(host.application, prepareWpsPlan(host.application, [1], host.plan)))
-      .toThrow("WPS 未能打开原生并排比较");
-    expect(host.copyClosed()).toBe(true);
-    expect(host.originalCell.value).toBe("原值");
-  });
 });
 
 /*
@@ -768,7 +474,7 @@ describe("WPS 审阅「重新排列」的能力边界", () => {
   type BreakIt = (host: Host, staged: WpsNativeComparison) => void;
   function stagedReview() {
     const host = fakeHost();
-    const staged = stageWpsNativeComparison(host.application, prepareWpsPlan(host.application, [1], host.plan));
+    const staged = stageWpsBeforeComparison(host.application, captureWpsBeforeResult(host.application, prepareWpsPlan(host.application, [1], host.plan)));
     host.compare.mockClear();
     return { host, staged };
   }
@@ -827,7 +533,7 @@ describe("WPS 审阅「重新排列」的能力边界", () => {
     breakIt(host, staged);
     expect(rearrangeWpsComparison(host.application, staged)).toBe("unavailable");
     expect(host.originalCell.value).toBe("原值");
-    expect(host.copiedCell.value).toBe("结果");
+    expect(host.copiedCell.value).toBe("原值");
     expect(latestWpsUndo(host.application)).toBeNull();
   });
   it("checks identity after the native call too, so a mid-call swap is not reported as arranged", () => {
@@ -849,13 +555,15 @@ describe("WPS 审阅副本的结束与清理", () => {
   function staged() {
     const host = fakeHost();
     const prepared = prepareWpsPlan(host.application, [1], host.plan);
-    const review = stageWpsNativeComparison(host.application, prepared);
+    const review = stageWpsBeforeComparison(host.application, captureWpsBeforeResult(host.application, prepared));
     return { host, prepared, review };
   }
   it("正常关闭 ⇒ closed，且原表值、原表焦点与撤销记录都不受影响", async () => {
-    const { host, prepared, review } = staged();
-    verifyWpsNativeComparison(host.application, review);
+    const host = fakeHost();
+    const prepared = prepareWpsPlan(host.application, [1], host.plan);
+    const before = captureWpsBeforeResult(host.application, prepared);
     const record = await executeWpsPlan(host.application, prepared);
+    const review = stageWpsBeforeComparison(host.application, before);
     expect(record.state).toBe("verified");
     const undoBefore = latestWpsUndo(host.application);
     expect(undoBefore).not.toBeNull();
@@ -915,13 +623,6 @@ describe("WPS 审阅副本的结束与清理", () => {
     expect(discardWpsNativeComparison(review)).toBe("closed");
     expect(host.copy.Close).toHaveBeenCalledWith(false);
     expect(host.copyClosed()).toBe(true);
-  });
-  it("写回侧与放弃侧对副本的第三项判断必须一致：副本被改过时写回同样阻断", () => {
-    const { host, review } = staged();
-    (host.copy.Worksheets.Item(1).Range!("A1") as unknown as { Value2: string }).Value2 = "人工改的";
-    expect(() => verifyWpsNativeComparison(host.application, review)).toThrow(/发生变化/);
-    // 写回被阻断 ⇒ 原表一格未写；副本里的人工修改绝不导入原表。
-    expect(host.originalCell.value).toBe("原值");
   });
   it("副本已被用户关闭 ⇒ already_closed（幂等）；被另存/替换 ⇒ user_saved 且不动它", () => {
     const gone = staged();

@@ -63,12 +63,12 @@ const SEEDS = {
   S5: {
     file: "server/app/excel_window_layout.py",
     seed: [
-      "        originals = [info for info in observations if self._original(info, request)]",
+      "        originals = [info for info in observations if bool(info and not info.unsaved and info.workbook_hash == request.workbookPathHash)]",
       "        if len(originals) != 1:",
       '            return ExcelReviewCopyCloseResult(status="identity_lost", layoutVersion=4, copyClosed=False)',
     ].join("\n"),
     mutant: [
-      "        originals = [info for info in observations if self._original(info, request)] or [copies[0]]  # [变异S5] 不核对审阅上下文",
+      "        originals = [info for info in observations if bool(info and not info.unsaved and info.workbook_hash == request.workbookPathHash)] or [copies[0]]  # [变异S5] 不核对审阅上下文",
       "        if len(originals) != 1:",
       '            return ExcelReviewCopyCloseResult(status="identity_lost", layoutVersion=4, copyClosed=False)',
     ].join("\n"),
@@ -112,27 +112,6 @@ const SEEDS = {
     test: "src/wpsNativeComparison.test.ts",
     expect: "宿主拒绝关闭 / 返回 false ⇒ 既不谎报已关闭，也不把它说成业务失败",
   },
-  // S10：写回失败/不确定时不再"保留副本并说明原因" ⇒ 排查材料被丢在现场之外。
-  S10: {
-    file: "apps/excel-addin/src/hooks/useExcelNativeComparison.ts",
-    seed: [
-      '      if (current.outcome === "write_failed" || current.outcome === "partial_or_unknown") {',
-      "        publish(null);",
-      '        setFeedback({ messageId, text: cleanupText(reviewCopyCleanupState({ business: "partial_or_unknown", copy: "not_attempted", tempFilePath: null })) });',
-      "        return;",
-      "      }",
-    ].join("\n"),
-    mutant: [
-      "      if (false) { // [变异S10] 写回失败不再保留副本、也不说明原因",
-      "        publish(null);",
-      '        setFeedback({ messageId, text: cleanupText(reviewCopyCleanupState({ business: "partial_or_unknown", copy: "not_attempted", tempFilePath: null })) });',
-      "        return;",
-      "      }",
-    ].join("\n"),
-    cwd: "apps/excel-addin",
-    test: "src/components/ExcelNativeReviewActions.test.tsx",
-    expect: "a partial/failed execution cannot be blindly retried, and original execution evidence remains authoritative",
-  },
   // S11：放弃路径直接关副本、不再核对"副本里有没有额外人工修改" ⇒ 用户的改动被静默丢弃。
   S11: {
     file: "apps/wps-addin/src/wpsNativeComparison.ts",
@@ -175,47 +154,18 @@ const SEEDS = {
     test: "server/tests/test_review_copy_archive_close.py",
     expect: "test_retained_workbook_is_archived_with_extra_edits_then_closed_without_original_access",
   },
-  // S15：确认不再绑在**这一份**副本上 ⇒ 放弃旧副本后，旧请求能借新副本的现场写原表。
-  S15: {
-    file: "apps/excel-addin/src/hooks/useExcelNativeComparison.ts",
-    seed: '      if (current.session.mode === "manual" && acknowledgedCopy !== current.session.copySheetName) {',
-    mutant: "      if (false) { // [变异S15] 确认不再绑在这一份副本上",
-    cwd: "apps/excel-addin",
-    test: "src/components/ExcelNativeReviewActions.test.tsx",
-    expect: "确认勾选项绑在**这一份**副本上：带着上一份副本的确认也不能写回新副本",
-  },
-  // S16：不再比对现场身份 ⇒ "当前有审阅"就能放行，旧请求借新副本的确认写原表。
-  S16: {
-    file: "packages/core/src/reviewWriteBackGate.ts",
-    seed: [
-      "  return issued.review !== current.review ||",
-      "    issued.plan !== current.plan ||",
-      "    issued.workbookIdentity !== current.workbookIdentity;",
-    ].join("\n"),
-    mutant: "  return false; // [变异S16] 不再比对现场身份",
-    cwd: "packages/core",
-    test: "src/reviewWriteBackGate.test.ts",
-    expect: "只有副本换了（放弃后又生成新副本）⇒ 已变化",
-  },
-  // S17：授权检查回来后不再复核现场 ⇒ "当前有审阅"就能放行，旧请求借新副本的确认写原表。
-  //      判别点是那条**直接判据**用例：复合路径（在途期间放弃并生成新副本）目前被
-  //      `busy` 挡在界面之外（`busy` 含 `targetGuard.checking`），端到端造不出来。
+  // S17：授权检查后仍须核对同一计划及原簿。
   S17: {
     file: "apps/wps-addin/src/WpsAgentPanel.tsx",
-    seed: "  return !reviewWriteBackTargetChanged(issued, now.target);",
+    seed: [
+      "  return issued !== null && current !== null",
+      "    && issued.plan === current.plan",
+      "    && issued.workbookIdentity === current.workbookIdentity;"
+    ].join("\n"),
     mutant: "  return true; // [变异S17] 授权检查回来后不再复核现场",
     cwd: "apps/wps-addin",
     test: "src/WpsAgentPanel.test.tsx",
-    expect: "判据逐项分开：换了副本 / 换了计划 / 换了原工作簿，各自都能单独拦下",
-  },
-  // S18：写回请求不再核对属于哪张卡 ⇒ 授权检查在途期间换了副本后，旧请求借新现场写原表。
-  S18: {
-    file: "apps/excel-addin/src/hooks/useExcelNativeComparison.ts",
-    seed: '      if (!current || current.messageId !== messageId || current.outcome !== "reviewing" || mode !== "copy-compare") {',
-    mutant: '      if (!current || current.outcome !== "reviewing") { // [变异S18] 不再核对请求属于哪张卡，也不再核对执行方式',
-    cwd: "apps/excel-addin",
-    test: "src/components/ExcelNativeReviewActions.test.tsx",
-    expect: "授权检查在途期间现场换掉了（放弃并生成新副本）⇒ 旧请求回来后不写回",
+    expect: "授权检查期间计划或原簿变化时拒绝执行旧计划",
   },
 };
 

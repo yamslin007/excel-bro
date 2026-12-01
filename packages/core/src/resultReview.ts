@@ -7,11 +7,18 @@ import {
   dedupeReviewCopyCleanupIssues,
   type ReviewCopyCleanupIssue
 } from './operationFeedback';
-function comparisonUnavailableReason(before: unknown): string | undefined {
+function comparisonPresentation(before: unknown): Pick<ResultReviewState, 'comparisonUnavailable' | 'comparisonDiagnostic' | 'comparisonScope'> {
   if (before && typeof before === 'object' && 'comparisonUnavailable' in before) {
-    return String(before.comparisonUnavailable || '执行前完整快照不可用，无法打开双视图。');
+    return {
+      comparisonUnavailable: String(before.comparisonUnavailable || '执行前完整快照不可用，无法打开双视图。'),
+      comparisonDiagnostic: 'comparisonDiagnostic' in before && typeof before.comparisonDiagnostic === 'string'
+        ? before.comparisonDiagnostic : undefined,
+      comparisonScope: undefined,
+    };
   }
-  return undefined;
+  return { comparisonUnavailable: undefined, comparisonDiagnostic: undefined,
+    comparisonScope: before && typeof before === 'object' && 'comparisonScope' in before && typeof before.comparisonScope === 'string'
+      ? before.comparisonScope : undefined };
 }
 export type ResultReviewPhase = 'idle' | 'executing' | 'reviewing' | 'confirmed' | 'discarded' | 'not_started' | 'failed' | 'retained';
 /** Failed presentation may still own partial host rules that must be cleaned. */
@@ -27,6 +34,8 @@ export type ResultReviewState = {
   retentionError?: string | null;
   comparing: boolean;
   comparisonUnavailable?: string;
+  comparisonDiagnostic?: string;
+  comparisonScope?: string;
   comparisonSheets?: string[];
   comparisonSheet?: string;
   notice: string | null;
@@ -192,16 +201,16 @@ export class ResultReview<Before, Receipt extends ResultReviewReceipt, Marker, C
     this.cleanupIssues.clear();
     this.cleanupNotice = undefined;
     this.comparisonRestoreIssue = undefined;
-    this.update({ phase: 'executing', conflict:null, retentionError:null, key, pending: true, executionId: null, comparing: false, comparisonHelp: undefined, notice: null, marked: false, comparisonSheets: [], comparisonSheet: undefined, copyCleanup: null });
+    this.update({ phase: 'executing', conflict:null, retentionError:null, key, pending: true, executionId: null, comparing: false, comparisonHelp: undefined, notice: null, marked: false, comparisonSheets: [], comparisonSheet: undefined, copyCleanup: null, ...comparisonPresentation(undefined) });
     let executionStarted = false;
     try {
       this.assertCurrent();
       this.before = await operations.prepare();
-      this.update({ comparisonSheets: operations.comparisonSheets?.(this.before) ?? [], comparisonUnavailable: comparisonUnavailableReason(this.before) });
+      this.update({ comparisonSheets: operations.comparisonSheets?.(this.before) ?? [], ...comparisonPresentation(this.before) });
       this.assertCurrent();
       executionStarted = true;
       this.receipt = await operations.execute(this.before);
-      this.update({ executionId: this.receipt.executionId || null, comparisonUnavailable: comparisonUnavailableReason(this.before) });
+      this.update({ executionId: this.receipt.executionId || null, ...comparisonPresentation(this.before) });
       if (!this.receipt.executionId || !this.receipt.verified || !this.receipt.undoable) {
         throw new Error('执行结果或恢复点未完整验证，请查看执行记录；不会自动重试或显示已确认。');
       }
@@ -241,7 +250,7 @@ export class ResultReview<Before, Receipt extends ResultReviewReceipt, Marker, C
     this.comparisonRestoreIssue = undefined;
     this.update({phase:'executing', conflict:null, retentionError:null, key, executionId:receipt.executionId, pending:true,
       comparing:false, comparisonHelp:undefined, notice:null, marked:false, markerPending:false, decisionPending:null,
-      comparisonSheets: operations.comparisonSheets?.(before) ?? [], comparisonUnavailable: comparisonUnavailableReason(before), comparisonSheet: undefined, copyCleanup:null});
+      comparisonSheets: operations.comparisonSheets?.(before) ?? [], ...comparisonPresentation(before), comparisonSheet: undefined, copyCleanup:null});
     try {
       this.assertCurrent();
       if (!receipt.executionId) throw new Error('这次审阅没有执行身份，不能进入审阅。');
@@ -426,7 +435,7 @@ export class ResultReview<Before, Receipt extends ResultReviewReceipt, Marker, C
     } catch (reason) { this.update({ notice: this.reason(reason) }); return false; }
     finally { this.update({ pending: false }); }
   }
-  async exitComparison(key: string): Promise<boolean> {
+  async exitComparison(key: string, returnNotice?: string): Promise<boolean> {
     if (this.state.pending || this.state.phase !== 'reviewing') return false;
     if (key !== this.state.key || this.copy === undefined) {
       this.update({ notice: key !== this.state.key
@@ -440,7 +449,7 @@ export class ResultReview<Before, Receipt extends ResultReviewReceipt, Marker, C
       const issue = await (this.operations!.suspendComparison ?? this.operations!.closeBefore)(this.copy);
       if (issue) { this.update({ notice: `未退出双视图：${issue}` }); return false; }
       this.assertCurrent();
-      const notice = this.operations!.exitNotice?.(this.copy) ?? null;
+      const notice = [returnNotice, this.operations!.exitNotice?.(this.copy)].filter(Boolean).join(' ') || null;
       if (!this.operations!.suspendComparison) this.copy = undefined;
       this.update({ comparing: false, notice });
       return true;

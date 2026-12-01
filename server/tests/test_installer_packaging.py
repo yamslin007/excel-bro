@@ -1,9 +1,15 @@
 from __future__ import annotations
 
 import hashlib
+import importlib.util
+import json
 import re
+import shutil
+import subprocess
 import xml.etree.ElementTree as ET
 from pathlib import Path
+
+import pytest
 
 
 PROJECT_ROOT = Path(__file__).resolve().parents[2]
@@ -222,6 +228,46 @@ def test_build_uses_standard_inno_setup_compiler() -> None:
     assert "installer.py" not in script
 
 
+def test_windows_payload_uses_runtime_dependencies_and_no_shared_certificate() -> None:
+    script = _read(BUILD_SCRIPT_PATH)
+    assert 'npm.cmd run build:wps' in script
+    assert '--collect-all claude_agent_sdk' in script
+    assert '"$projectRoot\\config\\capabilities.json;config"' in script
+    assert '"$projectRoot\\server;server"' not in script
+    assert '"$projectRoot\\config;config"' not in script
+    assert 'native/wps-review-strip/build' in script
+    assert 'native/wps-recovery-card/build/v4' in script
+    assert 'generate_certificate.py' not in script
+    assert '--self-test' in script
+
+
+def test_windows_certificate_is_generated_locally_and_rotates(tmp_path: Path) -> None:
+    pytest.importorskip("cryptography")
+    import ssl
+    from cryptography import x509
+
+    path = PROJECT_ROOT / "packaging" / "generate_certificate.py"
+    spec = importlib.util.spec_from_file_location("installer_certificate", path)
+    assert spec is not None and spec.loader is not None
+    certificate_tools = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(certificate_tools)
+
+    for install in ("one", "two"):
+        output = tmp_path / install / "tls"
+        output.mkdir(parents=True)
+        certificate_tools.generate_windows_certificate(output)
+        pem = (output / "localhost.crt").read_bytes()
+        der = (output / "localhost.cer").read_bytes()
+        assert x509.load_pem_x509_certificate(pem) == x509.load_der_x509_certificate(der)
+        ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER).load_cert_chain(
+            str(output / "localhost.crt"), str(output / "localhost.key")
+        )
+    assert _sha256(tmp_path / "one/tls/localhost.key") != _sha256(tmp_path / "two/tls/localhost.key")
+    old_key = _sha256(tmp_path / "one/tls/localhost.key")
+    certificate_tools.generate_windows_certificate(tmp_path / "one/tls")
+    assert _sha256(tmp_path / "one/tls/localhost.key") != old_key
+
+
 def test_installer_shows_normal_directory_and_ready_pages() -> None:
     script = _read(INNO_SCRIPT_PATH)
 
@@ -311,6 +357,49 @@ def test_certificate_cleanup_covers_previous_installer_builds() -> None:
     assert "$store.Remove(" in script
 
 
+def test_upgrade_removes_only_the_retired_developer_function_cache(tmp_path: Path) -> None:
+    shell = shutil.which("powershell") or shutil.which("pwsh")
+    if not shell:
+        pytest.skip("PowerShell required for Windows installer test")
+    target = ET.parse(MANIFEST_PATH).getroot().findtext("{*}Id")
+    assert target
+    other = "56625f94-92bd-4d9d-937c-e15623adac22"
+
+    def record(store, bucket, leaf, identity):
+        folder = tmp_path / "v1.7" / store / bucket / leaf
+        folder.mkdir(parents=True)
+        (folder / "properties.json").write_text(json.dumps({"addinid": identity}))
+        (folder / "metadata.json.link").write_text(str(tmp_path / "metadata"))
+        (folder / "javascript.js.link").touch()
+        return folder
+
+    dev = f"2|{target}|1.0.0.3|5|developer|||"
+    stale = record("Registry", "old", target, dev)
+    official = record("FileShare", "installed", target, f"2|{target}|1.0.0.3|4|share|||")
+    neighbor = record("Registry", "old", other, dev.replace(target, other))
+    wrong_owner = record("Registry", "other-origin", target, dev.replace("developer", "another"))
+    source_file = tmp_path / "metadata"
+    source_file.write_text("must survive removing links")
+    # Load the shipped cleanup function without executing the installer.
+    driver = tmp_path / "check.ps1"
+    driver.write_text("""
+param($ScriptPath, $CacheRoot, $ManifestId)
+$ErrorActionPreference = 'Stop'
+$ast = [Management.Automation.Language.Parser]::ParseFile($ScriptPath, [ref]$null, [ref]$null)
+$fn = $ast.Find({param($n) $n -is [Management.Automation.Language.FunctionDefinitionAst] -and
+    $n.Name -eq 'Remove-DeveloperFunctionCache'}, $true)
+. ([scriptblock]::Create($fn.Extent.Text))
+Remove-DeveloperFunctionCache $CacheRoot $ManifestId
+Remove-DeveloperFunctionCache $CacheRoot $ManifestId
+""", encoding="ascii")
+    subprocess.run([shell, "-NoProfile", "-File", str(driver), str(TASK_SCRIPT_PATH),
+                    str(tmp_path), target], check=True, timeout=30, capture_output=True)
+    assert not stale.exists()
+    for folder in (official, neighbor, wrong_owner):
+        assert {p.name for p in folder.iterdir()} == {"metadata.json.link", "javascript.js.link", "properties.json"}
+    assert source_file.read_text() == "must survive removing links"
+
+
 def test_runtime_is_health_checked_during_install() -> None:
     script = _read(TASK_SCRIPT_PATH)
 
@@ -342,3 +431,137 @@ def test_catalog_url_uses_the_actual_computer_name() -> None:
 
     assert "GetEnv('COMPUTERNAME')" in script
     assert "\\ExcelBroAddins" in script
+
+
+def test_native_review_strip_is_deployed_and_registered_by_the_installer() -> None:
+    """原生对比条必须由安装包交付并登记。
+
+    这条守卫防的是**静默降级**：宿主只在启动时按当前用户登记列出 COM 加载项，
+    组件没进安装包、或进了却没登记，日常入口不会报错，只会少一项、然后退回
+    「当前 Excel 未加载原生对比栏」的宽侧栏 —— 2026-11-24 的日常入口故障就是
+    这个形状。安装脚本里少了这两步不会有任何编译或测试报错，所以在这里钉住。
+    """
+    build_script = _read(BUILD_SCRIPT_PATH)
+    task_script = _read(TASK_SCRIPT_PATH)
+
+    assert 'native\\review-strip\\build.ps1' in build_script
+    assert 'Native\\ReviewStrip\\$nativeVersion' in build_script
+    assert '"native\\review-strip"' in build_script
+    assert 'register.ps1' in build_script
+
+    assert "Invoke-ReviewStripRegistration" in task_script
+    assert "-Mode Ensure" in task_script
+    assert "-Mode Unregister" in task_script
+    assert 'Native\\ReviewStrip' in task_script
+    assert "-HostKind" in task_script
+    # 安装缺组件必须失败，不能装出一个「看不到原生对比栏」的版本。
+    assert "缺少原生对比条组件" in task_script
+
+
+def _windows_powershell_51_or_fallback() -> str | None:
+    win_ps51 = Path(r"C:\Windows\System32\WindowsPowerShell\v1.0\powershell.exe")
+    if win_ps51.is_file():
+        return str(win_ps51)
+    return shutil.which("powershell") or shutil.which("pwsh")
+
+
+def test_manifest_and_cache_reads_use_explicit_utf8_in_windows_powershell_51(tmp_path: Path) -> None:
+    """Windows PowerShell 5.1 在中文系统下默认按 GBK 读取无 BOM 文件：
+    `助手。"` 末尾字节 `0x82 0x22` 会把闭合引号吞进双字节汉字，导致 `[xml]` 解析直接崩溃
+    （2026-11-30 0.1.4-rc.5 安装器 `ssPostInstall` 集成失败根因）。
+    """
+    task_script = _read(TASK_SCRIPT_PATH)
+    assert "Get-Content" not in task_script, (
+        "install_tasks.ps1 不得使用默认编码的 Get-Content，必须统一走 UTF8Encoding($false)"
+    )
+
+    shell = _windows_powershell_51_or_fallback()
+    if not shell:
+        pytest.skip("PowerShell required for Windows installer UTF-8 test")
+
+    manifest_bytes = MANIFEST_PATH.read_text(encoding="utf-8").encode("utf-8")
+    assert not manifest_bytes.startswith(b"\xef\xbb\xbf")
+    staged_manifest = tmp_path / "manifest.xml"
+    staged_manifest.write_bytes(manifest_bytes)
+
+    expected_root = ET.parse(MANIFEST_PATH).getroot()
+    expected_id = expected_root.findtext("{*}Id")
+    expected_version = expected_root.findtext("{*}Version")
+    assert expected_id and expected_version
+
+    # 同时覆盖 properties.json 含 `。"` 结尾的无 BOM UTF-8 开发者缓存清理
+    stale_dir = tmp_path / "cf" / "v1.7" / "Registry" / "zh-cn" / expected_id
+    stale_dir.mkdir(parents=True)
+    (stale_dir / "properties.json").write_bytes(
+        json.dumps(
+            {"addinid": f"2|{expected_id}|1.0.0.3|5|developer|||", "note": "中文说明。"},
+            ensure_ascii=False,
+        ).encode("utf-8")
+    )
+    (stale_dir / "metadata.json.link").write_text("link", encoding="utf-8")
+    (stale_dir / "javascript.js.link").write_text("link", encoding="utf-8")
+
+    driver = tmp_path / "verify_utf8_ps51.ps1"
+    driver.write_text(
+        """
+param($ScriptPath, $ManifestFile, $CacheRoot)
+$ErrorActionPreference = 'Stop'
+$errors = $null
+$ast = [Management.Automation.Language.Parser]::ParseFile($ScriptPath, [ref]$null, [ref]$errors)
+if ($errors.Count -gt 0) {
+    throw ("AST parse errors: " + ($errors -join '; '))
+}
+foreach ($name in 'Read-Utf8Text', 'Get-ManifestIdentity', 'Remove-DeveloperFunctionCache') {
+    $fn = $ast.Find({
+        param($n)
+        $n -is [Management.Automation.Language.FunctionDefinitionAst] -and $n.Name -eq $name
+    }, $true)
+    if (-not $fn) { throw "Missing function: $name" }
+    . ([scriptblock]::Create($fn.Extent.Text))
+}
+$identity = Get-ManifestIdentity -ManifestPath $ManifestFile
+Remove-DeveloperFunctionCache -CacheRoot $CacheRoot -ManifestId $identity.Id
+[ordered]@{
+    Id = $identity.Id.ToString()
+    IdText = $identity.IdText
+    Version = $identity.Version
+} | ConvertTo-Json -Compress
+""",
+        encoding="ascii",
+    )
+    proc = subprocess.run(
+        [shell, "-NoProfile", "-ExecutionPolicy", "Bypass", "-File", str(driver),
+         str(TASK_SCRIPT_PATH), str(staged_manifest), str(tmp_path / "cf")],
+        check=True,
+        timeout=30,
+        capture_output=True,
+        text=True,
+        encoding="utf-8",
+    )
+    payload = json.loads(proc.stdout.strip().splitlines()[-1])
+    assert payload == {
+        "Id": expected_id,
+        "IdText": expected_id,
+        "Version": expected_version,
+    }
+    assert not stale_dir.exists()
+
+
+def test_install_validates_manifest_before_uac_and_logs_scoped_rollback() -> None:
+    task_script = _read(TASK_SCRIPT_PATH)
+    inno_script = _read(INNO_SCRIPT_PATH)
+
+    parse_pos = task_script.index('$currentStep = "parse-manifest"')
+    share_pos = task_script.index('$currentStep = "create-smb-share"')
+    assert parse_pos < share_pos, "清单解析必须在触发管理员共享授权前完成"
+
+    assert "install-tasks.log" in task_script
+    assert 'ERROR [$currentStep]' in task_script
+    assert "if ($wpsRegistered)" in task_script
+    assert "if ($certInstalled)" in task_script
+    assert "if ($reviewStripEnsured)" in task_script
+    assert "if ($shareCreated)" in task_script
+
+    assert "FlushIntegrationErrorDetail" in inno_script
+    assert "{app}\\install-tasks.log" in inno_script
+    assert "[install_tasks] " in inno_script

@@ -525,6 +525,7 @@ def project_query_receipt(result: dict[str, Any]) -> dict[str, Any]:
         "columnCount": int(structure.get("columnCount") or 0),
         "complete": bool(structure.get("complete")),
         "truncated": bool(structure.get("truncated")),
+        **({"allNull": True} if structure.get("allNull") is True else {}),
     }
     return projected
 

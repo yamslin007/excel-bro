@@ -1,4 +1,289 @@
+## 2026-12-01 分类直连快通道、终结工具零等待截断与双端冗余读表精简回归
+
+`server/tests/test_fast_routing_and_terminal_shortcut.py` 联合 `test_claude_sdk_agent.py`、`test_openai_sdk_transport.py`、`test_message_understanding.py`、`test_assistant_identity.py`、`test_sdk_agent_route.py`、`LocalResultCard.test.tsx`、`messageFirstRouting.test.tsx`、`sdkIntentRouting.test.tsx` 与 `WpsAgentPanel.test.tsx` 覆盖：事件循环级常驻连接池同环复用与跨环/替身隔离、OpenAI 兼容与 Anthropic 双协议单轮直连零 `claude.exe` 子进程启动、各模型族非思考提示注入与 HTTP 400 自动剥离记忆（二次调用零重试）、配额耗尽（`MODEL_QUOTA_EXHAUSTED`）与输出截断（`MODEL_OUTPUT_LIMIT`）错误映射零密钥泄露、真实 `run_sdk_plan` 终结工具通过后仅触发 1 次上游模型请求即亚毫秒收口、流式截断错误在 SDK 非流式重试下不被覆盖、非数值列全空聚合 `structure.allNull = true` 脱敏透传，以及 `LocalResultCard` 对 `1×1` 全 `null` 结果隐藏「复制数值」按钮并平铺零数值告警。
+
+## 2026-12-01 写入回执单信封收拢与具体动作标题回归
+
+`packages/core/src/executionReceiptView.test.ts`、`packages/core/src/processPanel.test.ts`、`packages/core/src/composerPrimaryAction.test.ts`、`server/tests/test_sdk_agent_route.py`、`apps/excel-addin/src/components/TaskProgressTimeline.test.tsx`、`apps/excel-addin/src/messageFirstRouting.test.tsx`、`apps/excel-addin/src/excelWriteEndToEnd.test.tsx`、`apps/excel-addin/src/planInformationHierarchy.test.ts`、`apps/excel-addin/src/components/executionResultLayout.test.ts`、`apps/wps-addin/src/wpsPlanningResumeClosure.test.tsx` 与 `apps/wps-addin/src/WpsAgentPanel.test.tsx` 联合覆盖：常量/公式/清空/多步批次的具体动作标题生成、外层消息与副标题去重、`mergeTurnActivityLogs` 一问一卡过程合并、单步与多步运行态 `0.1s` 起跳实时总耗时与每步独立读秒、主流 AI 即停即消（`■ / 停止 / Esc` 收拢为单行 `已停止 · Xs` + 一键「重试」且输入框立即恢复 `↑` 发送）、琥珀黄「撤销本次执行」与绿色「保存为工具」双按钮同排收口，以及确认变更后不重复渲染底部反馈块。
+
+## 2026-12-01 双端「跟随当前」无感切表、同簿授权记忆与选表「确认」自愈回归
+
+`packages/core/src/authorizedTarget.test.ts`、`apps/excel-addin/src/hooks/useAuthorizedTarget.test.tsx`、`apps/excel-addin/src/hooks/useScopeSelection.test.ts`、`apps/excel-addin/src/excelWriteEndToEnd.test.tsx` 与 `apps/wps-addin/src/wpsScopeFollow.test.tsx` 联合验证：同一工作簿内 `auto`（「跟随当前」）模式来回切换工作表自动同步 `当前表 XXX` 且零弹窗、跨文件切换（`file_changed`）照常拦截、`manual` 固定多表模式外部删表在发送时照常阻断、弱证据宿主本会话同簿已授权表来回切换免重复确认（换簿立即清空），以及选表面板遇暂态核验不可用（`1 张不可用 · 暂时无法核实目标`）时点击「确认」主动刷新自愈并收起面板。
+
+## 2026-11-30 仿 Antigravity 里程碑流、四阶段 Python 代码微视窗、四态结果卡与「补充 / 停止」回归
+
+`packages/core/src/uiInformationArchitecture.test.ts`、`processPanel.test.ts`、`pythonCodeArtifact.test.ts` 与 `composerPrimaryAction.test.ts` 覆盖单步轻量流光与多步清单分级、`✦` 流光实时焦点派生、Python 四阶段代码编排（运行期 6 行深色微视窗 → 下一步自动收折芯片 → 完成顶栏一键代码抽屉）、`0 行` 空态与 `1×1 / 1×N / M×N` 四态结果分类，以及运行中「补充」（`QueuedSupplement` 分号合并、`↑` 取回编辑、只读完成自动派发与写入待审阅/澄清/换簿安全挂起）。组件与样式层由 `TaskProgressTimeline.test.tsx`、`PythonCodeBlock.test.tsx`、`wpsPythonMilestone.test.tsx`、`QueuedSupplementBar.test.tsx`、`wpsQueuedSupplement.test.tsx`、`LocalResultCard.test.tsx`、`ComposerPrimaryButton.test.tsx`、`ClarificationComposer.test.tsx`、`styles.test.ts`、`messageFirstRouting.test.tsx`、`wpsPlanningResumeClosure.test.tsx` 与 `WpsAgentPanel.test.tsx` 联合回归验证。
+
+## 2026-11-30 Windows 无控制台 SDK 子进程回归与候选包只读冒烟判据
+
+`server/tests/test_intent_explicit_range_preservation.py` 覆盖 `turn-9c5e7f7d5a4b4e60a5e2ad8a888a87a9` 复现（`B2:B3` 求和不注入「3 个单元格 / 无表头数据」）、非 `B2:B3` 二维范围（`C4:E7`、`D5:F8`）的范围保留与省略追问确定性格数校正，以及用户原话自身范围与数量矛盾时的澄清保留。`server/tests/test_claude_sdk_windows_no_window.py` 覆盖 `SubprocessCLITransport._check_claude_version` 与 `connect` 两个启动点的 `CREATE_NO_WINDOW` 注入，并在真实编译的 CUI 测试子进程及无控制台父进程 `pythonw.exe` 下验证标准输入输出往返、超时、取消、非零退出不泄露 stderr、SDK 错误结果映射以及可见控制台窗口数为 `0`。候选包只读冒烟判据单测位于 `outputs/windows-rc-20261130/smoke/test_smoke_acceptance.py`，覆盖发送前 `Saved=False` 且全程零写入放行、最终数值相同但发生业务写入判败、查询期 `Saved` 发生 `True → False` 单列异常判败，以及窗口观察器覆盖不完整记为「未验」。
+
+## 2026-11-29 单窗格点 `×` 后功能区重开审阅回归
+
+`excelWriteEndToEnd.test.tsx`、`wpsNativeSession.test.ts`、`WpsAgentPanel.test.tsx` 与 `test_wps_native_tail_receipt.py` 覆盖单窗格 `×` 关闭再从功能区打开的页面复用与新建页面两条路径、同加载项其他页面（功能区后台页、`focus.html`、`poc-dialog.html`、诊断路由及无最新启动令牌窗格）的凭据隔离、`EXCEL_BRO_WPS_RECOVERY_CARD=1` 与 `EXCEL_BRO_WPS_RETAIN_FROZEN=0` 同时设置时的优先级，以及 WPS 单格/多表 300 秒截止时间不延长。`Default` 交互桌面四轮独立测试簿、隔离写入计数包装器（`acceptance_backend.py`、`excel_front.mjs`）与三阶段值+写入计数联合审计见 `outputs/close-reopen-review-20261129/RUNBOOK.md`；不可将刷新、组件重挂载或自动化替身证据记作桌面点击通过。
+
+## 2026-11-27 Excel 固定值审阅接回
+
+从根目录分别运行 `npm run dev:server` 和 `npm run dev:addin`。前端通过既有登记路由声明 `reviewOnly`，写入前核对后端回执。验收用两个独立、已保存的新簿，在已回读并显示三颗审阅按钮后首次刷新。两轮都应找到同一执行、计划与动作恢复点，确认保留新值，放弃恢复原值，对照格保持原值。前端规范由 `excelWriteEndToEnd.test.tsx` 覆盖，后端使用 `test_execution_review.py` 验证正式 API 和 SQLite 中的写前、写后凭据与重复处置。
+
+## 2026-11-28 Excel 冷重开双视图
+
+重开后的双视图读取同一执行首写前保存在 WebView 本机的目标表画布，沿用工作簿、执行、计划、授权及目标表身份核对。动作级恢复点保留给撤销与放弃。完整画布缺失时禁用双视图并保持原审阅。普通窗格的正常和中断重开实机分别通过 11 项及 13 项核对。[分轮读回与回归](../outputs/sdk-a1-excel-number-format-20261128/DOUBLE-VIEW.md)
+
+## 2026-11-27 WPS 日常单卡与待审阅刷新
+
+`npm run start:wps` 读取 `config/wps-current-runtime.json`。当前选择在该后端进程中启用单张 v4 原生卡。首次构建请在 x64 MSVC 开发者 PowerShell 运行 `./native/wps-recovery-card/build.ps1`，随后执行 `npm run start:wps -- --check`。预检与宿主加载器共用版本及二进制摘要校验。启动后可从 `/api/wps/runtime-info` 核对 `recoveryCardVersion`。首次审阅回执、查询与重复提交均沿用原审阅期限。
+
+## 2026-11-26 来源失效通知回归
+
+WPS 正式 `getWpsPlanningTaskStatus → normalizeWpsPlanningStatus` 必须将服务端有效的64位检查点摘要转交调用方；缺失或格式错误保留 null、可重试，不能伪造。仅给组件的状态替身补字段不足以覆盖真实传输。11/26 单点实机发现该漏项后，已增加正式 getter + 原样 JSON 响应回归。两端新簿改源、继续、GET失效终态与刷新画面均已在隔离环境取证，日常仍未切换。
+
+`POST /api/turn/source-invalidated` 与 `PlanningSourceInvalidationRequest/Result` 为负向状态协议，两端使用共享 TypeScript 契约及服务端 Pydantic 模型。请求携带原暂停版本、检查点摘要、原来源指纹及宿主此刻核实的工作簿/授权/来源三态，不携带单元格原文。读取失败不得当作 `SOURCE_CHANGED`。新增测试应通过正式任务接口和临时 SQLite 断言终态及版本，覆盖重复通知、认领竞争、迟到通知、错簿/错任务/错检查点、另一笔仍可继续和写入执行数为零。
+
+组件层须验证通知未获回执时保留重试、刷新只读接回终态、停止卡不显示「已接续」或继续按钮。该层宿主/HTTP 替身证据不能记作桌面点击通过。本轮材料位于 `outputs/sdk-a1-source-terminal-20261126`；沿用已有 459 确认/放弃实机证据，不重复写入。隔离候选测试可复用安装好的 `.venv` 与工作区依赖；导出副本缺 `.venv` 时启动器用例会在环境预检提前退出，应补齐隔离候选的依赖入口后复跑，不修改用例断言。
+
+## 2026-11-25 组件升级：一行命令，且拒绝「同版本换行为」
+
+### 一、为什么不能靠「重新 build 一次」
+
+`csc` 输出**不是字节确定的**（MVID + 时间戳）：同一份源码连建两次，SHA256 就变。所以「登记的 DLL 是不是这份源码建的」用哈希根本答不了 —— 我用两次实测确认：同一份 `ReviewStrip.cs` 的两次构建产物是 `C4598EB0…` 与 `476DA722…`。
+
+更糟的是**版本漂移**：这轮之前反复重建都写同一个 `1.0.0.4`，`CodeBase` 指向的 DLL 内容换了而版本号没变，于是「组件已升级」与「代码还是旧的」在外部完全无法区分 —— 用户看到的「下次又不行」正是这条路。
+
+### 二、`upgrade.ps1` 的判据链
+
+```
+pwsh -NoProfile -File native/review-strip/upgrade.ps1 -Version 1.0.0.4 [-SkipBuild][-PlanOnly]
+```
+
+1. 源码 `AssemblyVersion` 必须**等于**参数（改行为就必须先改版本号，脚本先拦这一条）。
+2. `build.ps1` 构建 → 读构建产物版本，必须等于参数。
+3. 从注册表读当前 `CodeBase` 作为「上一版」。
+4. **已登记同一版**时比对 `…\Native\ReviewStrip\<ver>\source.sha256`（源码指纹，不是 DLL 哈希）：
+   - 一致 → `Already registered`，什么都不做；
+   - 不一致 → **抛错**，要求升版本号（重建的二进制永不覆盖已登记的那份，宿主可能已经加载了它）；
+   - 指纹缺失（手工暂存的老组件）→ 只补记基线，不说谎。
+5. 真升级：暂存到 `…\Native\ReviewStrip\<ver>\`（绝不原地覆盖）→ 要求 Excel / WPS 表格未运行 → `register.ps1 -UpgradeFromAssemblyPath -ExpectedSha256` → 回读 4 个类的 `Assembly` 与 `CodeBase`。
+
+本次实测：首跑 `Already registered … Plan only: would record the source fingerprint at …\source.sha256`；写基线后再跑只剩 `Already registered`（退出码 0）；把 `ViewportStrip.cs` 末尾加一行注释再跑 → 退出码 1、`Version 1.0.0.4 is already installed, but these sources differ…`，还原后 sha256 逐字节相同。
+
+### 三、旧组件的报错不再叫「无法与本机对比栏服务完成通信」
+
+`ConfigureSheets` 是 1.0.0.4 新成员，在旧组件上**属性访问本身**就抛（`AttributeError` / `DISP_E_MEMBERNOTFOUND` -2147352573 / `DISP_E_UNKNOWNNAME` -2147352570），而它抛在 `_call_component` 之外，于是冒到 API 层变 HTTP 500，面板只有「无法与本机对比栏服务完成通信」—— 真因（这台机器上还是旧组件）在界面上看不出来。
+
+`_review_strip_member()` 把成员访问、两种 COM 码、「成员在但不可调用」收敛成 `STRIP_COMPONENT_OUTDATED`，detail 带 `{stage:'member', member, required}`，`required` 读 `_COMPONENT_MEMBER_VERSION`（`ConfigureSheets → 1.0.0.4`）；**其它失败照原样抛**（一次临时 RPC 故障不能被说成「组件过旧」，那会把人骗去重装）。前端 `componentReasons` 翻成「本机对比栏组件版本过旧…请升级对比栏组件后重开 Excel。」。
+
+证据：服务端 2 用例（含 `NotAMethod` 分支）；后端全量 **2619 passed / 38 skipped**；反向变异 M1 删 `AttributeError` 分支、M2 删 `hresult` 分支、M3 `required` 改 `1.0.0.3`、M4 删不可调用分支 —— 每项**只让预期那一条**变红，还原后 `6bba58fc…a993` 相同。前端变异（删 `STRIP_COMPONENT_OUTDATED` 映射）同样只红预期一条。
+
+（`reg.exe` 被本机安全策略拦是环境噪声，不影响上述计数。）
+
+## 2026-11-25 双视图：条挂上几秒就断，以及条上没有「选哪张表」
+
+### 一、断开不是宽度问题（宽度那条已修，见下节）：租约判据比到了标签页
+
+实机 15:52:18 与 15:53:12 两次都是 `action=state code=STRIP_OWNER_CHANGED` —— 条**已经挂上**（截图里两侧条齐全、右侧有退出按钮），几秒后轮询把会话判死，`runNativeReviewStrip` 走 fallback 把面板拉回来（「原生对比条连接已中断，已恢复审阅面板。」）。
+
+真因在判据的两份口径：
+
+- `ExcelReviewStrip.command()` 里写得明明白白「Tabs may differ after entering comparison. Window ownership does not.」，只比 `_original_workbook`（工作簿路径哈希 + 有没有路径）。
+- 可紧接着调的 `WindowsExcelWindows.review_strip()` 比的是 `_window_metadata(...) != original`，而 `_window_metadata` 里**包含 `ActiveSheet` 的哈希**。进对比时两侧都激活过工作表（`select_copy_sheet` / `select_pair_sheet`），标签页一变，第一次轮询就 `STRIP_OWNER_CHANGED`。
+- 组件自己的 `VerifyPair. Identity()` 也只取 `ActiveSheet.Parent.FullName + Name` —— **组件认工作簿，服务端却认标签页**。
+
+修法：新增唯一判据 `same_window_owner(info, expected)`（窗口句柄 + 工作簿哈希 + 是否无路径 + 副本登记号），`review_strip` 在 `action != 'open'` 时用它，`open` 仍要求严格相等（配对身份正是那一刻建立的）。同时把失败留痕补成能读的形状：`window_facts()` 只说「哪个字段变了」（`workbook_changed` / `sheet_changed` / `review_copy_changed` / `described:false`），`command()` 的两次报错分别标 `stage: lease-owner` / `lease-copy` 并带上窗口数与副本候选数。
+
+**踩过的坑**：`test_tabs_can_change_but_replaced_copy_cannot_reuse_session` 早就写着「标签页可以变」，但那条用例的替身 `Native.review_strip` 直接返回 `'ready'`，把真路径里那条限制整个绕过去了 —— 替身证据不等于实机证据，这次正是被它掩盖的。
+
+### 二、条上没有「选哪张表」：把 WPS 那套导航移植到 Excel 条
+
+用户给的参照是 WPS 条右侧：`结果1 ▾` `‹` `1 / 3` `›` `← 退出双视图`。Excel 条此前只有退出按钮，而双视图期间聊天窗格是收起的，面板里的「展开选表」根本够不着 —— 多表任务只能看一张。
+
+- 组件（`native/review-strip/ReviewStrip.cs`，1.0.0.4）：右条加 `ComboBox` + `‹` + `i / n` + `›`，宽度沿用 WPS 的 `{58,42,58,90}`，从右往左排；`ReadState` 在用户点了别的表时返回 `navigate:<index>`，并**停在上一次已核实的那张**上把导航全部禁用，直到宿主回执。
+- 线上格式：表清单用 `"<len>:<name>"` 连写（`3:汇总表3:会员表3:订单表`），不用 SafeArray —— 双接口传数组要额外 VARIANT 约定，出错时 HRESULT 还说不出是哪一段。两端各有一份实现，各自有用例钉同一个字符串。
+- 后端：`/open` 可带 `sheets`/`selected`，挂条成功后立刻下发清单（配不上就整体关掉 —— 条显示一张、实际对比另一张比没有条更难查）；`/state` 把 `navigate:N` 翻成 `requestedSheet: <名字>`，**不在服务端切表**；新增 `/configure` 接收回执（清单必须与租约逐字相同，`selected` 必须在清单里）。
+- 前端：`useCompactComparison` 把「清单 + 当前表 + 切表动作」作为第 5 个参数交给适配器；`compactReviewPane` 读到 `requestedSheet` 后先走完整那条已验证的切表（`review.compare` → `switchExcelBeforeComparison` → `select_copy_sheet`，重算并复核两侧视口），成功后才 `POST /configure` 回执。**切失败就不回执**：条上说切了、实际没切，比报错更难查。
+
+### 三、证据
+
+- 原生自测（`native/review-strip` 的构建脚本 + 控件自测程序）：PASS，含导航顺序 `[picker][previous][counter][next][exit]`、点选只交一次序号、待回执期间回到已核实那张并全禁用、窄条 `FitsContent=false`、清单解析/编码往返与五种非法输入。截图 `native-right-control-navigation.png`。
+- 后端 2617 passed / 38 skipped；Excel 前端 2067 passed；WPS 1591 passed；`tsc --noEmit` 通过。
+- 反向变异（一次一个，还原后逐字节 sha256 相同）：S2 删挂条前的 hide、S3 删外层 show、S4 宽度改成收起后量、S5 挂条层不判「已收起」；R1 轮询仍比标签页、R2 `same_window_owner` 忽略工作簿、R3 副本侧失败只剩泛化码；N1 切表后不回执、N3 单表也下发清单、N4 把 navigate 当非法响应、N5 挂条不下发清单、N7 回执不校验清单 —— 每一项都只让预期那条变红。
+
+### 四、未验（必须先做的两步）
+
+1. ~~**后端重启**~~ **已做**：8765 重新拉起后 `openapi.json` 里 `/api/office/review-strip/configure` 出现了（重启前只有 `open` / `state` / `close`）。
+2. **组件升级：卡在宿主在跑**。1.0.0.4 已 stage 到 `%LOCALAPPDATA%\Programs\Excel Bro\Native\ReviewStrip\1.0.0.4\`（sha256 `F025109A…282E6DA4`）。只读试算 `register.ps1 -PlanUpgrade` 给出：`Version 1.0.0.4 / PreviousVersion 1.0.0.3 / ClassesVerified 4 / CanUpgrade false / RunningHosts EXCEL(11356)` —— 基线（4 个 COM 类）逐项对得上，唯一不放行的就是「Excel 还在跑」。必须关掉 Excel、处理掉未保存的对比副本之后再跑升级（`-UpgradeFromAssemblyPath …\1.0.0.3\… -ExpectedSha256 …`），然后重开 Excel。
+3. 真机：多表任务点双视图 → 条上出现表名与 `i / n` → 点下一张 → 两侧同时切到那张表，条上位置同步；退出双视图后，面板里的「正在对比」与条一致。
+
+**截图这件事本身也是个坑**：`DrawToBitmap` 走 `WM_PRINTCLIENT`，主题化 `ComboBox` 不响应，截出来是「下拉框里空白、只剩一个 ▾」—— 看上去就像没配上表名。现在改成「把条塞进无边框窗口真实显示一帧 → `PrintWindow(..., PW_RENDERFULLCONTENT)` 抓窗口自己的合成结果 → 上下各留一段底色再存」，并且抓完采样像素，颜色少于 5 种就直接抛（空白截图等于没有证据）。
+
+### 五、别用裸 uvicorn 重启后端（为此白费了一次执行）
+为了应用 `/configure` 我直接把 8765 用 `python -m uvicorn server.app.main:app …` 拉起来，结果下一次任务直接「执行失败 / 消息理解未完成」，任务记录里那句是 `Claude SDK 会话目录必须是仓库外的绝对路径。`。
+
+原因不在代码：`CLAUDE_AGENT_SDK_STATE_DIR` 只在 `scripts/start_claude_sdk_server.ps1` 里设置（`%LOCALAPPDATA%\ExcelBro\ClaudeAgentSdk`），裸 uvicorn 没有它，`_state_dir()` 直接拒，托管连接的 `agentAvailable` 变成 false，规划根本发不出去。
+
+- 判据：`GET /api/models` 里 `agentAvailable` 全为 false 且 `agentUnavailableReason` 提到会话目录 —— 就是这件事，别去查模型 Key。
+- 重启一律走脚本：`pwsh -NoProfile -File scripts/start_claude_sdk_server.ps1`（它会先拒绝在 8765 已占用时启动，所以先停旧进程）。
+- 另外：换后端进程后**必须重开任务窗格**，旧窗格的心跳/分析引用都不跨进程。
+
+### 六、422 被面板说成「无法与本机对比栏服务完成通信」
+
+组件升级后第一次真机点双视图，面板只有「对比栏未能打开，已返回原表。无法与本机对比栏服务完成通信。」。读后端 access log 才看见真相：
+
+```
+POST /api/office/review-strip/open HTTP/1.1 422 Unprocessable Content
+```
+
+**根本没到 COM**。原因在前端：`compactReviewPane` 里写的是 `selected: navigation?.selected ?? sheets[0]`，而 `??` 不挡空串 —— 面板第一次挂条时还不知道「当前对比表」，`useCompactComparison` 传下来的是 `''`，于是请求体成了「3 张清单 + 空 selected」。服务端 `_validate_sheet_names` 的判据是「`selected` 必须在清单里」，空串不在 ⇒ 整个 `/open` 被拒。
+
+改法（改生产者，不放宽判据）：`preferred = navigation.selected || copy.original.name`，`sheets.includes(preferred) ? preferred : sheets[0]`。屏幕上此刻真正在看的是原表那张，所以先认它；它不在清单里再退第一张 —— 但**永远送清单内的一个值**。
+
+- 离线复现（不碰宿主）：`NativeReviewStripOpen(sheets=[3 张], selected='')` → `Value error, 当前对比表不在清单里。`
+- 新用例 `never sends an empty or out-of-list selected sheet with the sheet list`（空串 / 原表那张 / 清单外名字 三档）；变异「改回 `??`」只让这一条红，还原后逐字节 sha256 相同（`5b58c7fd…0f9fbaa`）。
+- **可诊断性缺口（部分已改）**：`HTTP_4xx` 仍一律被映射成「无法与本机对比栏服务完成通信」，把「服务端明确拒绝了我们的请求」说成「连不上」—— 422 那条不再靠这段文案兜底（生产者不发空 `selected`），但这条映射本身还在。已知的具体码走 `componentReasons` / `windowShapeReasons`（前者新增 `STRIP_COMPONENT_OUTDATED`），主文案才能说出「升级组件」；服务端新加的码要记得同时登记进前端这张表，否则又退回「通信失败」。
+- 这条 422 发生在进 COM 之前，1.0.0.4 的第一次真机点击已由 21:12 那次「正常了」覆盖（双视图挂上、左侧标记生效）。
+
+## 2026-11-25 双视图：左侧「修改前」也要标出变更区域
+
+实机：右侧原表 E2 有浅黄标记，左侧「修改前 · 执行前副本」同一格是空白 —— 双视图只能从右边看出改了哪里，对照时反而要来回找。
+
+**为什么左侧没有**：两侧的标记根本不是一套东西。右侧是执行时用 Office.js 在原表上打的**条件格式规则**（`resultReviewMarkers.ts`，带随机 nonce 公式、可精确清理）；左侧副本是**前端现造的一次性 xlsx**（`buildBeforeReviewWorkbook`），文件里只有单元格值和格式，条件格式自然不存在。WPS 那边反而是相反口径（`clearReviewMarksFromCopySheet` 专门把副本上的标记清掉）—— 因为复制工作表会把 CF 规则一起带过来，那是"残留"而不是"标记"。
+
+**做法**：把标记写进副本文件本身，而不是去改单元格填充。
+
+- `manualReviewFile.ts`：`styleTable()` 多一份 `dxfs` 注册表，`beforeReviewSheetXml()` 在 `mergeCells` 之后写 `<conditionalFormatting sqref="…"><cfRule type="expression" dxfId="N" priority="k"><formula>TRUE</formula></cfRule></conditionalFormatting>`（元素顺序按 CT_Worksheet，写错顺序 Excel 直接打不开）。
+- 配色读共享的 `REVIEW_MARK_COLORS`；**样式判据不另写一份**，仍由 `reviewMarkStyleForPlan` 决定：与 `setFill` 相交的区域只画边框，否则底色 + 边框。右侧怎么标，左侧就怎么标。
+- 不碰单元格的 `s`：副本记录的执行前格式证据（`saved_review_format` 那一路）不受影响；标记随副本文件一起消失，不需要像右侧那样记归属、也不需要清理。
+- **按整份计划算，不是只算当前这张表**：副本一次建好，切表只激活（`switchExcelBeforeComparison` 不重建），所以 `copyMarks` 必须在过滤成当前表之前算（`const comparisonActions = plan.actions`）。
+- 区域读不懂（不是明确 A1）就跳过；配色非法（`REVIEW_MARK_COLORS` 不成 `#rrggbb`）也跳过 —— 一块不标，好过一份打不开的副本（打不开会被当成"执行前根本没数据"）。
+
+**证据**
+- 用例 +5：`manualReviewFile.test.ts` 三条（条件格式而非单元格填充、`setFill` 区域只画边框且 priority 递增、按表分发且跳过不可解析区域）；`excelNativeComparison.test.ts` 两条（副本种子里确有 `conditionalFormatting`；`beforeCopyMarks` 覆盖整份计划而不是当前表）。
+- 反向变异：把 `buildBeforeReviewWorkbook(…, copyMarks)` 改回不传 → 只有集成那条变红，还原后逐字节 sha256 相同。
+- 结构外证：导出 `marked-copy.xlsx`，openpyxl 读回 `D6 / expression / formula TRUE / dxf fill FFFFF3B0 / left border thin`，且 `D6` 的值仍是执行前的 99、`zipfile.testzip()` 为空。
+- 全量 Excel 前端 2073 passed / 9 skipped；`tsc --noEmit` 通过（顺带修掉 `compactReviewPane.test.ts` 里 5 处 `openCalls()[0][1].body` 的 possibly-undefined —— 之前那条"tsc 通过"是管道给 `tail` 后看的 `$?`，其实一直是红的）。
+- **真机**：用户 21:12 确认"正常了"（退出双视图再点一次后左侧出现标记；本次没有留截图，按口头确认记账，不算截图证据）。仍未单独核对的两点：①在条上点 `›`/下拉换表时两侧是否同步、条上位置是否跟着变；②截图里右侧原表的**金色边框**一个像素都扫不到（只有底色），左侧是按 dxf 写了 `thin` 边框的 —— 下次对照时看两侧是否一致；若右侧仍无边框，那是 Office.js 条件格式边框那一侧的问题，与副本无关。
+
+## 2026-11-25 未保存双视图：格式不再「一降级就全丢」
+
+实机反馈是「格式不统一」：手动改过表头底色/字色/行高但没保存，AI 改另一格后打开双视图，左侧副本整片掉色、行高也回去了。原因是未保存时保存格式接口拒绝，实时格式读取只对「单格、无合并、无公式、默认行高」开放，其余退回仅内容口径。
+
+现在实时格式读取覆盖整块画布，并改用「整块→二分」而不是逐格：
+
+- 判据：`Range.Interior.Pattern` 对同质区域给真实值、对混合区域返回 `Null`。填充是「无填充」还是「纯白填充」只有它能分开（两者报出来的颜色都是白），所以读取器**只问 Pattern**，颜色仍取自前端那次画布捕获，不产生第二份格式清单。
+- 真机数据：逐格 `Cells.Item(r,c).Interior.Pattern` 是 3 ms/格（1024 格 26 s，4096 格 27.6 s）；二分后 40×6 是 43 ms / 33 次宿主调用，4096 格 159 ms。`Value(11)` 只要 19 ms，但矩形内有合并时会重复行、丢掉值和公式 —— 不能当证人。
+- 合并与公式不再需要排除：块级回答与它们无关。
+- 二分有调用预算 `maxLivePatternReads`（400）；每格都不同的表会在预算处抛错并退回仅内容口径。
+- 降级文案逐项写：填充证明不了时字色一起回默认（白字压白底＝文字消失），行高/边框/对齐是刚读回并复核过的，照旧保留 —— 所以只说「填充与字色未能核实」，不再谎称行高也丢了。
+
+路由与能力名同步：`live-simple-format` → `live-format`，`read_live_simple_format` → `read_live_format`，`maxLiveSimpleCells`(128) → `maxLivePatternCells`(20000) + `maxLivePatternReads`(400)。
+
+反向确认（一次一个 SEED，还原后逐字节 sha256 相同）：客户端不问宿主（`liveEligible` 恒假）→「keeps the unsaved header fills…」红；行高退回默认（`standardRows` 恒真）→ 白字白底用例的 `ht="30"` 红；服务端把填充一律报 Solid → 纯白/无填充用例与 Unsupported 用例红；把自定义行高报成标准行 → 行高用例红；不校验「Solid 但无颜色」→「refuses a fill it cannot paint」红。
+
+实机待验（尚未做）：独立测试簿手动改表头底色/字色/行高（其中一格纯白填充、一格完全不填充），**不保存**，让 AI 改另一格，打开双视图，给出写入前与打开后的同一区域截图；并单独核对左右等宽、顶部「修改前／修改后」窄栏、聊天窗格收起。
+
+## 2026-11-25 多表双视图仍打不开：窗格停靠把 XLDESK 压窄，条放不下退出按钮
+
+实机（15:26:13，多表任务点「双视图对比」）：面板只有「对比栏未能打开，已返回原表」+「Excel 未能载入本机原生对比栏」，`detail` 里才看得见真正原因。本机日志 6 次点击全是同一个码：
+
+```
+open / STRIP_BUTTON_CLIPPED  rects: copy [0,0,1440,1704]  original [1440,0,2880,1704]
+```
+
+rects 是 DPI 虚拟化后的物理像素（200% ⇒ 两个窗口各 720×852 逻辑像素）。**不是多表特有问题**，是「聊天窗格停靠在原表窗口里」这个常态。
+
+真机制：条挂在 XLDESK 里，原表窗口停靠聊天窗格时容器宽 = 窗口宽 − 窗格宽（实测约 113 逻辑像素）；组件 `FitsContent` 要求 caption + 6 + 按钮(152×scale) + margin 全放下，DPI 192 下需 ≥551 物理像素。窗格一停靠就必然不够。
+
+旧实现的错在**顺序**：先挂条、失败后再收窗格、再重挂一次。可挂条成功之后窗格本来立刻就要收起 —— 停靠只是途中一站；而且组件的 `OpenCore` 第一次进来就 `DeletePanes()` 过，第二次是陈旧会话，报的往往不再是那个明确的宽度码（实测同一秒退化成 `STRIP_UNAVAILABLE`，什么也说明不了）。所以现在：**先收起窗格，再挂，而且只挂一次**。
+
+- 收起之前先量窗格自己的宽度（`window.innerWidth`）：`STRIP_ADDIN_NOT_DISCOVERED` 那条「两侧已定位」回退视图要的是**停靠时**的占用宽度，收起之后 innerWidth 已经不是它了。
+- 谁收起谁负责放回：`runNativeReviewStrip` 的 `hidden` 标志在 `read()` **之后**才置位，读状态就失败时它不会把窗格放回 —— `compactOfficeReviewPane` 外层必须补一次 `show`。
+- 挂条那一层的 `hide` 改成「已收起就跳过」，否则窗格会被收两次。
+
+覆盖与反向确认（一次一个 SEED，还原后逐字节 sha256 相同）：删掉挂条前那次 `hide` → `openCalls` 期望 1 次与「pane back」红；删掉读状态失败后的 `show` → 「leaving the pane hidden」红；宽度改成收起后量（等价量不到 0）→ 「measured fallback pane width」的 `occupiedPaneWidthCssPx: 420` 红；挂条层不再判断「已收起」→ 同一批「pane back」红。`excelNativeComparison.test.ts` 的事件序列期望随之改为 `['pair','hide','open','state','viewport','close','show']`（窗格必须在 `open` 之前收起），`excelWriteEndToEnd.test.tsx` 那四条面板出口用例不再断言「没碰过窗格」，改为断言「收起的次数 = 放回的次数」。
+
+实机待验（尚未做）：重载任务窗格后对多表任务再点一次双视图，取写入前与打开后同一区域截图。**残留风险**：`hide()` 返回后 XLDESK 的尺寸是否已经生效没有可观测的事实（`innerWidth` 量的是窗格自己）—— 若真机上第一条还是 `STRIP_BUTTON_CLIPPED`，那就说明这里存在时序竞争，需要另想「不靠等待」的判据，而不是加重试。
+
+## 2026-11-25 双视图副本「表头文字消失」：白字白底，不是没复制
+
+实机：原生对比条终于挂上后（见下节），左侧「修改前·执行前副本」第 1 行（表头「会员编号/会员/金额」）看不到文字，右侧原表正常，数据行左右一致。
+
+**先前的解释是错的**：曾把这一行读成「快照矩形从第 2 行开始」。实际 `captureExcelBeforeResult` 算 `address` 时会把动作范围与**已用区域**取并集再取外框（`excelNativeComparison.ts` 先塞 `usedAddress` 再取 min/max），表头行本来就在快照里，`beforeReviewSheetXml` 也逐格写了它的值与格式。
+
+真机制：保存格式不可用时会退回「仅内容」口径（`CONTENT_COMPARISON_SCOPE`），那段代码删掉了 `format.fill`（底色按默认白），**却保留字色**。表头正是白字压深底 ⇒ 副本里成了白底白字 ⇒ 看起来「文字消失」。这也是为什么只有表头那一行「消失」：其余行是黑字。
+
+判据：内容口径下颜色对比不再可信，字色必须跟着回默认 —— 宁可颜色不像，也不能让字看不见；「少字」会被当成数据缺失，比配色不一致严重得多。
+
+改动：`excelNativeComparison.ts` 的 else 分支在删 `fill` 的同时删 `format.font.color`；口径文案当时改为「双视图保留执行前的单元格内容。未核实的填充、字色和行高使用默认显示。」（2026-11-25 起改为「…内容、行高、边框和对齐；填充与字色未能核实，改用默认显示。」——行高不再被抹掉，见上节）。回归用例 `excelNativeComparison.test.ts`「keeps white-on-dark header text readable…」用真宿主替身走「保存格式拒绝 → 仅内容」这条路，断言副本 XML 里表头内容还在、样式里不再有 `FFFFFFFF`；变异（把 `delete cell.format.font.color` 换掉）恰好让该用例红在 `expected '#FFFFFF' to be undefined`。
+
+未验：真实面板点击下的这一行 —— 需要再点一次双视图确认表头可见。
+
+## 首次保存与普通计划卡回归
+
+用首次保存前 `document.url` 为空的 Excel 替身验证单格任务。原卡保留「未写入」和下一步，保存及重开窗格后旧计划仍不执行。回归核对旧并排审阅按钮、个人工具占位按钮和计划登记均未出现，宿主写入为零。已有文件身份的用例继续覆盖执行后双视图、确认零重写与放弃恢复。Excel 和 WPS 只读规划回归均模拟错误返回可执行计划并验证它只作为文字展示。
+
+清理旧副本写回后，用两端面板回归核对写入一次、确认零重写和放弃恢复。副本测试使用真实写前快照，覆盖重排不写表、旧副本身份和安全关闭。运行 `node scripts/check_manual_review_file.mjs` 可用 openpyxl 独立核对合成执行前副本的单元格值、文本类型及格式。下方提到副本试算后写回的用例和变异编号属于历史记录。
+
+格式动作的独立账本回归使用 `npm run test:wps-format-ledger`。合成 WPS 宿主具备稳定 SId，HTTP 只连当轮临时回环后端。WPS 完成回执复用服务端已有的 `verified` 三态字段，值限定为布尔值或空，单元格矩阵仍然拒绝。回归核对真正的待审阅和确认状态、确认零重写、撤销后读回和服务端拒绝超额登记。
+
+## 2026-11-25 日常入口原生对比条漏载：登记交付与自愈
+
+11 月 24 日日常入口点「双视图对比」返回 409 `STRIP_ADDIN_NOT_DISCOVERED` 后退回宽侧栏。本机对照确认宿主**只在启动时**按登记列出 COM 加载项，之后 `COMAddIns.Update()` 只新增、不找回：登记前启动的 Excel（PID 28680，10:17 启动）在写入登记后 `Update()` 立即 5 项→6 项；把宿主键删掉后同一进程仍保留 6 项。因此「同一安装、日常打开或复用进程漏载」不是会话缓存，而是那一刻登记不完整；产品安装包此前既不携带也不登记该组件（`build_installer.ps1` 只 stage 前端/清单/证书/install_tasks，文档也写着「通用安装包尚未自动部署」），缺项时宿主不报错，面板只能退回宽侧栏。
+
+改动：`build_installer.ps1` 构建并 stage `Native\ReviewStrip\<version>\ExcelBro.ReviewStrip.dll` 与 `register.ps1`；`install_tasks.ps1` 安装末尾 `-Ensure`、卸载 `-Unregister`（缺组件/缺脚本即安装失败）；`register.ps1` 新增 `-Ensure`（只补缺键与悬空 `CodeBase`，指向另一份存在文件时保留）与 `-Unregister`（只删指向给定文件的键，别处拥有的整体跳过）；`server/app/native_review_strip_registration.py` 只读判定 + 唯一写入口，`excel_window_layout.review_strip` 在缺项时先修登记再让宿主刷新，失败只多一行日志、不改变缺项结论。
+
+本机实机证据（`outputs/excel-daily-strip-registration-20261125/`）：登记完整时，文件关联打开独立测试簿复用 PID 28680，`COMAddIns` 6 项且含固定 ProgID；删掉宿主键后同一进程仍列 6 项（单向刷新），`-Ensure` 用服务端同一函数把缺口 `64:host-key`/`32:host-key` 补回、两个类保留原指向、`RemainingGaps` 为空；`-Unregister` 指向另一份同组件文件时两个视图均报 `owned-elsewhere`、注册表未被改动。悬空 `CodeBase` 实验先失败后修正：整视图「保留」会把悬空那一项一起跳过，改为逐类判定后 `State=repaired`。
+
+未完成：真正的「双击 .xlsx + 无 Excel 在跑」新进程样本需要用户当前待审阅结束后再取（`/x` 与自动化实例都测过：`DispatchEx` 实例 `COMAddIns` 恒为 0，`/x` 被并入既有进程）；面板内「双视图对比 → 两窗等宽 → 单击退出回同一待审阅」的整屏验收未做，仍需用户在自己工作簿上决定确认或放弃后再从独立簿复测。后端 207 项、打包守卫 18 项通过。见[专项](NATIVE_REVIEW_STRIP_2026-11-14.md#开发与安装)。
+
+### 同日续：登记补齐后仍打不开，原因是失败原因被折成一句
+
+登记修好、用户重启后仍然失败，日志只有 `open → STRIP_COMPONENT_UNAVAILABLE`，界面只有「Excel 未能载入本机原生对比栏」。分段探针在同一进程读到 `Connect=True` / `Object` 有值 / `ProtocolVersion=1` / `FactoryReady=True`，说明组件是好的。补上组件调用的原因提取后，临时实例（另起 8799）复现出 `component-call code=STRIP_PAIR_NOT_LEFT_RIGHT`：组件 `VerifyPair` 用 DWM 物理可见边缘判定「左副本、右原表」，两窗没真正并排时它自己会说原因，而这句话以前被折成「组件不可用」。
+
+改动：`_call_component` 统一出口 + `_component_code` 从 COM 异常取 `STRIP_*`，命中白名单才原样上报（`STRIP_PAIR_NOT_LEFT_RIGHT` / `STRIP_FRAME_UNAVAILABLE` 已加入，未命中仍折成 `STRIP_COMPONENT_UNAVAILABLE`）；`Connect` 后读 `Object` / `FactoryReady` 改为有界等待（1.5 s / 1.0 s），冷连接不再被误判；前端 `safeStripCodes` 同步并各自给中文原因，`STRIP_PAIR_NOT_LEFT_RIGHT` 不走「两侧已定位」的退出（那条只在视野复核通过时成立）；失败码落 `%LOCALAPPDATA%\Excel Bro\logs\native-review-strip.jsonl`。
+
+复验：`outputs/excel-daily-strip-registration-20261125/open_pair_trial.py` 同一份代码，未并排 → 409 `STRIP_PAIR_NOT_LEFT_RIGHT`；左右各半屏 → `200 ready → state ready → close closed`。后端 34 项、前端 9 项、`tsc --noEmit` 通过；两处变异各自只让预期用例变红。
+
+**注意**：改的是 Python/TS，运行中的 8765 与 3000 必须重启才会加载；面板上再点一次才有新的 `component-call code=` 可读。另有一处组件侧缺陷已定位未修：`OpenCore` 的 `DeletePanes()` 在 `VerifyPair()` 之前、`state` 只在之后才写，上一次会话成功后这次 `VerifyPair` 失败会留下「`ready` 但没有条」，重试直接 `STRIP_BUSY`。
+
+### 再续：泛化码不够用，失败记录补阶段
+
+重启后端（11:48:59，新代码）后用户再点一次，日志仍只有 `STRIP_COMPONENT_UNAVAILABLE`；而七分钟后用同一个后端、同一个 Excel 进程跑脚本，未并排得 `STRIP_PAIR_NOT_LEFT_RIGHT`、并排得 `200 ready → close closed`。**链是通的**，问题在「面板那对窗口」或「组件就绪段」，这两者在只有一个泛化码时无法区分。
+
+改法：`WindowLayoutError(code, detail)` 带上 `stage` / `step` / `reads` / `error` / `hresult`，`open_pair` 再附服务端读到的两个 DWM 矩形与 `pid`；`record_failure` 把 `detail` 写进同一行 JSONL，**HTTP 响应与界面文案不变**（坐标与句柄只出本机）。白名单补 `STRIP_OWNER_CHANGED`（前端早有文案），`STRIP_INVALID_REQUEST` 仍折并在注释里写明理由。判据：泛化码必须附阶段，否则下一次排查仍靠猜。
+
+### 三续：真原因是退出按钮被聊天窗格挤掉
+
+第三次点击（14:01:55）第一次带上阶段：`stage=call / STRIP_BUTTON_CLIPPED`，两个窗口矩形是标准左右半屏。条挂在 `XLDESK` 里占一行，宽度就是 XLDESK 客户区宽；聊天窗格停靠在原表窗口内，把 XLDESK 压到 ≈240 物理像素，而 `StripControl.FitsContent` 要 ≥551（caption 217 + 6 + button 304 + margin 12，DPI 192）。脚本能过是因为它的窗口里没有窗格 —— 这同时解释了「脚本成功、面板三连失败」。
+
+修复在 `compactReviewPane.ts`：`STRIP_BUTTON_CLIPPED` 时先收起聊天窗格再挂一次（窗格在挂条成功后本来立刻就要收起），重试再失败才放回窗格并报「窗口太窄」；其余失败路径一律不动。`STRIP_BUTTON_CLIPPED` 进服务端白名单与前端 `safeStripCodes`。组件侧对窄窗口的容错（窄时收 caption / 图标按钮）需要重编 DLL，未做。
+
+量法留档：`outputs/excel-daily-strip-registration-20261125/measure_strip_fit.py`，必须 `SetProcessDpiAwarenessContext(-4)` 后再 `GetClientRect`，否则量到的是逻辑像素，和 `SetWindowPos` 用的物理像素不是一套。
+
+## 2026-11-24 Excel 未保存修改的双视图回归
+
+`excelNativeComparison.test.ts` 覆盖保存格式接口拒绝后仍保留真实执行前画布，以及复读变化、恢复点不完整和目标工作表被替换时的保护。`excelWriteEndToEnd.test.tsx` 通过真实面板代码及宿主和网络替身验收未保存修改的单格及多格任务，检查对比副本的旧值、原表的新值和零新增业务写入，也核对续跑后以原恢复点显示的原始值。桌面复验使用独立的本机文件，保存一次后手工编辑但不再保存，从普通面板执行多格写入，再实点双视图。
+
+## 2026-11-24 Windows 原生对比条卸载回归
+
+在独立构建目录运行 `native/review-strip/test.ps1`。用真实 Win32 合成窗口验证在窄条注册后再添加一个宿主子类回调，退出后仍能收到宿主消息，后装回调仍保留，视口恢复原高度。以已登记 DLL 和候选 DLL 跑同参数对照，保留宿主替身与实机的区分。真实宿主用独立簿验证同一副本重复进出、滚动和正常关闭。部署候选时核对固定注册归属及宿主实际 `ImplementationVersion`，保留恢复中的文档和待审阅。运行中旧恢复进程不能用作新 DLL 的验证。
+
+日常 3000/8765 的普通 Excel 新簿已复验原生组件 1.0.0.3。连接返回 `0x80070002` 时，先核对当前 `CodeBase` 能否由 .NET Framework 读取。此轮同一已校验 DLL 的 `%20` 写法失败，字面空格写法通过。正常双视图及下一进程按需连接均已验，空白后台退出仍待定位。[本机证据](../outputs/excel-strip-daily-103-20261124/RESULT.md)
+
+升级前以 `native/review-strip/register.ps1 -PlanUpgrade` 核对固定版本、摘要、两种注册表视图及共享类的宿主状态。分别记录登记、发现、连接、实际版本和挂载证据。恢复进程和正常启动分别观察。禁止以刷新注册、改变加载方式或解除禁用作为恢复模式验收。[部署与复验](NATIVE_REVIEW_STRIP_2026-11-14.md#开发与安装)
+
+## 2026-11-23 Excel 原生对比条发现回归
+
+`excelWriteEndToEnd.test.tsx` 验证已排列且目标视野有效、同步滚动未确认时仍进入原生条协议，单次退出回到同一审阅，未重放写入。对照覆盖不同 Excel 实例、排列失败、视野验证失败。组件缺失时保留首屏退出和同步说明。使用真实面板与宿主及网络替身，Windows 桌面原生条实机待验。
+
+2026-11-24 补充：`excelWriteEndToEnd.test.tsx` 核对原生项缺失且视野复核成功时使用窗格里的退出按钮，退出后回到同一次审阅，重进复用副本且不重复执行。另核对窗口归属失配、视野未通过时仍返回原表。桌面复验须使用普通窗格和确实缺少该组件的 Excel 进程。
+
+普通入口曾在刷新后仍返回 `STRIP_ADDIN_NOT_DISCOVERED`。核实时使用相同的启动方式。在 `useCompactComparison.test.ts` 中覆盖挂载拒绝、缺少可用退出控件、停放失败与旧任务迟到的回执。实机验收观察左侧修改前、右侧修改后、聊天收起，再单击右上角退出回到同一审阅。
+
+分别验证已经发现的组件直接使用、缺项刷新后重新绑定、COM 代理断开后重新取窗、刷新后仍找不到组件、窗口被替换、轮询与退出不触发刷新。排查时先比较已登记的固定 ProgID 和真实进程的 `COMAddIns` 集合，再核对 Connect、实际版本及挂载结果。不同进程的发现结果单独记录。发现成功只能验证入口就绪。
+
 ## 2026-11-16 WPS 当前候选单入口
+
+2026-11-21：WPS 原生尾步回执丢失已用实际路由/worker 内存夹具先红后绿；3/3 完整回读只接回原审阅，不显示继续卡或重写。可用审阅渲染后才自动 inspect 确认收件，正常收到/处置后不留 owner 挡同簿下一任务；TS/Python 同步 reviewReceipt 可选字段，部署需同批更新后端与 WPS 前端。定向后端 86 项、前端会话 18 项、正常根面板替身 3 项和 WPS 构建通过；未切服务、未补普通面板实机，不计②③。补验应截住最终回执并真实断页，核对同任务待审阅与零新增 setter；旧现场保持。[实现、反例和日志](WPS_A1_TAIL_RECEIPT_2026-11-21.md) 后续已补专属真 ET 协议接回：三格各一次、接回零新增 setter、对照999不变；六项全量均通过（Excel2134、WPS1617、后端2559，双端构建及编译通过），仍不计普通 UI 或②③。
 
 2026-11-20 `native/wps-recovery-card/build.ps1` 默认生成 `build/v3/ExcelBro.WpsRecoveryCard.xll` 及实现版本3的摘要清单，Python适配器核实固定路径、摘要和版本。旧ET的版本1/2不替换。`wpsNativeSession.recoveryCardSeconds=120` 现在表示原生证明按钮实际可操作的累计秒数；`recoveryCardMaxWaitSeconds=600` 为总等待硬上限，另受原会话寿命约束；`recoverySummarySeconds=960` 覆盖等待及300秒审阅回收。原生预算在原UI线程计量，前台不符或按钮物理点被遮挡时不累计；间隔超过1秒不按可操作时间计入。独立实机验收必须跨过旧120秒并通过正常UI/正规辅助功能继续，明确操作者；不得用后端继续注入冒充按钮证据。窗口定向捕获可含后台窗口，需同时记录前台与物理命中。[证据](../outputs/wps-a1-card-visibility-20261120/STATUS.md)
 
@@ -47,6 +332,10 @@ Windows Excel 默认改为左右各半：替身须覆盖偶数/奇数工作区�
 ## 2026-11-12：409 诊断必须保留第一失败阶段
 
 测试覆盖首次失败阶段、错误码/HRESULT脱敏、前后端同一requestId、未知或旧响应不编造字段、窗口对象未取得与实际未保存分流；失败零自动重试、零业务重放。普通窗口桥默认吞异常兼容不变，仅source-format显式保留底层异常。全量及原生边界见[记录](FORMAT_409_DIAGNOSTIC_2026-11-12.md)；旧首次409无细分响应，禁止拿当前200追认修复通过。诊断版加载与新独立簿业务复验分两阶段，后者须先有确定根因修复。
+
+## 2026-11-23：Excel 简单未保存画布回归
+
+`live-format`（原 `live-simple-format`，2026-11-25 改名并扩展到整块画布）复用 `source-format` 的本机 Origin、哈希、坐标与格式回执。兼容缺少此路由的旧后端。验证需覆盖独立 Excel 16 工作簿在保持未保存时返回默认自动行高、无填充和实心白色。含合并、公式、自定义或隐藏行、复杂填充和读取期间发生变化的反例：合并/公式/自定义或隐藏行现在**能**读（有 FakeRange 用例与真机探查），复杂填充与读中变化仍不能生成近似副本。正常面板验证应使用匹配的新前后端和独立合成簿，核对改前与改后内容、原文件保存状态及改动前后的执行次数。
 
 ## 2026-11-12：FF1 实机差异回归
 
@@ -2031,6 +2320,8 @@ npm run dev:addin
 
 前端地址是 `https://localhost:3000`。
 
+日常入口使用上面的 Vite 配置。断页验收有独立的工作簿绑定、写前拦截和回执停点，优先使用独立清单与端口。如果为了验证普通入口而临时接管 3000，验收收尾时先核实写入已经结束，再恢复日常前端。用 GET 核实 3000 实际提供的 `/src/excel.ts` 没有 `/__a1/guard`，`/src/api.ts` 没有指向 `/a1-api`，`/functions.js` 返回 JavaScript。已经打开的窗格重新加载后才会使用新模块。
+
 ### 终端 3：旁加载 Excel
 
 ```powershell
@@ -2382,19 +2673,27 @@ Excel 当前工作簿与文件夹模式目前仍使用固定值，不能写成�
 开始菜单、确认、进度和完成页面，默认目录为
 `%LOCALAPPDATA%\Programs\Excel Bro`，但允许用户修改。
 
+Windows 构建需要 Visual Studio x64 C++ 构建工具、Office 互操作程序集及同时包含
+项目后端依赖、PyInstaller 和 cryptography 的 Python 环境。可直接给
+`packaging/build_installer.ps1` 传入 `-PythonPath`、`-Version`、`-WorkDirectory` 和
+`-OutputDirectory`。冻结器从模块导入关系收集后端，显式数据只包括运行能力配置和
+原生 WPS 组件，另带 SDK 原生 CLI。两端生产前端、Excel 原生对比组件及入口清单进入暂存。
+编译前运行冻结自检，输出 `.exe` 和 SHA-256 文件。安装时才在当前用户限制访问的
+`tls` 子目录生成证书和私钥，旧版安装目录中的同名根级文件会清理。
+安装运行时默认在用户数据根目录的 sdk 子目录管理 Claude Agent SDK 会话，并保留
+显式的 CLAUDE_AGENT_SDK_STATE_DIR。冻结自检使用临时合成连接验证托管 SDK 解析，
+不调用模型。Windows 包装入口默认启用 WPS 单原生卡，允许使用原有环境开关关闭。
+宿主匹配和登记范围见 [Windows WPS 发布候选](WINDOWS_WPS_RELEASE_2026-11-28.md)。
+
 Office 加载项清单的 `<Version>` 必须至少为 `1.0.0.0`，并包含顶层 `IconUrl`
 和 `HighResolutionIconUrl`；构建脚本会在冻结运行时前检查这些要求。需要做完整
 兼容性验证时，运行
 `node node_modules\office-addin-manifest/cli.js validate apps/excel-addin/manifest.xml`
 调用 Microsoft manifest 验证服务。
 
-安装过程会自动创建
-`\\<电脑名>\ExcelBroAddins` 本机共享并注册到 Office 可信加载项目录，同时写入
-`HKCU\Software\Microsoft\Office\16.0\Wef\Developer\{清单 Id}` 直连注册（与
-`office-addin-debugging` 旁加载相同）。使用实际计算机名而不是 `localhost`，
-以兼容只枚举标准 UNC 服务器名的 Office 版本。创建共享需要一次 UAC 管理员授权。
-安装后完全退出并重开 Excel，**Excel Bro** 标签会直接出现在功能区，普通工作簿
-可用，无需再在“共享文件夹”里手动添加。卸载时 Inno Setup 会移除该注册值。
+Windows 安装程序将 `\\<电脑名>\ExcelBroAddins` 注册为 Office 可信共享目录，并登记该目录下 Excel Bro 的“已添加”状态。创建共享需要一次 UAC 授权。安装后重开 Excel 即可从功能区打开普通窗格。
+
+从开发旁加载切到安装版时，Excel 可能同时留有同一清单 ID 的两份自定义函数记录。删除 `Wef\Developer` 中该 ID 的登记值后，Excel 仍可能提示“一个或多个加载项无法安装自定义函数”。安装脚本同时核对 `WEF\CustomFunctions\v*\Registry\<来源>\<清单 ID>\properties.json` 的加载项 ID 和开发来源，再清理该记录及其链接。验证时从安装版功能区打开临时簿，输入 `=EB.EMPTY(" ")` 应返回 `TRUE`，并检查 Excel 状态栏。
 
 卸载入口由 Inno Setup 注册到 Windows“已安装的应用”和开始菜单。标准卸载器会先
 要求用户确认，再请求一次 UAC 删除本机共享；UAC 被取消或共享删除失败时卸载会
@@ -3874,6 +4173,8 @@ Excel 和 WPS 在输入框附近显示可关闭的执行结果查询提醒。「
 
 验收时先让 A 簿查询返回错误，核对两个直接可见的按钮与待处理计数。关闭后切表并完整重开 A 簿，再用同名不同路径或不同名的 B 簿复验隔离。两窗格先后关闭不同记录时，后写的一方须保留已保存的关闭偏好。重查只读现有查询，再按原身份守卫展示真正的待审阅或恢复入口。Excel 通过重查恢复审阅时跳过写入条件格式。自动化与实机证据见 [分端验收](../outputs/execution-lookup-20261118/RESULT.md)。
 
+同名簿回归还应让 A 有可继续的断点，并在 B 的发现响应返回前核查 A 的操作入口已收起。用独立合成簿完成 B 自有任务后，回到 A 应找回原执行。审阅回执迟到时验证当前身份、原租约和两本簿的内容写入数。WPS 另检查公开索引和原窗格私有凭据按路径摘要持有及各自清理，并复跑旧单条记录的匹配路径。
+
 ## 2026-11-18：跨工作簿审阅高亮
 
 Excel 和 WPS 按工作簿完整身份和随机条件格式公式分别保存高亮归属，新建记录同时绑定实际执行 ID。旧记录迁移时保留原始条目，缺少执行 ID 的旧标记保持原样。
@@ -3883,3 +4184,18 @@ Excel 和 WPS 按工作簿完整身份和随机条件格式公式分别保存高
 清理失败提示和关闭偏好按宿主、工作簿及执行 ID 共享。重试仅清理高亮。主动点历史里的「查看变更」时，异簿提示采用已核实的完整路径。
 
 已有会话仍保留旧版跨簿启动提示的原始记录。两端消息流仅隐藏与旧系统提示精确匹配且没有任务归属的历史系统行。用户引用和任务历史照常显示。Excel 实机首屏及记录留存见 [补验](../outputs/review-mark-ownership-20261118/RESULT.md#excel-同一历史会话的首屏复验)。
+
+## 2026-11-26 WPS 单格计算写前核验
+
+正式结果编译器把规范化计划摘要保存在本机结果登记项内，原生桥核对同任务与同打开簿的授权，再核对该摘要、来源凭据和仍有效的引用。单格计算准备与首次 commit 都执行核验。`test_wps_native_session.py` 覆盖相同数值但错误凭据、目标变化、不同任务、准备后来源变化及引用失效，均保持目标为空且业务与恢复写入为零。另覆盖 JSON 整数与浮点等值往返、重复提交不重写和已验证恢复点撤回。
+
+普通窗格实机材料位于 `outputs/wps-calculated-final-20261126`。使用既有隔离 3991 入口及独立 8937 后端，逐轮生成新合成簿，经实际 SDK 和正式结果编译后自动执行。截图与独立宿主读回分列，`writeCalls` 与 `restoreCalls` 为桥内计数。测试中的引用失效使用已有一次性过期探针。首次确认轮发现来源表仍活动导致对比拒绝，修复为首写前恢复准备激活持有的目标表，后续新簿验证双视图与单击退出。
+
+## 2026-11-29：WPS 工作表删除关闭重开后原地撤销回归
+
+`server/tests/test_worksheet_checkpoint_native.py` 与 `server/tests/test_worksheet_restore.py` 覆盖：WPS 首次删除仍强制 `hostWindowId` 实例匹配；原工作簿关闭后在新 `et.exe` 进程（新 `Hwnd`/`PID`）重开可不篡改历史 `hostWindowId` 完成原地撤销；同名异路径工作簿、双 WPS 实例/ROT 重复候选、可见兄弟窗口不可读及同路径无关替换簿均在写入前停止且零写入；重复撤销保持幂等。双端普通窗格纯删表关闭重开与原地撤销实机材料位于 `outputs/sdk-a1-structure-live-20261129`。
+
+## 2026-12-01：双端暂停/取消双轨闭环与实时思考流调试边界
+
+- `TaskProgressEvent.thinking`（`ThinkingStreamEvent`）必须在 `server/app/models.py`、`apps/excel-addin/src/contracts.ts` 与 `config/capabilities.json`（`thinkingStream`）三处同步维护，并走 `main.py` SSE 投影 + `_withhold_python_code` 落盘前剥离 `delta` / `text`（`textRetained = false`），严禁将模型思考正文写入 SQLite 检查点账本。
+- 双端在未进入工作表写入/回读阶段同时保留「暂停」（保留原需求与断点续跑能力）与「取消 / 取消任务」（收拢为 `▸ 已取消 · Xs` + 一键 `重试`，恢复输入框普通发送态）；改写相关流程后须同时通过 `messageFirstRouting.test.tsx`、`TaskProgressTimeline.test.tsx`、`wpsPlanningPauseCard.test.tsx`、`wpsPlanningResumeClosure.test.tsx`、`wpsActivityLog.test.ts` 与 `server/tests/test_thinking_stream.py`。

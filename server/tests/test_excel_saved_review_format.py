@@ -103,6 +103,22 @@ def test_api_contract_origin_no_paths_no_values(monkeypatch):
     assert mocked.call_count==1
 
 
+def test_live_route_reuses_metadata_contract_and_origin_check(monkeypatch):
+    from test_excel_window_layout import client
+    import server.app.main as main
+    request = {'workbookPathHash':'a'*64, 'worksheetNameHash':'b'*64,
+               'startRow':1, 'startColumn':1, 'rowCount':1, 'columnCount':1}
+    response = {'version':1,'rows':[{'height':13.5,'customHeight':False,'hidden':False}],
+                'fills':[[{'pattern':'None'}]]}
+    mocked = Mock(return_value=response)
+    monkeypatch.setattr(main.excel_window_layout, 'saved_review_format', mocked)
+    url = '/api/office/review-layout/live-format'
+    assert client().post(url, json=request).json() == response
+    assert client().post(url, json={**request, 'values':[[123]]}).status_code == 422
+    assert client(origin='http://localhost:3987').post(url, json=request).status_code == 403
+    mocked.assert_called_once_with(ExcelSavedReviewFormatRequest.model_validate(request), live=True)
+
+
 def test_api_failure_retains_safe_stage_code_and_correlation_without_exception_text(monkeypatch, caplog):
     from test_excel_window_layout import client
     import server.app.main as main

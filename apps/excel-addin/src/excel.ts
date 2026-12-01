@@ -2993,7 +2993,8 @@ export async function executeAction(
   allowedExternalFiles?: ReadonlySet<string>,
   signal?: AbortSignal,
   onProgress?: (update: ActionProgressUpdate) => void,
-  targetIdentity?: {evidence: NonNullable<AnalysisPlan["targetWorksheetEvidence"]>; workbookIdentity: string; authorizedNames: readonly string[]; beforeMutation?:()=>Promise<void>}
+  targetIdentity?: {evidence: NonNullable<AnalysisPlan["targetWorksheetEvidence"]>; workbookIdentity: string; authorizedNames: readonly string[]; beforeMutation?:()=>Promise<void>},
+  onContentAssignment?: () => void
 ): Promise<VerificationCriterion[] | void> {
   if (action.type === "deleteWorksheet") {
     const existing = context.workbook.worksheets.getItemOrNullObject(action.sheet);
@@ -3429,6 +3430,7 @@ export async function executeAction(
     case "writeValues": {
       assertRectangularValues(action.values);
       const target = sheet.getRange(action.range);
+      onContentAssignment?.();
       target.values = action.values;
       return;
     }
@@ -3456,11 +3458,14 @@ export async function executeAction(
         target.load("rowCount,columnCount");
         await context.sync();
         const r1c1 = action.formulaR1C1;
-        target.formulasR1C1 = Array.from({ length: target.rowCount }, () =>
+        const formulas = Array.from({ length: target.rowCount }, () =>
           Array.from({ length: target.columnCount }, () => r1c1)
         );
+        onContentAssignment?.();
+        target.formulasR1C1 = formulas;
         return;
       }
+      onContentAssignment?.();
       target.formulas = action.formulas;
       return;
     }
@@ -6949,7 +6954,12 @@ export async function executePlan(
       let undoRange: ExecutionUndoSnapshot["ranges"][number] | null = null;
       // 本动作的宿主观测：只在成功路径报一次，失败路径由 catch 兜底报一次。
       let hostWriteReported = false;
-      let flushesBeforeAction = hostFlushes;
+      let flushesBeforeAction: number | undefined;
+      const beginWriteObservation = () => { flushesBeforeAction = hostFlushes; };
+      const observedWrites = () => ({
+        hostWriteCalls: flushesBeforeAction === undefined ? 0 : hostFlushes - flushesBeforeAction,
+        mutatingCalls: flushesBeforeAction === undefined ? 0 : 1
+      });
       let undoCollected = false;
       let deletedCapture: Awaited<ReturnType<typeof captureDeletedWorksheet>> | null = null;
       const actionUndo: ActionUndoCollector = {
@@ -7038,9 +7048,9 @@ export async function executePlan(
         }
         if (plan.targetWorksheetEvidence) await assertOfficeTargetWorksheets(context, plan.targetWorksheetEvidence,
           currentOfficeWorkbookIdentity() ?? "", plan.actions.map(a=>a.sheet), options.authorizedSheetNames);
-        // 窗口起点：撤销快照的读取刷新不算本动作的写入。
-        flushesBeforeAction = hostFlushes;
         if (index === 0) await sampleFormatPhase('immediately-before-first-action-write');
+        // 内容赋值从实际 setter 起计，授权、身份和维度读取也会调用 sync。
+        if (action.type !== "writeValues" && action.type !== "writeFormulas") beginWriteObservation();
         const actionCriteria = await executeAction(
           context,
           action,
@@ -7065,7 +7075,8 @@ export async function executePlan(
             }),
           plan.targetWorksheetEvidence ? {evidence:plan.targetWorksheetEvidence,
             workbookIdentity:currentOfficeWorkbookIdentity() ?? "",authorizedNames:options.authorizedSheetNames,
-            beforeMutation:protectPendingTargets?()=>assertOfficePendingTargets(plan,operationId,options.authorizedSheetNames,index):undefined} : undefined
+            beforeMutation:protectPendingTargets?()=>assertOfficePendingTargets(plan,operationId,options.authorizedSheetNames,index):undefined} : undefined,
+          beginWriteObservation
         );
         if (actionCriteria) dynamicCriteria.push(...actionCriteria);
         await context.sync();
@@ -7096,8 +7107,7 @@ export async function executePlan(
           options.onHostWrite?.({
             actionIndex: index,
             actionType: action.type,
-            hostWriteCalls: Math.max(hostFlushes - flushesBeforeAction, 0),
-            mutatingCalls: 1,
+            ...observedWrites(),
             outcome: "written",
             readback: options.recovery ? "verified" : "not_applicable"
           });
@@ -7139,14 +7149,14 @@ export async function executePlan(
            * 这一条是"认领后、写入前失败不能被统计成已写入"的依据。
            */
           hostWriteReported = true;
+          const counts = observedWrites();
           try {
             options.onHostWrite?.({
               actionIndex: index,
               actionType: action.type,
-              hostWriteCalls: Math.max(hostFlushes - flushesBeforeAction, 0),
-              mutatingCalls: 1,
+              ...counts,
               outcome:
-                hostFlushes > flushesBeforeAction
+                counts.hostWriteCalls > 0
                   ? "failed_after_write"
                   : "failed_before_write",
               readback: "not_applicable",

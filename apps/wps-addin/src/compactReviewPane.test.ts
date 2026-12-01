@@ -38,7 +38,8 @@ it('uses the native pair and restores the same pane without creating a WebDialog
   component.ReadState.mockReturnValue('exit_requested');
   await vi.advanceTimersByTimeAsync(1500);
   expect(exit).toHaveBeenCalledOnce();
-  await restore?.();
+  if (typeof restore !== 'function') throw new Error('Expected the WPS pane restore callback');
+  await restore();
   expect(pane.Visible).toBe(true); expect(component.CloseComparison).toHaveBeenCalledOnce();
 });
 it('refuses native mount when COM is absent and leaves the pane visible', async () => {

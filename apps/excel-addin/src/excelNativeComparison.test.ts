@@ -1,11 +1,10 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import type { AnalysisPlan, CellValue } from "./contracts";
-import { captureExcelBeforeResult, showExcelBeforeResult, switchExcelBeforeComparison, assertExcelNativeComparisonUnchanged, closeCompatReviewCopy, closeExcelNativeComparison, compareExcelNativeCommittedResult, excelNativeReviewMode, nativeComparisonPlanIssue, stageExcelNativeComparison } from "./excelNativeComparison";
+import { beforeCopyMarks, captureExcelBeforeResult, showExcelBeforeResult, switchExcelBeforeComparison, closeCompatReviewCopy, closeExcelNativeComparison, nativeComparisonPlanIssue, type ExcelNativeComparison } from "./excelNativeComparison";
 import { nativeColumnName } from "./nativeReviewFile";
 import { parseExplicitA1Rect } from "./planCore";
 import { readSeedEntries as unzipSeed } from "./nativeReviewTestHelpers";
-import { currentOfficeWorkbookIdentity, captureWorkbookSourceFingerprint, executePlan } from "./excel";
-import { ExcelReviewLayoutVersionError } from "./api";
+import { currentOfficeWorkbookIdentity } from "./excel";
 import {ExcelSavedFormatError} from './excelSavedFormatFailure';
 import {ExcelReviewLayoutError} from './excelReviewLayoutFailure';
 import {compactOfficeReviewPane} from './compactReviewPane';
@@ -17,18 +16,8 @@ beforeEach(() => { layout.prepare.mockReset().mockRejectedValue(new Error('unava
   layout.close.mockReset().mockResolvedValue({status:'closed', layoutVersion:4, copyClosed:true, recoveryCopyPath:'E:/recovery/review-copy.xlsx'}); });
 
 const plan = (actions: AnalysisPlan["actions"] = [{ type: "writeValues", sheet: "Ledger", range: "C2:C3", values: [["LOCAL_PRIVATE_SENTINEL"], ["done"]] }]): AnalysisPlan => ({ id: "p", title: "Update", summary: "Update", assumptions: [], warnings: [], actions });
-/**
- * 带**生产形态来源锚点**的计划。
- *
- * 写闸门要求写了固定值的计划必须能说出"它是按哪一版源算出来的"，所以这里用产品
- * 自己的读取器在"计划生成那一刻"读一次 —— 与 App 给桥绑定记的那枚同一个口径。
- * 本文件里只有真的要跑 `executePlan` 的用例需要它。
- */
-const anchoredPlan = async (actions?: AnalysisPlan["actions"], sheets: string[] = ["Ledger"]): Promise<AnalysisPlan> => ({
-  ...plan(actions),
-  sourceFingerprintSheets: [...sheets],
-  sourceFingerprint: await captureWorkbookSourceFingerprint(sheets)
-});
+
+
 const load = () => undefined;
 function host() {
   const writes: string[] = [], colors: string[] = [], windows: any[] = [];
@@ -138,17 +127,152 @@ function host() {
 }
 afterEach(() => vi.unstubAllGlobals());
 describe("native authorized copy", () => {
-  it('retains structured 409 through preparation and reports its code without any cell write',async()=>{
+  it.each([false, true])('keeps the original canvas after the unsaved-format refusal (concurrent edit: %s)', async changed => {
     const h=host(); (Office.context as any).platform='PC';
-    const failure={code:'FORMAT_DOCUMENT_UNAVAILABLE',diagnostic:{requestId:'12345678-1234-1234-1234-123456789abc',
-      stage:'document-binding' as const,exceptionType:'com_error',errorCode:null,hresult:-2147418111}};
-    layout.saved.mockReset().mockRejectedValueOnce(new ExcelSavedFormatError(failure));
+    const getRange = h.original.getRange;
+    h.original.getRange = (address: string) => ({...getRange(address), select: vi.fn()});
+    h.original.activate = vi.fn();
+    h.context.workbook.worksheets.getItemOrNullObject = () => h.original;
+    layout.saved.mockReset().mockImplementationOnce(async () => {
+      if (changed) h.original.getRange = (address: string) => {
+        const range = getRange(address);
+        return {...range, values: range.values.map((row: CellValue[]) => row.map(() => 777))};
+      };
+      throw new ExcelSavedFormatError({code:'FORMAT_SOURCE_NOT_SAVED', diagnostic:null});
+    }).mockRejectedValueOnce(new ExcelSavedFormatError({code:'FORMAT_UNAVAILABLE', diagnostic:null}));
     const before=await captureExcelBeforeResult(plan(),['Ledger']);
-    expect(before).toHaveProperty('comparisonFailure',failure);
-    await expect(showExcelBeforeResult(before,currentOfficeWorkbookIdentity()!,plan(),['Ledger']))
-      .rejects.toThrow('FORMAT_DOCUMENT_UNAVAILABLE');
-    expect(h.createWorkbook).not.toHaveBeenCalled();
+    if (changed) {
+      expect(before).toHaveProperty('comparisonUnavailable', expect.stringContaining('发生变化'));
+      expect(h.createWorkbook).not.toHaveBeenCalled();
+    } else {
+      expect(before).toHaveProperty('comparisonScope', expect.stringContaining('填充与字色'));
+      await showExcelBeforeResult(before,currentOfficeWorkbookIdentity()!,plan(),['Ledger']);
+      const copy = unzipSeed(h.createWorkbook.mock.calls[0][0])['xl/worksheets/sheet1.xml'];
+      expect(copy).toMatch(/<c r="C2"[^>]*><v>99<\/v><\/c>/);
+      expect(copy).toContain('Input');
+    }
+    // 一次问磁盘、一次问宿主：未保存时两条都要问，不能拿"没保存"当"没有格式"。
+    expect(layout.saved).toHaveBeenCalledTimes(2);
     expect(h.writes).toEqual([]);expect(h.colors).toEqual([]);
+  });
+  it('keeps white-on-dark header text readable when the fills cannot be verified', async () => {
+    // 实机症状：左侧副本第 1 行看起来「文字消失」。底色按默认白、字色却保留白，
+    // 就成了白底白字 —— 内容一直在，只是看不见。内容口径下字色必须回默认。
+    const h = host(); (Office.context as any).platform='PC';
+    const white = {format: {font: {name: 'Arial', size: 11, bold: true, color: '#FFFFFF'}}};
+    h.original.getRange('A1:C1').setCellProperties([[white, white, white]]);
+    const getRange = h.original.getRange;
+    // 表头行是用户拖高过的：降级时这 30 磅是刚读回来并复核过的证据，不该跟着丢。
+    h.original.getRange = (address: string) => {
+      const base = getRange(address);
+      return {...base, select: vi.fn(), getRow: (index: number) => {
+        const row = base.getRow(index);
+        if (index === 0) { row.format.rowHeight = 30; row.format.useStandardHeight = false; }
+        return row;
+      }};
+    };
+    h.original.activate = vi.fn();
+    h.context.workbook.worksheets.getItemOrNullObject = () => h.original;
+    layout.saved.mockReset().mockRejectedValueOnce(new ExcelSavedFormatError({code:'FORMAT_SOURCE_NOT_SAVED', diagnostic:null}))
+      .mockRejectedValueOnce(new ExcelSavedFormatError({code:'FORMAT_UNAVAILABLE', diagnostic:null}));
+    const before = await captureExcelBeforeResult(plan(),['Ledger']);
+    const scope = (before as {comparisonScope?: string}).comparisonScope ?? '';
+    // 只说真丢了什么：行高是从这个窗口读回来并复核过的，不能再谎称它也丢了。
+    expect(scope).toContain('填充与字色未能核实');
+    expect(scope).toContain('行高');
+    expect(scope).not.toContain('行高未能核实');
+    const captured = before as Extract<typeof before, {values: CellValue[][]}>;
+    expect(captured.properties[0][0].format?.font?.color).toBeUndefined();
+    await showExcelBeforeResult(before, currentOfficeWorkbookIdentity()!, plan(), ['Ledger']);
+    const files = unzipSeed(h.createWorkbook.mock.calls[0][0]);
+    // 表头内容还在（不是没复制），但样式里不该再有白字。
+    expect(files['xl/worksheets/sheet1.xml']).toContain('Key');
+    expect(files['xl/styles.xml']).not.toContain('FFFFFFFF');
+    expect(files['xl/worksheets/sheet1.xml']).toContain('ht="30"');
+  });
+  it('refuses a fill it cannot paint rather than exporting it as flat white', async () => {
+    // 宿主说"这格有底色"却报不出颜色：照抄就会得到一个纯白格子，比降级更失真。
+    const h = host(); (Office.context as any).platform='PC';
+    const getRange = h.original.getRange;
+    h.original.getRange = (address: string) => ({...getRange(address), select: vi.fn()});
+    h.original.activate = vi.fn();
+    h.context.workbook.worksheets.getItemOrNullObject = () => h.original;
+    const blank = [{pattern: 'None'}, {pattern: 'None'}, {pattern: 'None'}];
+    layout.saved.mockReset().mockRejectedValueOnce(new ExcelSavedFormatError({code:'FORMAT_SOURCE_NOT_SAVED', diagnostic:null}))
+      .mockResolvedValueOnce({version: 1 as const,
+        rows: Array.from({length: 3}, () => ({height: 16, customHeight: false, hidden: false})),
+        fills: [[{pattern: 'Solid'}, {pattern: 'Solid'}, {pattern: 'Solid'}], blank, blank]});
+    const before = await captureExcelBeforeResult(plan(),['Ledger']);
+    expect((before as {comparisonScope?: string}).comparisonScope).toContain('填充与字色未能核实');
+    expect((before as Extract<typeof before, {values: CellValue[][]}>).properties[0][0].format?.fill).toBeUndefined();
+  });
+  it('keeps the unsaved header fills, font colours and row heights the host still shows', async () => {
+    // 实机症状：改完表头没保存就让 AI 改另一格，左侧副本整片掉色、行高也回去了。
+    // 未保存只说明磁盘上没有证据，不说明窗口里没有格式。
+    const h = host(); (Office.context as any).platform='PC';
+    const header = [
+      {format: {font: {name: 'Arial', size: 12, bold: true, color: '#FFFFFF'}, fill: {color: '#1F3864'}}}, // 深底白字
+      {format: {font: {name: 'Arial', size: 12, bold: true, color: '#000000'}, fill: {color: '#FFFFFF'}}}, // 纯白填充
+      {format: {font: {name: 'Arial', size: 12, bold: true, color: '#000000'}}},                          // 完全无填充
+    ];
+    h.original.getRange('A1:C1').setCellProperties([header]);
+    const getRange = h.original.getRange;
+    h.original.getRange = (address: string) => ({...getRange(address), select: vi.fn()});
+    h.original.activate = vi.fn();
+    h.context.workbook.worksheets.getItemOrNullObject = () => h.original;
+    const blank = [{pattern: 'None'}, {pattern: 'None'}, {pattern: 'None'}];
+    layout.saved.mockReset().mockRejectedValueOnce(new ExcelSavedFormatError({code:'FORMAT_SOURCE_NOT_SAVED', diagnostic:null}))
+      .mockResolvedValueOnce({version: 1 as const,
+        rows: [{height: 30, customHeight: true, hidden: false},
+               {height: 16, customHeight: false, hidden: false},
+               {height: 16, customHeight: false, hidden: false}],
+        fills: [[{pattern: 'Solid'}, {pattern: 'Solid'}, {pattern: 'None'}], blank, blank]});
+    const before = await captureExcelBeforeResult(plan(),['Ledger']);
+    // 证据齐了就不该再挂一句"降级"提示。
+    expect(before).not.toHaveProperty('comparisonScope');
+    const captured = before as Extract<typeof before, {values: CellValue[][]}>;
+    // 深底与纯白都是 Solid，无填充是 None：这一对不许合并。
+    expect(captured.properties[0][0].format?.fill?.pattern).toBe('Solid');
+    expect(captured.properties[0][1].format?.fill?.pattern).toBe('Solid');
+    expect(captured.properties[0][2].format?.fill?.pattern).toBe('None');
+    expect(captured.properties[0][0].format?.font?.color).toBe('#FFFFFF');
+    expect(captured.layout?.savedRows?.[0]).toEqual({height: 30, customHeight: true, hidden: false});
+    await showExcelBeforeResult(before, currentOfficeWorkbookIdentity()!, plan(), ['Ledger']);
+    const files = unzipSeed(h.createWorkbook.mock.calls[0][0]);
+    expect(files['xl/worksheets/sheet1.xml']).toContain('ht="30"');
+    expect(files['xl/styles.xml']).toContain('FF1F3864');
+    expect(files['xl/styles.xml']).toContain('FFFFFFFF');
+  });
+  it('marks the changed region on the before copy so the left pane also shows where the change is', async () => {
+    // 实机：右侧 E2 有浅黄标记，左侧同一格空白 —— 双视图只能从右边看出改了哪里。
+    const h = host(); (Office.context as any).platform = 'PC';
+    const getRange = h.original.getRange;
+    h.original.getRange = (address: string) => ({...getRange(address), select: vi.fn()});
+    h.original.activate = vi.fn();
+    h.context.workbook.worksheets.getItemOrNullObject = () => h.original;
+    layout.saved.mockReset().mockRejectedValueOnce(new ExcelSavedFormatError({code:'FORMAT_SOURCE_NOT_SAVED', diagnostic:null}))
+      .mockRejectedValueOnce(new ExcelSavedFormatError({code:'FORMAT_UNAVAILABLE', diagnostic:null}));
+    const write = plan([{type:'writeValues', sheet:'Ledger', range:'C2:C3', values:[['LOCAL_PRIVATE_SENTINEL'],['done']]}]);
+    const before = await captureExcelBeforeResult(write, ['Ledger']);
+    await showExcelBeforeResult(before, currentOfficeWorkbookIdentity()!, write, ['Ledger']);
+    const files = unzipSeed(h.createWorkbook.mock.calls[0][0]);
+    // 标记写在副本自己的 sheet XML 上：条件格式（删规则即消失），不是单元格填充。
+    expect(files['xl/worksheets/sheet1.xml']).toContain('<conditionalFormatting sqref="C2:C3">');
+    expect(files['xl/styles.xml']).toContain('FFFFF3B0');
+    expect(files['xl/styles.xml']).toContain('FFB8860B');
+    // 副本内容没被动：还是执行前那一份。
+    expect(files['xl/worksheets/sheet1.xml']).toMatch(/<c r="C2"[^>]*><v>99<\/v><\/c>/);
+  });
+  it('collects the mark regions from the whole plan, not only the sheet being compared', () => {
+    // 副本一次建好、切表不重建，所以只算当前这张表就会让别的表的变更区在左侧"消失"。
+    expect(beforeCopyMarks([
+      {type:'writeValues', sheet:'Ledger', range:'C2', values:[[1]]},
+      {type:'writeValues', sheet:'Summary', range:'D9', values:[[2]]},
+      {type:'writeValues', sheet:'Summary', range:'D9', values:[[3]]},
+    ])).toEqual([
+      {sheet:'Ledger', range:'C2', style:'fill+border'},
+      {sheet:'Summary', range:'D9', style:'fill+border'},
+    ]);
   });
   it('captures exact saved format on Windows before any setter, with identity rechecked', async () => {
     const h=host(); (Office.context as any).platform='PC';
@@ -161,6 +285,44 @@ describe("native authorized copy", () => {
     expect(before.properties[0][0].format?.fill?.pattern).toBe('None');
     expect(layout.saved).toHaveBeenCalledWith(currentOfficeWorkbookIdentity(),'Ledger',1,1,3,3);
     expect(h.writes).toEqual([]);expect(h.colors).toEqual([]);
+  });
+  it.each([false, true])('uses a bounded live snapshot for one unsaved literal edit (concurrent edit: %s)', async changed => {
+    const h = host();
+    (Office.context as any).platform = 'PC';
+    h.original.activate = vi.fn();
+    h.context.workbook.worksheets.getItemOrNullObject = () => h.original;
+    const write = plan([{type:'writeValues', sheet:'Ledger', range:'C1', values:[[123]]}]);
+    const getRange = h.original.getRange;
+    const initial = (address:string) => {
+      const range = getRange(address);
+      return {...range, select:vi.fn(), getCellProperties: () => ({
+        value: range.getCellProperties().value.map((row:Excel.CellProperties[]) => row.map(cell =>
+          ({...cell, format:{...cell.format, fill:{...cell.format?.fill, color:'#FFFFFF'}}}))),
+      })};
+    };
+    h.original.getRange = initial;
+    layout.saved.mockReset().mockRejectedValueOnce(new ExcelSavedFormatError({code:'FORMAT_SOURCE_NOT_SAVED', diagnostic:null}))
+      .mockImplementationOnce(async () => {
+        if (changed) h.original.getRange = (address:string) => {
+          const range = initial(address);
+          return {...range, select:vi.fn(), values: range.values.map((row:CellValue[]) => row.map(() => 777))};
+        };
+        return {version:1, rows:Array.from({length:3}, () => ({height:16,customHeight:false,hidden:false})),
+          fills:Array.from({length:3}, () => [{pattern:'None'},{pattern:'Solid'},{pattern:'None'}])};
+      });
+    const before = await captureExcelBeforeResult(write, ['Ledger']);
+    expect(layout.saved).toHaveBeenLastCalledWith(currentOfficeWorkbookIdentity(), 'Ledger', 1, 1, 3, 3, true);
+    expect(h.writes).toEqual([]);
+    if (changed) {
+      expect(before).toHaveProperty('comparisonUnavailable');
+      expect(h.createWorkbook).not.toHaveBeenCalled();
+      return;
+    }
+    if ('sheets' in before || 'comparisonUnavailable' in before) throw new Error('missing live snapshot');
+    expect(before.layout?.savedRows?.[0]).toEqual({height:16,customHeight:false,hidden:false});
+    expect(before.properties[0][1].format?.fill?.pattern).toBe('Solid');
+    await showExcelBeforeResult(before, currentOfficeWorkbookIdentity()!, write, ['Ledger']);
+    expect(h.createWorkbook).toHaveBeenCalledOnce();
   });
   it.each(['not saved','unsupported fill','sheet replaced'])('does not manufacture a format-faithful copy when %s',async reason=>{
     const h=host(); (Office.context as any).platform='PC';
@@ -187,180 +349,30 @@ describe("native authorized copy", () => {
     expect(h.context.workbook.styles.getItemOrNullObject).toHaveBeenCalledWith('Normal');
     expect(h.writes).toEqual([]);
   });
-  it('uses the bounded bridge to explicitly enable scrolling even on the Desktop 1.1 path', async () => {
-    const h = host(), ticket = {token:'T'.repeat(43),layoutVersion:3};
-    layout.prepare.mockResolvedValue(ticket);
-    const session = await stageExcelNativeComparison(plan(), ['Ledger']);
-    expect(layout.prepare).toHaveBeenCalledWith(session.workbookIdentity, 'Ledger', session.copySheetName);
-    expect(layout.arrange).toHaveBeenCalledWith(ticket);
-    expect(session.windowLayout).toBe('arranged');
-    expect(session.synchronousScrolling).toBe('enabled');
-    expect(h.writes.every(write => write.startsWith('copy:'))).toBe(true);
-  });
-  it("creates a separate copy, applies the real plan there, colors changes and requests native compare; discard never writes original", async () => {
-    const h = host(), fetch = vi.fn(); vi.stubGlobal("fetch", fetch);
-    const session = await stageExcelNativeComparison(plan(), ["Ledger"]);
-    expect(JSON.stringify(session.plan)).toContain("LOCAL_PRIVATE_SENTINEL"); // positive privacy anchor
-    expect(unzipSeed(h.createWorkbook.mock.calls[0][0])["xl/worksheets/sheet1.xml"]).toContain("Result");
-    expect(h.writes.length).toBeGreaterThan(0); expect(h.writes.every(w => w.startsWith("copy:"))).toBe(true);
-    expect(h.original.getRange("C2").values).toEqual([[99]]);
-    expect(session.changedCells).toBe(2); expect(h.colors).toHaveLength(2);
-    expect(h.collection.compareCurrentSideBySideWith).toHaveBeenCalledWith("Book1");
-    expect(h.collection.resetPositionsSideBySide).toHaveBeenCalledOnce();
-    expect(fetch).not.toHaveBeenCalled();
-    expect(await closeExcelNativeComparison(session)).toBe('closed');
-    expect(h.writes.some(w => w.startsWith("original:"))).toBe(false);
-  });
-  it.each(["original", "copy target", "copy source", "authorization", "plan", "workbook", "closed copy", "copy identity"])("blocks save when %s changed", async reason => {
-    const h = host(), p = plan(), session = await stageExcelNativeComparison(p, ["Ledger"]);
-    let scope = ["Ledger"];
-    if (reason === "original") h.original.getRange("B2").values = [[8]];
-    if (reason === "copy target") h.windows[1].activeWorksheet.getRange("C2").values = [["edited"]];
-    if (reason === "copy source") h.windows[1].activeWorksheet.getRange("B2").values = [["edited"]];
-    if (reason === "authorization") scope = ["Other"];
-    if (reason === "plan") p.actions = [{ type: "clearRange", sheet: "Ledger", range: "C2", applyTo: "contents" }];
-    if (reason === "workbook") Office.context.document.url = "file:///E:/Other.xlsx";
-    if (reason === "closed copy") h.windows.splice(1, 1);
-    if (reason === "copy identity") h.windows[1].activeWorksheet.id = "replacement";
-    const before = h.writes.length;
-    await expect(assertExcelNativeComparisonUnchanged(h.context as never, session, scope, p)).rejects.toThrow();
-    expect(h.writes).toHaveLength(before); // guard itself is read-only
-  });
-  it("preserves actual formulas and does not turn literal '=' text into a formula", async () => {
-    const h = host(); h.original.getRange("A2").values = [["=LITERAL"]]; h.original.getRange("C2").formulas = [["=B2+1"]]; h.writes.length = 0;
-    const session = await stageExcelNativeComparison(plan([{ type: "writeFormulas", sheet: "Ledger", range: "C3", formulas: [["=B3+1"]] }]), ["Ledger"]);
-    expect(h.writes).not.toContain("copy:A1:C3");
-    expect(h.writes).toContain("copy:C2");
-    expect(h.windows[1].activeWorksheet.getRange("C3").values).toEqual([[10]]);
-    expect(session.original.formulaCells).toEqual(["C2"]);
-  });
-  it("does not write if the new native window cannot be uniquely identified", async () => {
-    const h = host(); h.createWorkbook.mockImplementation(async () => undefined);
-    await expect(stageExcelNativeComparison(plan(), ["Ledger"])).rejects.toThrow("无法唯一识别");
-    expect(h.writes).toEqual([]);
-  });
-  it("rejects unsupported hosts before opening or reading, and reports an unconfirmed close rather than a closed one", async () => {
-    const h = host(); (Office.context.requirements.isSetSupported as ReturnType<typeof vi.fn>).mockReturnValue(false);
-    await expect(stageExcelNativeComparison(plan(), ["Ledger"])).rejects.toThrow("缺少");
-    expect(h.createWorkbook).not.toHaveBeenCalled(); expect(h.context.sync).not.toHaveBeenCalled();
-    (Office.context.requirements.isSetSupported as ReturnType<typeof vi.fn>).mockReturnValue(true);
-    const session = await stageExcelNativeComparison(plan(), ["Ledger"]);
-    h.windows[1].close.mockReturnValue({ value: false });
-    // close() 返回 false 是**歧义**信号（被取消 / 被推迟 / 被拒），我们又没有对话框证据
-    // ⇒ 只能说"关闭尚未确认"，绝不说"已关闭"，也不推断宿主在问是否保存。
-    expect(await closeExcelNativeComparison(session)).toBe('close_unconfirmed');
-    // 窗口已不在 ⇒ 重复清理幂等，算成功收尾。
-    h.windows.splice(1, 1);
-    expect(await closeExcelNativeComparison(session)).toBe('already_closed');
-  });
-  it("runs the actual executor guard AFTER the durable callback and BEFORE any target write", async () => {
-    const h = host(), p = await anchoredPlan(), session = await stageExcelNativeComparison(p, ["Ledger"]);
-    const order: string[] = [];
-    h.writes.length = 0;
-    const guard = vi.fn(async (context: Excel.RequestContext) => {
-      order.push("guard"); await assertExcelNativeComparisonUnchanged(context, session, ["Ledger"], p);
-    });
-    await expect(executePlan(p, {
-      authorizedSheetNames: ["Ledger"], beforeFirstWrite: guard,
-      recovery: { startActionIndex: 0, onBeforeAction: async () => {
-        order.push("registered"); h.original.getRange("B2").values = [[100]]; // human edit while registration is in flight
-      }, onActionCompleted: vi.fn() }
-    })).rejects.toThrow("原表在审阅期间已变化");
-    expect(order).toEqual(["registered", "guard"]);
-    expect(guard).toHaveBeenCalledOnce();
-    expect(h.writes).toEqual(["original:B2"]); // only simulated human edit, ZERO plan target writes
-    expect(h.original.getRange("C2").values).toEqual([[99]]);
-  });
-  it("compares committed actual values AND formulas with the reviewed copy, without further writes", async () => {
-    const h = host(), p = plan([{ type: "writeFormulas", sheet: "Ledger", range: "C2", formulas: [["=B2+1"]] }]);
-    const session = await stageExcelNativeComparison(p, ["Ledger"]);
-    expect(await compareExcelNativeCommittedResult(session)).toBe("different");
-    h.original.getRange("C2").formulas = [["=B2+1"]];
-    expect(await compareExcelNativeCommittedResult(session)).toBe("matched");
-    h.original.getRange("B2").values = [[100]]; h.original.getRange("C2").formulas = [["=B2+1"]]; // same formula, different calculated value
-    const before = h.writes.length;
-    expect(await compareExcelNativeCommittedResult(session)).toBe("different");
-    expect(h.writes).toHaveLength(before);
-    Office.context.document.url = "file:///E:/Other.xlsx";
-    expect(await compareExcelNativeCommittedResult(session)).toBe("unavailable");
+});
+
+describe("native plan boundaries", () => {
+  it("does not widen authorization or accept overlapping actions, mismatched shapes or dangerous/dependent formulas", () => {
+    expect(nativeComparisonPlanIssue(plan(), ["Ledger"])).toBeNull();
+    expect(nativeComparisonPlanIssue(plan(), ["Ledger", "Other"])).not.toBeNull();
+    expect(nativeComparisonPlanIssue(plan(), ["Other"])).not.toBeNull();
+    expect(nativeComparisonPlanIssue(plan([plan().actions[0], plan().actions[0]]), ["Ledger"])).toContain("重叠");
+    expect(nativeComparisonPlanIssue(plan([{ type: "writeValues", sheet: "Ledger", range: "C2:C3", values: [[1]] }]), ["Ledger"])).not.toBeNull();
+    for (const formula of ['=WEBSERVICE("https://example.invalid")', '=Other!A1', '=INDIRECT("A1")', '=SUM(Table1[Amount])', 'text']) {
+      expect(nativeComparisonPlanIssue(plan([{ type: "writeFormulas", sheet: "Ledger", range: "C2", formulas: [[formula]] }]), ["Ledger"])).not.toBeNull();
+    }
   });
 });
-describe("Office 2024 manual native review", () => {
-  function manualHost() {
-    const h = host();
-    (Office.context.requirements.isSetSupported as ReturnType<typeof vi.fn>).mockImplementation((set: string) => set !== 'ExcelApiDesktop');
-    // A strict host, not a permissive mock: even touching windows is illegal.
-    Object.defineProperty(h.context.workbook.application, 'windows', { get: () => { throw new Error('WINDOW_API_UNSUPPORTED'); } });
-    Object.defineProperty(h.context.workbook.application, 'activeWindow', { get: () => { throw new Error('WINDOW_API_UNSUPPORTED'); } });
-    return h;
-  }
-  it.each(['enabled','different_instance','unavailable'] as const)('propagates the scrolling receipt through the actual compatibility staging chain: %s', async synchronousScrolling => {
-    const h = manualHost();
-    layout.prepare.mockResolvedValue({token:'T'.repeat(43),layoutVersion:3});
-    layout.arrange.mockResolvedValue({status:'arranged',layoutVersion:3,copySide:'left',originalSide:'right',synchronousScrolling});
-    const session = await stageExcelNativeComparison(plan(), ['Ledger']);
-    expect(session.windowLayout).toBe('arranged');
-    expect(session.synchronousScrolling).toBe(synchronousScrolling);
-    expect(h.writes).toEqual([]);
-  });
-  it('prepares before opening, arranges only after opening and leaves all original cell setters untouched', async () => {
-    const h = manualHost(), order: string[] = [], ticket = {token:'T'.repeat(43),layoutVersion:3};
-    layout.prepare.mockImplementation(async () => { order.push('prepare'); return ticket; });
-    h.createWorkbook.mockImplementationOnce(async () => { order.push('open'); });
-    layout.arrange.mockImplementation(async () => { order.push('arrange'); return {status:'arranged',layoutVersion:3,copySide:'left',originalSide:'right',synchronousScrolling:'enabled'}; });
-    const session = await stageExcelNativeComparison(plan(), ['Ledger']);
-    expect(order).toEqual(['prepare','open','arrange']);
-    expect(layout.prepare).toHaveBeenCalledWith(session.workbookIdentity, 'Ledger', session.copySheetName);
-    expect(layout.arrange).toHaveBeenCalledWith(ticket);
-    expect(session.windowLayout).toBe('arranged'); expect(h.writes).toEqual([]);
-  });
-  it('layout failure keeps a real copy available and explicitly records manual fallback', async () => {
-    const h = manualHost(); layout.prepare.mockResolvedValue({token:'T'.repeat(43)});
-    layout.arrange.mockRejectedValue(new Error('window ambiguous'));
-    const session = await stageExcelNativeComparison(plan(), ['Ledger']);
-    expect(h.createWorkbook).toHaveBeenCalledOnce(); expect(layout.arrange).toHaveBeenCalledOnce();
-    expect(session.windowLayout).toBe('manual'); expect(h.writes).toEqual([]);
-  });
-  it.each(['prepare','arrange'] as const)('outdated %s service cannot produce a false arranged result or write the original', async when => {
-    const h = manualHost();
-    layout.prepare.mockResolvedValue({token:'T'.repeat(43),layoutVersion:3});
-    layout[when].mockRejectedValue(new ExcelReviewLayoutVersionError());
-    const session = await stageExcelNativeComparison(plan(),['Ledger']);
-    expect(session.windowLayout).toBe('service_outdated');
-    expect(h.createWorkbook).toHaveBeenCalledOnce(); expect(h.writes).toEqual([]);
-    if (when === 'prepare') expect(layout.arrange).not.toHaveBeenCalled();
-  });
-  it.each(['prepare','arrange'] as const)('source changes during %s cannot produce a ready review', async when => {
-    const h = manualHost(); layout.prepare.mockResolvedValue({token:'T'.repeat(43)});
-    layout[when].mockImplementation(async () => {
-      h.original.getRange('B2').values = [[8]];
-      return when === 'prepare' ? {token:'T'.repeat(43)} : {status:'arranged'};
-    });
-    await expect(stageExcelNativeComparison(plan(), ['Ledger'])).rejects.toThrow('原表在审阅期间已变化');
-    if (when === 'prepare') expect(h.createWorkbook).not.toHaveBeenCalled();
-    expect(h.writes).toEqual(['original:B2']);
-  });
-  it("projects the plan into an actual opened workbook, without touching window APIs, original setters, network or storage", async () => {
-    const h = manualHost(), fetch = vi.fn(); vi.stubGlobal('fetch', fetch);
-    expect(excelNativeReviewMode()).toBe('manual');
-    const p = plan([{ type:'writeFormulas',sheet:'Ledger',range:'C2',formulas:[['=B2+1']] }]);
-    const session = await stageExcelNativeComparison(p, ['Ledger']);
-    expect(session.mode).toBe('manual'); expect(h.createWorkbook).toHaveBeenCalledOnce();
-    const files = unzipSeed(h.createWorkbook.mock.calls[0][0]);
-    expect(files['xl/worksheets/sheet1.xml']).toContain('<f>B2+1</f>');
-    expect(files['xl/styles.xml']).toContain('FFE3F1E8');
-    expect(files['xl/workbook.xml']).toContain('fullCalcOnLoad="1"');
-    expect(h.writes).toEqual([]); expect(fetch).not.toHaveBeenCalled();
-    expect(h.original.getRange('C2').values).toEqual([[99]]);
-    expect(session.copyEvidence).toBe(''); expect(session.actionEvidence).toBe('');
-    expect(await compareExcelNativeCommittedResult(session)).toBe('unavailable');
-    expect(await closeExcelNativeComparison(session)).toBe('closed');
-    expect(session.recoveryCopyPath).toBe('E:/recovery/review-copy.xlsx');
-    expect(layout.close).toHaveBeenCalledWith(session.workbookIdentity, 'Ledger', session.copySheetName);
-  });
+
+
+describe('executed-result comparison navigation', () => {
   it("maps the local bridge's close receipt onto the shared outcome without ever faking a close", async () => {
-    const h = manualHost();
-    const session = await stageExcelNativeComparison(plan(), ['Ledger']);
+    const h = host();
+    h.original.activate = vi.fn();
+    const getRange = h.original.getRange;
+    h.original.getRange = (address: string) => ({...getRange(address), select: vi.fn()});
+    const before = await captureExcelBeforeResult(plan(), ['Ledger']);
+    const session = await showExcelBeforeResult(before, (await currentOfficeWorkbookIdentity())!, plan(), ['Ledger']);
     for (const [status, copyClosed, expected] of [
       ['closed', true, 'closed'],
       ['already_closed', true, 'already_closed'],
@@ -387,108 +399,37 @@ describe("Office 2024 manual native review", () => {
     expect(layout.close.mock.calls.length).toBe(callsBefore + 1);
 
   });
-  /*
-   * 第三项判断：**副本身份可信 + 没被另存**都成立时，用户仍可能在副本上敲过字。
-   * 关掉之前必须能证明"副本还是我们写入后的样子"，否则不关 —— 静默丢弃别人的改动
-   * 和静默导入别人的改动一样不可接受。
-   */
   it("副本被人工修改后结束审阅 ⇒ 不关副本、报 extra_edits，修改不被静默丢弃", async () => {
-    const h = host(), session = await stageExcelNativeComparison(plan(), ["Ledger"]);
-    const copyWindow = h.windows[1];
-    h.writes.length = 0;
-    copyWindow.activeWorksheet.getRange("B2").values = [["HUMAN_EDIT"]];  // 用户在副本上改了一格
-    expect(await closeExcelNativeComparison(session)).toBe('extra_edits');
-    // 关闭一旦发生，用户刚敲进去的内容就没了 ⇒ 这里必须一个关闭调用都没有。
-    expect(copyWindow.close).not.toHaveBeenCalled();
-    expect(h.windows[1]).toBe(copyWindow);
-    // 副本里的人工修改**不导入原表**：原表一格未写。
-    expect(h.writes.some((write: string) => write.startsWith('original:'))).toBe(false);
-    expect(h.original.getRange("B2").values).toEqual([[7]]);
+    const h = host();
+    h.original.activate = vi.fn();
+    const getRange = h.original.getRange;
+    h.original.getRange = (address: string) => ({...getRange(address), select: vi.fn()});
+    const snapshot = await captureExcelBeforeResult(plan(), ["Ledger"]);
+    const opened = await showExcelBeforeResult(snapshot, (await currentOfficeWorkbookIdentity())!, plan(), ["Ledger"]);
+    const window = h.windows[1];
+    const copy = window.activeWorksheet;
+    const initial = copy.getUsedRangeOrNullObject();
+    const retained: ExcelNativeComparison = {
+      ...opened,
+      mode: undefined,
+      copyWindowName: window.name,
+      copySheetName: copy.name,
+      copySheetId: copy.id,
+      copyEvidence: JSON.stringify({
+        address: "A1:C3",
+        values: initial.values,
+        formulas: initial.formulas,
+        numberFormat: initial.numberFormat
+      })
+    };
+    copy.getRange("C2").values = [["manual edit"]];
+    expect(await closeExcelNativeComparison(retained)).toBe("extra_edits");
+    expect(window.close).not.toHaveBeenCalled();
+    expect(h.original.getRange("C2").values).toEqual([[99]]);
+    copy.getRange("C2").values = [[99]];
+    expect(await closeExcelNativeComparison(retained)).toBe("closed");
   });
-  it("副本读数拿不到 ⇒ edits_unverified，同样不关副本（不把'没读到'当成'没改过'）", async () => {
-    const h = host(), session = await stageExcelNativeComparison(plan(), ["Ledger"]);
-    const copyWindow = h.windows[1];
-    Object.defineProperty(copyWindow.activeWorksheet, 'getUsedRangeOrNullObject',
-      { get: () => () => { throw new Error('READ_FAILED'); } });
-    expect(await closeExcelNativeComparison(session)).toBe('edits_unverified');
-    expect(copyWindow.close).not.toHaveBeenCalled();
-  });
-  it("副本没被改过 ⇒ 正常关闭（正向锚点：前两条不是'永远拒绝关闭'）", async () => {
-    const h = host(), session = await stageExcelNativeComparison(plan(), ["Ledger"]);
-    const copyWindow = h.windows[1];
-    expect(await closeExcelNativeComparison(session)).toBe('closed');
-    expect(copyWindow.close).toHaveBeenCalledOnce();
-    expect(h.windows).toHaveLength(1);   // 副本窗口确实消失了，只剩原表
-  });
-  it("副本被人工修改后确认写回 ⇒ 阻断写回，绝不导入副本里的修改", async () => {
-    const h = host(), p = plan(), session = await stageExcelNativeComparison(p, ["Ledger"]);
-    h.windows[1].activeWorksheet.getRange("B2").values = [["HUMAN_EDIT"]];
-    await expect(assertExcelNativeComparisonUnchanged(h.context as never, session, ["Ledger"], p))
-      .rejects.toThrow("副本数据或公式已变化");
-    expect(h.writes.some((write: string) => write.startsWith('original:'))).toBe(false);
-    expect(h.original.getRange("B2").values).toEqual([[7]]);
-  });
-  it.each(['original', 'authorization', 'plan', 'workbook', 'sheet replacement'])("manual save still blocks %s drift without any target write", async reason => {
-    const h = manualHost(), p = plan(), session = await stageExcelNativeComparison(p, ['Ledger']);
-    let scope = ['Ledger'];
-    if (reason === 'original') h.original.getRange('B2').values = [[8]];
-    if (reason === 'authorization') scope = ['Other'];
-    if (reason === 'plan') p.actions = [{type:'clearRange',sheet:'Ledger',range:'C2',applyTo:'contents'}];
-    if (reason === 'workbook') Office.context.document.url = 'file:///E:/Different.xlsx';
-    if (reason === 'sheet replacement') h.original.id = 'replacement';
-    const count = h.writes.length;
-    await expect(assertExcelNativeComparisonUnchanged(h.context as never, session, scope, p)).rejects.toThrow();
-    expect(h.writes).toHaveLength(count);
-  });
-  it("keeps actual private plan values in the createWorkbook argument only, never fetch or browser persistence", async () => {
-    const h = manualHost(), p = plan(), fetch = vi.fn(), setItem = vi.fn();
-    vi.stubGlobal('fetch', fetch);
-    vi.stubGlobal('localStorage', {setItem, getItem: vi.fn()});
-    vi.stubGlobal('sessionStorage', {setItem, getItem: vi.fn()});
-    expect(JSON.stringify(p)).toContain('LOCAL_PRIVATE_SENTINEL');
-    await stageExcelNativeComparison(p, ['Ledger']);
-    expect(unzipSeed(h.createWorkbook.mock.calls[0][0])['xl/worksheets/sheet1.xml']).toContain('LOCAL_PRIVATE_SENTINEL');
-    expect(fetch).not.toHaveBeenCalled(); expect(setItem).not.toHaveBeenCalled();
-    expect(h.writes).toEqual([]);
-  });
-  it("rejects a source edit during durable registration at the manual executor's last write boundary", async () => {
-    const h = manualHost(), p = await anchoredPlan(), session = await stageExcelNativeComparison(p, ['Ledger']);
-    const order: string[] = [];
-    await expect(executePlan(p, {
-      authorizedSheetNames: ['Ledger'],
-      beforeFirstWrite: async context => { order.push('guard'); await assertExcelNativeComparisonUnchanged(context, session, ['Ledger'], p); },
-      recovery: {startActionIndex: 0, onBeforeAction: async () => {
-        order.push('registered'); h.original.getRange('B2').values = [[100]];
-      }, onActionCompleted: vi.fn()}
-    })).rejects.toThrow('原表在审阅期间已变化');
-    expect(order).toEqual(['registered', 'guard']);
-    expect(h.writes).toEqual(['original:B2']); // simulated human edit, zero plan writes
-    expect(h.original.getRange('C2').values).toEqual([[99]]);
-  });
-  it("rechecks the original after the copy-open promise, and never treats an open failure as a ready review", async () => {
-    const h = manualHost(); h.createWorkbook.mockImplementationOnce(async () => { h.original.getRange('B2').values = [[8]]; });
-    await expect(stageExcelNativeComparison(plan(), ['Ledger'])).rejects.toThrow('原表在审阅期间已变化');
-    expect(h.writes).toEqual(['original:B2']); // simulated human edit only
-    h.createWorkbook.mockRejectedValueOnce(new Error('COPY_OPEN_DENIED'));
-    await expect(stageExcelNativeComparison(plan(), ['Ledger'])).rejects.toThrow('COPY_OPEN_DENIED');
-    expect(h.original.getRange('C2').values).toEqual([[99]]);
-  });
-});
-describe("native plan boundaries", () => {
-  it("does not widen authorization or accept overlapping actions, mismatched shapes or dangerous/dependent formulas", () => {
-    expect(nativeComparisonPlanIssue(plan(), ["Ledger"])).toBeNull();
-    expect(nativeComparisonPlanIssue(plan(), ["Ledger", "Other"])).not.toBeNull();
-    expect(nativeComparisonPlanIssue(plan(), ["Other"])).not.toBeNull();
-    expect(nativeComparisonPlanIssue(plan([plan().actions[0], plan().actions[0]]), ["Ledger"])).toContain("重叠");
-    expect(nativeComparisonPlanIssue(plan([{ type: "writeValues", sheet: "Ledger", range: "C2:C3", values: [[1]] }]), ["Ledger"])).not.toBeNull();
-    for (const formula of ['=WEBSERVICE("https://example.invalid")', '=Other!A1', '=INDIRECT("A1")', '=SUM(Table1[Amount])', 'text']) {
-      expect(nativeComparisonPlanIssue(plan([{ type: "writeFormulas", sheet: "Ledger", range: "C2", formulas: [[formula]] }]), ["Ledger"])).not.toBeNull();
-    }
-  });
-});
 
-
-describe('executed-result comparison navigation', () => {
   it.each([true, false])('checks final geometry only with chat hidden, including re-entry (viewport accepted: %s)', async accepted => {
     const h = host();
     h.original.activate = vi.fn();
@@ -517,20 +458,27 @@ describe('executed-result comparison navigation', () => {
     const session = await showExcelBeforeResult(before, identity, plan(), ['Ledger']);
     expect(session.comparisonLayoutHelp).toBeUndefined();
     const mount = () => compactOfficeReviewPane(vi.fn(), session, vi.fn());
+    // 窗格必须在挂条之前就收起：停靠着挂条会让 XLDESK 只剩「窗口宽 − 窗格宽」，
+    // 条放不下退出按钮（真机 STRIP_BUTTON_CLIPPED）。因此 `hide` 排在 `open` 之前，
+    // 而 `runNativeReviewStrip` 自己那次 hide 已经是空操作（不会重复收起）。
     if (accepted) {
       const restore = await mount();
-      await restore!();
-      expect(events).toEqual(['pair','open','state','hide','viewport','close','show']);
+      expect(typeof restore).toBe('function');
+      if (typeof restore === 'function') await restore();
+      expect(events).toEqual(['pair','hide','open','state','viewport','close','show']);
       events.length = 0;
       session.suspended = true;
       layout.viewing.mockResolvedValueOnce({status:'arranged',synchronousScrolling:'enabled'});
       await switchExcelBeforeComparison(session, 'Ledger');
       const restoreAgain = await mount();
-      await restoreAgain!();
-      expect(events).toEqual(['pair','pair','open','state','hide','viewport','close','show']);
+      expect(typeof restoreAgain).toBe('function');
+      if (typeof restoreAgain === 'function') await restoreAgain();
+      expect(events).toEqual(['pair','pair','hide','open','state','viewport','close','show']);
     } else {
-      await expect(mount()).rejects.toThrow('视野未核实');
-      expect(events).toEqual(['pair','open','state','hide','viewport','close','show']);
+      // 收起之后仍然核不出视野 —— 不是「窗格没收起」这条原因了。
+      await expect(mount()).rejects.toMatchObject({message: '收起聊天窗格后，无法核实两侧目标区域。',
+        diagnostic: '收起聊天后复核双侧视野，LAYOUT_VIEWPORT_UNVERIFIED'});
+      expect(events).toEqual(['pair','hide','open','state','viewport','close','show']);
     }
     expect(h.createWorkbook).toHaveBeenCalledTimes(1);
     expect(layout.close).not.toHaveBeenCalled();

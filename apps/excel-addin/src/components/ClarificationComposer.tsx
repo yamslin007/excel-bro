@@ -8,21 +8,13 @@ import "./clarificationComposer.css";
 /**
  * 澄清回答区（Excel / WPS 共用），嵌入 composer-box 内部。
  *
- * 这一轮把快捷回答从消息里搬到这里，并改成**点选只选中、按发送才提交**：
- *  - 当前问题、选项、多字段和预览在输入框内部，长内容内部滚动；
- *  - 历史问题保留在消息流；不把一次追问伪装成已知总数的多题流程；
- *  - **没有自己的发送按钮**：发送是输入框右下角那颗主操作唯一负责的事。
- *    这里再画一颗，同一个动作就有两个入口，而且其中一颗不受输入框状态影响。
- *
- * 三条边界：
- * 1. 选项只报告"选中了哪个 id"，不在这里拼答案 —— 提交内容由共享层的
- *    `clarificationSubmission` 决定，两端同一份。
- * 2. 必填没填完时，预览行说的是"还差哪几项"，而不是把半张表单当成答案。
- * 3. 已作废的题目**不渲染**：调用方用 `clarificationSubmissionAllowed` 判过绑定，
- *    这里拿不到题就不出现，绝不把用户写给旧问题的答案递给新问题。
+ * 长背景说明（`summary` / `reason`）默认折入题干旁的 `<details>`，
+ * 让窄侧栏首屏直接露出选项胶囊或填空框，消除上下双份大段文字堆叠。
  */
 export function ClarificationComposer({
   question,
+  summary,
+  reason,
   options,
   selected,
   multiple,
@@ -34,6 +26,8 @@ export function ClarificationComposer({
   onFieldChange
 }: {
   question: string;
+  summary?: string;
+  reason?: string;
   options: readonly ClarificationOptionLike[];
   selected: readonly string[];
   multiple: boolean;
@@ -45,60 +39,100 @@ export function ClarificationComposer({
   onFieldChange: (values: Record<string, string>) => void;
 }) {
   const submission = clarificationSubmission({
-    options, selected, freeText, fields, fieldValues
+    options,
+    selected,
+    freeText,
+    fields,
+    fieldValues
   });
+  const cleanReason = reason?.trim() || "";
+  const cleanSummary = summary?.trim() || "";
+  const inlineBrief =
+    cleanReason && cleanReason.length <= 72 && !cleanSummary ? cleanReason : "";
+  const hasFoldedContext = Boolean(cleanSummary || (cleanReason && !inlineBrief));
+
   return (
     <section className="clarification-composer" aria-label="回答待确认的问题">
       <header className="clarification-composer-heading">
-        <span className="clarification-composer-mode">需要确认</span>
-        <p className="clarification-composer-question">{question}</p>
+        <span className="clarification-composer-mode">待确认</span>
+        <div className="clarification-composer-title-stack">
+          <p className="clarification-composer-question">{question}</p>
+          {inlineBrief && (
+            <p role="status" className="clarification-composer-inline-reason">
+              {inlineBrief}
+            </p>
+          )}
+        </div>
       </header>
+      {hasFoldedContext && (
+        <details className="clarification-composer-context">
+          <summary>问题背景</summary>
+          {cleanSummary && <p className="clarification-composer-summary">{cleanSummary}</p>}
+          {cleanReason && <p role="status" className="clarification-composer-reason">{cleanReason}</p>}
+        </details>
+      )}
       <div className="clarification-choices-scroll">
-      {fields && fields.length > 0 ? (
-        <div className="clarification-fields">
-          {fields.map((field) => (
-            <label key={field.id}>
-              <span>{field.label}</span>
-              <textarea
-                aria-label={field.label}
-                rows={2}
-                maxLength={1000}
-                placeholder="请填写你的选择或处理方式"
-                value={fieldValues?.[field.id] ?? ""}
-                disabled={busy}
-                onChange={(event) => onFieldChange({ ...(fieldValues ?? {}), [field.id]: event.target.value })}
-              />
-            </label>
-          ))}
-        </div>
-      ) : null}
-      {options.length > 0 ? (
-        <div className="clarification-options" role="group"
-          aria-label={multiple ? "可多选" : "单选"}>
-          {options.map((option) => {
-            const chosen = selected.includes(option.id);
-            return (
-              <button
-                key={option.id}
-                type="button"
-                aria-pressed={chosen}
-                data-selected={chosen ? "true" : "false"}
-                disabled={busy}
-                title={chosen ? "再点一次取消选中" : "选中它；按发送才提交"}
-                onClick={() => onToggle(option.id)}
-              >
-                <strong>{option.label}</strong>
-                {option.description ? <span>{option.description}</span> : null}
-              </button>
-            );
-          })}
-        </div>
-      ) : null}
-      {(submission.ok || submission.missing.length > 0) && <p className="clarification-composer-preview" role="status" data-ready={submission.ok ? "true" : "false"}>
-        {submission.ok
-          ? `将发送：${submission.answer.replace(/\n/g, " / ")}`
-          : submission.reason}
-      </p>}
+        {fields && fields.length > 0 ? (
+          <div className="clarification-fields">
+            {fields.map((field) => (
+              <label key={field.id}>
+                <span>{field.label}</span>
+                <textarea
+                  aria-label={field.label}
+                  rows={2}
+                  maxLength={1000}
+                  placeholder="请填写你的选择或处理方式"
+                  value={fieldValues?.[field.id] ?? ""}
+                  disabled={busy}
+                  onChange={(event) =>
+                    onFieldChange({ ...(fieldValues ?? {}), [field.id]: event.target.value })
+                  }
+                />
+              </label>
+            ))}
+          </div>
+        ) : null}
+        {options.length > 0 ? (
+          <div
+            className="clarification-options"
+            role="group"
+            aria-label={multiple ? "可多选" : "单选"}
+          >
+            {options.map((option, index) => {
+              const chosen = selected.includes(option.id);
+              return (
+                <button
+                  key={option.id}
+                  type="button"
+                  aria-pressed={chosen}
+                  data-selected={chosen ? "true" : "false"}
+                  disabled={busy}
+                  title={chosen ? "再点一次取消选中" : "选中它；也可在下方补充附加条件后一并提交"}
+                  onClick={() => onToggle(option.id)}
+                >
+                  <span className="clarification-option-main">
+                    <i className="clarification-option-index" aria-hidden="true">
+                      {index + 1}
+                    </i>
+                    <strong>{option.label}</strong>
+                  </span>
+                  {option.description ? <span>{option.description}</span> : null}
+                </button>
+              );
+            })}
+          </div>
+        ) : null}
+        {(submission.ok || submission.missing.length > 0) && (
+          <p
+            className="clarification-composer-preview"
+            role="status"
+            data-ready={submission.ok ? "true" : "false"}
+          >
+            {submission.ok
+              ? `将发送：${submission.answer.replace(/\n/g, " / ")}`
+              : submission.reason}
+          </p>
+        )}
       </div>
     </section>
   );

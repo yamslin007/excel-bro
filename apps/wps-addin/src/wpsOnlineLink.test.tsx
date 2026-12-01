@@ -386,7 +386,7 @@ function panel(): React.ReactElement {
 function findButton(container: HTMLElement, name: string): HTMLButtonElement | null {
   return (
     Array.from(container.querySelectorAll("button")).find(
-      (item) => (item.textContent ?? "").trim() === name
+      (item) => (item.textContent ?? "").trim() === name || item.getAttribute("aria-label") === name
     ) ?? null
   );
 }

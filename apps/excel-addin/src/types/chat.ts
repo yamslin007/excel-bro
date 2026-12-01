@@ -87,6 +87,8 @@ export interface ChatMessage {
   feedback?: ChatMessageFeedback | null;
   attachmentNames?: string[];
   plan?: AnalysisPlan;
+  /** This delivered plan could not be bound to a saved workbook for safe execution. */
+  workbookWriteBlocked?: boolean;
   resultContext?: ResultContext;
   /**
    * SDK 本地结果卡指针：只有引用与结构，**没有值**。
@@ -102,6 +104,8 @@ export interface ChatMessage {
   verification?: VerificationReport;
   clarification?: MessageClarification;
   activityLog?: ActivityLog;
+  /** 用户主动停止后保留的一键重试原请求文本（仅用户原始提问，不含表格数据）。 */
+  retryPrompt?: string;
   /**
    * 这条助手回复属于哪一段展示（与执行身份分开）。
    *
@@ -124,8 +128,12 @@ export interface ChatMessage {
   querySourceSheetIds?: string[];
   functionPreview?: FunctionPreview;
   executedPlanId?: string;
+  /** 正常成功态的底层审计与断点说明（收进变更明细，不在首屏堆砌系统黑话）。 */
+  executionAuditNote?: string;
   /** Set only after the corresponding recovery operation succeeds. */
   executionUndone?: boolean;
+  /** True when restoration came from review discard ("放弃变更") rather than post-confirm undo. */
+  executionAbandoned?: boolean;
   /** 当前工作簿模式下实际执行的唯一 ID，避免同一 plan 重复执行时选错撤销记录。 */
   executedExecutionId?: string;
   /** 文件夹模式下对应的恢复点 ID。 */
@@ -199,6 +207,7 @@ export interface ChatMessage {
     expectedRevision: number;
     lastSequence: number;
     status: "pending" | "resuming" | "completed" | "failed";
+    terminalCode?: "SOURCE_CHANGED";
     reason: string;
     extensionSeconds: number;
     activeElapsedSeconds: number;

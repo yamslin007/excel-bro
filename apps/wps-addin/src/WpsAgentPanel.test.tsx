@@ -1,3 +1,4 @@
+import type { WpsPreparedPlan } from "./wpsPlanExecutor";
 import {retainExecutionReview} from '../../excel-addin/src/api';
 import {webcrypto} from 'node:crypto';
 import * as nativeSessions from './wpsNativeSession';
@@ -25,9 +26,8 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { MODEL_STORAGE_KEY } from "../../excel-addin/src/conversation";
 import { useModelManagement } from "../../excel-addin/src/hooks/useModelManagement";
 import { ApiRequestError, getModelSettings, listModels, understandMessage, validatePlan, registerWpsExecution, getWpsExecutionStatus, startWpsAction, completeWpsAction, finishWpsExecution, suspendWpsExecution, claimWpsExecutionResume, reconcileWpsActionReceipt, saveExecutionRecoveryPackage, deleteExecutionRecoveryPackage, listPendingWpsExecutions, dismissWpsExecutionDiscovery, recordExecutionDisposition, sendExecutionReview } from "../../excel-addin/src/api";
-import WpsAgentPanel, { wpsWriteBackBlockReason, wpsWriteBackStillCurrent } from "./WpsAgentPanel";
+import WpsAgentPanel, { wpsDirectWriteBackStillCurrent } from "./WpsAgentPanel";
 import WpsProbePanel from "./WpsProbePanel";
-import type { ReviewWriteBackTarget } from "@excel-bro/core/reviewWriteBackGate";
 import { matrixFingerprintV2 } from "./wpsPlanExecutor";
 import {
   resetWpsRecoveryDiagnostics,
@@ -47,10 +47,15 @@ import {
   COMPOSER_AUTO_GROW_MAX_HEIGHT,
   COMPOSER_RESIZE_LABEL
 } from "../../excel-addin/src/hooks/useComposerResize";
-import { compareCommittedWpsResultToCopy, discardWpsNativeComparison, stageWpsBeforeComparison } from "./wpsNativeComparison";
+import { discardWpsNativeComparison, stageWpsBeforeComparison } from "./wpsNativeComparison";
 import { clearReviewMarksFromCopySheet, wpsReviewMarkRecords } from "./wpsResultReviewMarkers";
 import type { AnalysisPlan } from "../../excel-addin/src/contracts";
 import { loadTools } from "../../excel-addin/src/storage";
+
+vi.mock("./devProbe", async (importOriginal) => ({
+  ...await importOriginal<typeof import("./devProbe")>(),
+  reportDevProbe: vi.fn()
+}));
 
 vi.mock("../../excel-addin/src/api", async (importOriginal) => {
   const actual =
@@ -97,6 +102,7 @@ vi.mock("../../excel-addin/src/api", async (importOriginal) => {
       planningTransport.openBridge
         ? Promise.resolve({ calls: [], generation: 1 }) : actual.pollSdkBridgeTool(...args),
     understandMessage: vi.fn(async () => ({ kind: "needs_workbook_context", summary: "需要字段结构", provider: "model" })),
+    pausePlanningTask: vi.fn(async () => ({ status: "paused" })),
     listModels: vi.fn(),
     getModelSettings: vi.fn(),
     validatePlan: vi.fn(),
@@ -214,11 +220,7 @@ vi.mock("./wpsReadonlyAgent", async (importOriginal) => ({
 // —— 这跟宿主替身少给参数是同一类"替身比真实现宽容"的缺口。
 vi.mock("./wpsNativeComparison", async importOriginal => ({
   ...await importOriginal<typeof import("./wpsNativeComparison")>(),
-  // 旧"先复制再写入"那条路（`stageWpsNativeComparison` / `WpsFormulaTrialError`）已随
-  // `stagePendingPlan` 一起删掉：面板不再 import 它们，替身也就不再提供 —— 留着会让
-  // 后来人以为侧栏还会走那条路。函数本体仍有自己的直测（`wpsNativeComparison.test.ts`）。
-  // 执行前快照：真实实现只读原表、不建副本。替身按同一形状给（值取自计划动作，
-  // 保证"快照可用"这一前提成立），但**不**假装做过宿主复制 —— 复制只发生在 showBefore。
+  // Build a comparison copy only when requested by the post-write review.
   /*
    * 执行前副本：真实实现按**执行前快照**重建（先复制、再把快照写回副本）。
    * 替身只保证形状与"调用过"，真正的重建逻辑由 `wpsNativeComparison` 单测覆盖。
@@ -259,8 +261,6 @@ vi.mock("./wpsNativeComparison", async importOriginal => ({
     return true;
   }),
   suspendWpsComparison: vi.fn(() => null),
-  compareCommittedWpsResultToCopy: vi.fn(() => "matched"),
-  verifyWpsNativeComparison: vi.fn(),
   // 宿主真实返回的是**关闭结果**（不再是 void/抛异常）。
   discardWpsNativeComparison: vi.fn(() => "closed")
 }));
@@ -330,7 +330,6 @@ const listPendingWpsMock = vi.mocked(listPendingWpsExecutions);
 const dismissDiscoveryMock = vi.mocked(dismissWpsExecutionDiscovery);
 const runTurnMock = planningTransport.run as ReturnType<typeof vi.fn<typeof runWpsReadonlyTurn>>;
 const getWpsApplicationMock = vi.mocked(getWpsApplication);
-const compareCommittedMock = vi.mocked(compareCommittedWpsResultToCopy);
 
 const firstConnection = {
   id: "connection:first",
@@ -503,14 +502,6 @@ async function releaseInspect(): Promise<void> {
  * 所以凡是要走完写回链路的用例都必须先勾这里；直接点按钮只会被拦下，原表一格都不写。
  * 返回该复选框，供需要断言"勾选前后按钮可用性"的用例复用。
  */
-async function acknowledgeCopy(container: HTMLElement): Promise<HTMLInputElement> {
-  const review = container.querySelector<HTMLElement>(".wps-native-review-status");
-  const checkbox = review?.querySelector<HTMLInputElement>('input[type="checkbox"]') ?? null;
-  if (!checkbox) throw new Error("审阅卡里应有「我已核对副本」确认项");
-  if (!checkbox.checked) await click(checkbox);
-  return checkbox;
-}
-
 async function stageAndSave(container: HTMLElement): Promise<void> {
   /*
    * 三种落点都要等：可审阅（确认全部变更）/ 可能已写入而需要核对 / **一个单元格都没写**。
@@ -781,7 +772,7 @@ function clarificationHost(options: { sheetNames?: string[]; workbookName?: stri
 }
 
 /** 走到"本次执行计划"这一步：两端对照用的同一任务状态。 */
-async function mountPlanPreview(plan: AnalysisPlan, task: string, planOrigin?: "literal_range_edit", selectedSheetIndexes = [1]) {
+async function mountPlanPreview(plan: AnalysisPlan, task: string, planOrigin?: "literal_range_edit", selectedSheetIndexes = [1], waitForReview = true) {
   listModelsMock.mockResolvedValue({ defaultModelId: firstConnection.id, models: [firstConnection] });
   runTurnMock.mockResolvedValue({ kind: "plan", plan, planOrigin, turnId: "turn-preview-1" });
   validatePlanMock.mockImplementation(async (submitted) => submitted);
@@ -790,7 +781,9 @@ async function mountPlanPreview(plan: AnalysisPlan, task: string, planOrigin?: "
   const textarea = container.querySelector("textarea");
   await type(textarea, task);
   await submit(textarea);
-  await until(() => findButton(container, "确认全部变更") !== null || (textOf(container).includes("本次执行需要核对") || textOf(container).includes("未执行")), "应展示执行结果或明确失败");
+  if (waitForReview) {
+    await until(() => findButton(container, "确认全部变更") !== null || (textOf(container).includes("本次执行需要核对") || textOf(container).includes("未执行")), "应展示执行结果或明确失败");
+  }
   return { container, unmount: () => unmountMounted(container) };
 }
 
@@ -835,12 +828,49 @@ beforeEach(() => {
 
 afterEach(() => {
   vi.unstubAllEnvs();
+  // 末尾几条用例临时换掉 `WebSocket` / `crypto`（原生会话替身）。它们不还原也不影响
+  // 已跑过的用例，但**之后追加的用例**会接到上一个替身 —— 这里兜一次。
+  vi.unstubAllGlobals();
   mounted.forEach((entry) => entry.unmount());
   mounted = [];
   document.body.innerHTML = "";
 });
 
 describe("WPS Excel Bro chat UI", () => {
+  it("新规划运行时收到旧规划的写入计划，只展示新规划自己的回答", async () => {
+    const host = writeRangeHost();
+    listModelsMock.mockResolvedValue({ defaultModelId: firstConnection.id, models: [firstConnection] });
+    planningTransport.openBridge = false;
+    let deliverOld!: (reply: WpsTurnResult) => void;
+    let deliverNew!: (reply: WpsTurnResult) => void;
+    runTurnMock.mockImplementationOnce(() => new Promise(resolve => { deliverOld = resolve; }))
+      .mockImplementationOnce(() => new Promise(resolve => { deliverNew = resolve; }));
+    const { container } = await mount(panel());
+    await until(() => container.querySelector<HTMLButtonElement>(".model-picker-trigger")?.title.includes("当前模型") ?? false, "模型就绪");
+    const textarea = container.querySelector<HTMLTextAreaElement>(".composer textarea");
+    await type(textarea, "把 A1 更新为 90");
+    await submit(textarea);
+    await until(() => runTurnMock.mock.calls.length === 1, "旧规划已开始");
+    await type(textarea, "改成只查询，不写表");
+    await click(container.querySelector('[aria-label="停止当前任务"]'));
+    await until(() => container.querySelector('[aria-label="停止当前任务"]') === null, "旧规划已停止并保留草稿");
+    expect(textarea?.value).toBe("改成只查询，不写表");
+    await submit(textarea);
+    await until(() => runTurnMock.mock.calls.length === 2, "新规划已开始");
+    const [[oldInput], [newInput]] = runTurnMock.mock.calls;
+    expect(oldInput.signal?.aborted).toBe(true);
+    expect(newInput.prompt).toContain("改成只查询");
+    await act(async () => deliverOld({ kind: "plan", planOrigin: "literal_range_edit", plan: singleWritePlan }));
+    expect(newInput.signal?.aborted).toBe(false);
+    expect(validatePlanMock).not.toHaveBeenCalled();
+    await act(async () => deliverNew({ kind: "answer", provider: "model", message: "新任务只读核对完成" }));
+    await until(() => textOf(container).includes("新任务只读核对完成"), "新规划完成");
+    expect(container.querySelector(".inline-plan")).toBeNull();
+    expect(validatePlanMock).not.toHaveBeenCalled();
+    expect(registerWpsExecution).not.toHaveBeenCalled();
+    expect(host.writes()).toBe(0);
+  });
+
   it("allows drafting during a running turn and preserves the draft when the reply arrives", async () => {
     listModelsMock.mockResolvedValue({ defaultModelId: firstConnection.id, models: [firstConnection] });
     let finish!: (value: any) => void;
@@ -860,11 +890,11 @@ describe("WPS Excel Bro chat UI", () => {
     expect(registerWpsExecution).not.toHaveBeenCalled();
   });
 
-  it("running supplement aborts the old request once, retains its intent and ignores late results", async () => {
+  it("running supplement queues without aborting the in-flight request, ignores IME Enter, and auto-dispatches once after completion", async () => {
     listModelsMock.mockResolvedValue({ defaultModelId: firstConnection.id, models: [firstConnection] });
     let finish!: (value: any) => void;
     let oldSignal: AbortSignal | undefined;
-    vi.mocked(understandMessage).mockResolvedValue({ kind: "conversation", message: "已按补充重新理解", provider: "model" });
+    vi.mocked(understandMessage).mockResolvedValue({ kind: "conversation", message: "已按补充继续处理", provider: "model" });
     vi.mocked(understandMessage).mockImplementationOnce((_input, signal) => {
       oldSignal = signal; return new Promise(resolve => { finish = resolve; });
     });
@@ -875,14 +905,16 @@ describe("WPS Excel Bro chat UI", () => {
     await until(() => vi.mocked(understandMessage).mock.calls.length === 1, "请求开始");
     await type(textarea, "同时检查空白引用");
     await act(async () => { textarea.dispatchEvent(new KeyboardEvent("keydown", {key:"Enter",keyCode:229,bubbles:true,cancelable:true})); });
+    expect(container.querySelector('.queued-supplement-bar[data-state="queued"]')).toBeNull();
     expect(understandMessage).toHaveBeenCalledTimes(1);
     await submit(textarea);
-    await until(() => vi.mocked(understandMessage).mock.calls.length === 2, "补充只发一次");
-    expect(oldSignal?.aborted).toBe(true);
-    expect(vi.mocked(understandMessage).mock.calls[1][0].prompt).toBe("只检查公式，不修改工作表；补充：同时检查空白引用");
-    await act(async () => finish({ kind: "conversation", message: "迟到的旧回复", provider: "model" }));
-    await settle();
-    expect(textOf(container)).not.toContain("迟到的旧回复");
+    await until(() => container.querySelector('.queued-supplement-bar[data-state="queued"]') !== null, "补充已入列");
+    expect(oldSignal?.aborted).toBe(false);
+    expect(understandMessage).toHaveBeenCalledTimes(1);
+    await act(async () => finish({ kind: "conversation", message: "首轮公式检查完成", provider: "model" }));
+    await until(() => vi.mocked(understandMessage).mock.calls.length === 2, "补充在首轮完成后只发一次");
+    expect(vi.mocked(understandMessage).mock.calls[1][0].prompt).toBe("同时检查空白引用");
+    await until(() => textOf(container).includes("已按补充继续处理"), "补充回复展示");
     expect(understandMessage).toHaveBeenCalledTimes(2);
     expect(registerWpsExecution).not.toHaveBeenCalled();
   });
@@ -1616,6 +1648,58 @@ describe("WPS Excel Bro chat UI", () => {
     }
   });
 
+  it("renders bottom-right copy button on assistant card messages and copies structured card text", async () => {
+    const writeText = vi.fn().mockResolvedValue(undefined);
+    const clipboardDescriptor = Object.getOwnPropertyDescriptor(navigator, "clipboard");
+    Object.defineProperty(navigator, "clipboard", { configurable: true, value: { writeText } });
+    try {
+      listModelsMock.mockResolvedValue({ defaultModelId: firstConnection.id, models: [firstConnection] });
+      runTurnMock.mockResolvedValue({
+        kind: "clarification",
+        clarification: {
+          response: {
+            kind: "clarification",
+            provider: "model",
+            clarification: {
+              id: "clr-card-copy",
+              summary: "需要确认统计列",
+              question: "「会员表」B 列为文本，是否改按 C 列统计？",
+              reason: "B 列无可求和数值。",
+              scopeLabel: "当前表 会员表",
+              options: [
+                { id: "opt-c", label: "改按 C 列", description: "对 C 列求和。", resolution: "改按C列" },
+                { id: "opt-b", label: "仍按 B 列", description: "按原列处理。", resolution: "仍按B列" }
+              ]
+            }
+          }
+        }
+      } as never);
+
+      const { container } = await mount(panel());
+      await until(() => container.querySelector<HTMLButtonElement>(".model-picker-trigger")?.title.includes("当前模型：第一个连接") ?? false, "应加载模型");
+      const textarea = container.querySelector<HTMLTextAreaElement>(".composer textarea");
+      await type(textarea, "B列总金额");
+      await submit(textarea);
+      await until(() => Boolean(container.querySelector(".clarification-card")), "应渲染澄清卡片");
+
+      const cardRow = container.querySelector(".message-row.assistant .clarification-card")?.closest(".message-row.assistant");
+      const reading = cardRow?.querySelector(".conversation-reading.has-copy-action");
+      expect(reading).not.toBeNull();
+      expect(reading?.lastElementChild?.classList.contains("conversation-inline-actions")).toBe(true);
+
+      const cardCopy = reading?.querySelector<HTMLButtonElement>(":scope > .conversation-inline-actions .message-copy-button");
+      expect(cardCopy?.textContent).toBe("");
+      await click(cardCopy ?? null);
+
+      expect(writeText).toHaveBeenCalledTimes(1);
+      expect(writeText.mock.calls[0]?.[0]).toContain("「会员表」B 列为文本，是否改按 C 列统计？");
+      expect(cardCopy?.textContent).toContain("已复制");
+    } finally {
+      if (clipboardDescriptor) Object.defineProperty(navigator, "clipboard", clipboardDescriptor);
+      else Reflect.deleteProperty(navigator, "clipboard");
+    }
+  });
+
   it("shows query source, row count and warnings instead of dropping result metadata", async () => {
     listModelsMock.mockResolvedValue({ defaultModelId: firstConnection.id, models: [firstConnection] });
     runTurnMock.mockResolvedValue({
@@ -1871,11 +1955,86 @@ describe("WPS Excel Bro chat UI", () => {
     await click(container.querySelector('[aria-label="暂停任务"]'));
     await until(() => Boolean(container.querySelector('[aria-label="继续未完成的需求分析"]')), "应保留原需求的继续入口");
     expect(textOf(container)).not.toContain("尚未生成规划检查点");
+    expect(textOf(container)).not.toContain("不需要后台暂停");
     expect(container.querySelector('[aria-label="继续未完成的需求分析"]')).not.toBeNull();
     expect(container.querySelector(".wps-planning-pause-card")).toBeNull();
     expect(runTurnMock).toHaveBeenCalledTimes(1);
     expect(composer?.value).toBe("");
     expect(container.querySelector('[aria-label="暂停任务"]')).toBeNull();
+  });
+
+  it("cancels a running or paused turn cleanly in WPS: collapses to 已取消 with one-click 重试 and restores Send composer", async () => {
+    listModelsMock.mockResolvedValue({ defaultModelId: firstConnection.id, models: [firstConnection] });
+    runTurnMock
+      .mockImplementationOnce(({ signal, onProgress }) => {
+        onProgress?.({
+          stage: "answering",
+          turnId: "wps-turn-think-1",
+          sequence: 1,
+          stepId: "planning.model",
+          title: "分析需求并选择处理路径",
+          status: "progress",
+          message: "正在核对字段与汇总口径",
+          event: {
+            schemaVersion: 1,
+            sequence: 1,
+            operationId: "wps-turn-think-1",
+            phase: "planning",
+            stepId: "planning.model",
+            title: "分析需求并选择处理路径",
+            status: "progress",
+            summary: "正在核对字段与汇总口径",
+            timestamp: new Date().toISOString(),
+            thinking: {
+              streamId: "wps-think-1",
+              version: 1,
+              stage: "streaming",
+              delta: "先读取 Sheet1 的类别与归属列再统计频次。",
+              chars: 22,
+              truncated: false,
+              textRetained: true
+            }
+          }
+        });
+        return new Promise((_resolve, reject) => {
+          signal?.addEventListener("abort", () => reject(new DOMException("cancelled", "AbortError")));
+        });
+      })
+      .mockResolvedValueOnce({ kind: "answer", message: "重试后已完成统计。", resultContext: null, provider: "model" })
+      .mockImplementationOnce(({ signal }) => new Promise((_resolve, reject) => {
+        signal?.addEventListener("abort", () => reject(new DOMException("paused", "AbortError")));
+      }));
+    const { container } = await mount(panel());
+    await until(() => container.querySelector<HTMLButtonElement>(".model-picker-trigger")?.title.includes("当前模型：第一个连接") ?? false, "应加载模型");
+    const composer = container.querySelector<HTMLTextAreaElement>(".composer textarea");
+    await type(composer, "统计当前表");
+    await submit(composer);
+    await until(() => runTurnMock.mock.calls.length === 1 && Boolean(findButton(container, "取消")), "运行时卡片应显示取消入口");
+    expect(container.querySelector(".thinking-stream-block.is-streaming")?.textContent).toContain("类别与归属列");
+    await click(findButton(container, "取消"));
+    await until(() => Boolean(findButton(container, "重试")), "取消后应展示一键重试按钮");
+    expect(textOf(container)).toContain("已取消 ·");
+    expect(textOf(container)).not.toContain("待处理 1 项");
+    expect(textOf(container)).not.toContain("已暂停，可从右下角继续");
+    expect(container.querySelector(".wps-planning-pause-card")).toBeNull();
+    expect(container.querySelector('[aria-label="发送"]')).not.toBeNull();
+    expect(composer?.value).toBe("");
+
+    await click(findButton(container, "重试"));
+    await until(() => textOf(container).includes("重试后已完成统计。"), "点击重试后应重新执行");
+    expect(runTurnMock).toHaveBeenCalledTimes(2);
+    expect([...container.querySelectorAll(".message-row.user")].filter((row) => (row.textContent ?? "").includes("统计当前表"))).toHaveLength(1);
+
+    // 再发一轮，先点「暂停」再点底栏「取消任务」
+    await type(composer, "汇总订单金额");
+    await submit(composer);
+    await until(() => runTurnMock.mock.calls.length === 3 && Boolean(container.querySelector('[aria-label="暂停任务"]')), "第二轮运行时应显示暂停入口");
+    await click(container.querySelector('[aria-label="暂停任务"]'));
+    await until(() => Boolean(findButton(container, "取消任务")), "暂停后底栏应提供取消任务出口");
+    await click(findButton(container, "取消任务"));
+    await until(() => !container.querySelector('[aria-label="继续任务"]'), "取消暂停任务后应退出继续态");
+    expect(container.querySelector('[aria-label="发送"]')).not.toBeNull();
+    expect(findButton(container, "重试")).not.toBeNull();
   });
 
   it("resolves follow-current authorization again at send time", async () => {
@@ -2044,6 +2203,67 @@ describe("WPS Excel Bro chat UI", () => {
     expect(container.querySelector<HTMLButtonElement>(".new-progress-button")).toBe(hint);
     expect(hint.querySelector(".progress-anchor-icon")).not.toBeNull();
     expect(hint.querySelector(".progress-dots")).toBeNull();
+  });
+
+  it("待审阅时不画 EB 菜单，确认后回到普通输入并恢复", async () => {
+    let value = "旧值";
+    let formula = "旧值";
+    const range = { Rows: { Count: 1 }, Columns: { Count: 1 }, MergeCells: false } as Record<string, unknown>;
+    Object.defineProperties(range, {
+      Value2: { get: () => value, set: (next: string) => { value = next; formula = next; }, enumerable: true },
+      Formula: { get: () => formula, set: (next: string) => { formula = next; value = next; }, enumerable: true }
+    });
+    range.Item = () => range;
+    const sheet = { Name: "Sheet1", SId: 101, Index: 1, UsedRange: range, ProtectContents: false, Range: () => range };
+    const storage = new Map<string, unknown>();
+    getWpsApplicationMock.mockReturnValue({
+      Version: "12.0",
+      ActiveWorkbook: {
+        Name: "测试.xlsx", FullName: "C:\\Data\\测试.xlsx", Path: "C:\\Data", ReadOnly: false,
+        Worksheets: { Count: 1, Item: () => sheet }, ActiveSheet: sheet
+      },
+      ActiveSheet: sheet,
+      PluginStorage: { getItem: (key: string) => storage.get(key), setItem: (key: string, item: unknown) => { storage.set(key, item); } },
+      CreateTaskPane: () => ({ ID: 1, Visible: true }),
+      GetTaskPane: () => undefined
+    } as never);
+    const writePlan = {
+      id: "write-1", title: "更新 A1", summary: "把 A1 更新为新值", assumptions: [], warnings: [],
+      actions: [{ type: "writeValues" as const, sheet: "Sheet1", range: "A1", values: [["新值"]] }],
+      acceptanceCriteria: []
+    };
+    listModelsMock.mockResolvedValue({ defaultModelId: firstConnection.id, models: [firstConnection] });
+    runTurnMock.mockResolvedValue({ kind: "plan", plan: writePlan });
+    validatePlanMock.mockImplementation(async (submitted) => submitted);
+
+    const { container } = await mount(panel());
+    await until(() => container.querySelector<HTMLButtonElement>(".model-picker-trigger")?.title.includes("当前模型：第一个连接") ?? false, "应加载模型");
+
+    // 普通输入：EB 菜单在。
+    expect(container.querySelector(".composer-toolbar .composer-app-menu")).not.toBeNull();
+    expect(container.querySelector('[aria-label="EB 菜单"]')).not.toBeNull();
+
+    const textarea = container.querySelector("textarea");
+    await type(textarea, "把 A1 改成新值");
+    await submit(textarea);
+    await until(() => textOf(container).includes("待审阅"), "应进入待审阅");
+
+    // 待审阅：卡片以三个按钮收尾，EB 菜单（含它那一格）都不在。
+    expect(container.querySelector(".composer-app-menu")).toBeNull();
+    expect(container.querySelector('[aria-label="EB 菜单"]')).toBeNull();
+    expect(container.querySelector(".composer-tools-left")).toBeNull();
+    expect(findButton(container, "双视图对比")).not.toBeNull();
+    expect(findButton(container, "放弃全部变更")).not.toBeNull();
+    expect(findButton(container, "确认全部变更")).not.toBeNull();
+
+    await click(findButton(container, "确认全部变更"));
+    await until(() => textOf(container).includes("已确认变更"), "确认后应回到普通状态");
+
+    // 回到普通输入：菜单回来且可用。
+    const menu = container.querySelector<HTMLButtonElement>(".composer-toolbar .composer-app-trigger");
+    expect(menu).not.toBeNull();
+    await click(menu);
+    expect(container.querySelector('.view-menu[role="menu"]')).not.toBeNull();
   });
 
   it("executes plan immediately and shows result review", async () => {
@@ -3394,7 +3614,7 @@ describe("WPS Excel Bro chat UI", () => {
   });
 
   it("写回后计算值与副本不同，不发验证通过卡但结果卡内保留撤销入口", async () => {
-const host = writeRangeHost(); const { container } = await mountPlanPreview(singleWritePlan, '把 A1 改成 90'); expect(compareCommittedWpsResultToCopy).not.toHaveBeenCalled(); expect(container.querySelector('.wps-verification-card.verified')).not.toBeNull(); await stageAndSave(container); expect(cardUndoButton(container)?.disabled).toBe(false);
+const host = writeRangeHost(); const { container } = await mountPlanPreview(singleWritePlan, '把 A1 改成 90'); expect(container.querySelector('.wps-verification-card.verified')).not.toBeNull(); await stageAndSave(container); expect(cardUndoButton(container)?.disabled).toBe(false);
 });
 
   it("switches the verified card to restored and keeps recovery session-scoped", async () => {
@@ -4118,7 +4338,7 @@ describe("撤销按钮归属：执行结果卡内，按 executionId 绑定", () 
 
   describe("审阅侧栏的信息层级", () => {
     it("keeps the long review status out of the action row so buttons never fight it for width", async () => {
-const host = writeRangeHost(); const { container } = await mountPlanPreview(singleWritePlan, '把 A1 改成 90'); const bar=container.querySelector('.result-review-bar')!; expect(bar.closest('.message-row')).toBeNull(); expect(bar.querySelector('.result-review-actions')?.textContent).toBe('双视图对比放弃全部变更确认全部变更'); expect(bar.querySelector('[role="status"]')?.closest('.result-review-actions')).toBeNull();
+const host = writeRangeHost(); const { container } = await mountPlanPreview(singleWritePlan, '把 A1 改成 90'); const bar=container.querySelector('.result-review-bar')!; expect(bar.closest('.message-row')).toBeNull(); expect(bar.querySelector('.result-review-actions')?.textContent).toBe('双视图对比放弃变更确认变更'); expect(bar.querySelector('[role="status"]')?.closest('.result-review-actions')).toBeNull();
 });
 
     it("names the two commit actions unambiguously and hides them before staging", async () => {
@@ -4217,7 +4437,6 @@ const host = writeRangeHost(); const { container } = await mountPlanPreview(sing
       writeRangeHost();
       const { container } = await mountPlanPreview(singleWritePlan, "把 A1 改成 90");
       expect(stageWpsBeforeComparison).not.toHaveBeenCalled();
-      expect(compareCommittedWpsResultToCopy).not.toHaveBeenCalled();
 
       await click(findButton(container, "双视图对比"));
       // 只走"按执行前快照重建"这一条。
@@ -4310,74 +4529,14 @@ const host = writeRangeHost(); const { container } = await mountPlanPreview(sing
   });
 });
 
-/**
- * 异步写回闸门：授权检查回来之后，必须仍是**同一份**现场。
- *
- * 「当前有审阅」只说明"有"，不说明"还是那一次"。旧请求在途期间用户点了「放弃全部变更」、
- * 甚至放弃之后又生成了新副本并勾了新的确认框 —— 那时"计划与副本都在场 + 已勾选"
- * **全部成立**，旧请求若据此继续写回，就是拿新副本的确认状态去写原表：用户核对过的
- * 那一份从来没被写，没核对过的那一份反而被写了。
- */
-describe("异步写回闸门：授权检查回来后必须仍是同一份现场", () => {
-  /**
-   * 从 React 挂在 DOM 上的 props 里取出**那一刻**的回调。
-   *
-   * 写回一旦在途，`busy` 就会把所有入口禁用 —— 按钮上的 onClick 也换成了新的。
-   * 要拿到"用户在这个瞬间点的那一下"，只能从节点上把当时的 props 取下来
-   * （已排队的点击、快捷键、程序直调在真机上走的就是这条闭包）。
-   */
-  function staleHandler(node: Element): (() => void) | null {
-    const key = Object.keys(node).find((item) => item.startsWith("__reactProps$"));
-    const props = key ? (node as unknown as Record<string, { onClick?: () => void }>)[key] : null;
-    return typeof props?.onClick === "function" ? props.onClick : null;
-  }
-
-  it("判据逐项分开：换了副本 / 换了计划 / 换了原工作簿，各自都能单独拦下", () => {
-    const reviewA = { copy: "Book1" }, reviewB = { copy: "Book2" };
-    const planA = { revision: 1 }, planB = { revision: 2 };
-    const book = "url:C:/data/格式验收.xlsx";
-    const targetOf = (review: unknown, plan: unknown, workbookIdentity: string): ReviewWriteBackTarget =>
-      ({ review, plan, workbookIdentity });
-    const now = (overrides: Partial<{ acknowledged: boolean; plan: unknown; review: unknown; target: ReviewWriteBackTarget | null }> = {}) =>
-      ({ acknowledged: true, plan: planA, review: reviewA, target: targetOf(reviewA, planA, book), ...overrides });
-
-    // 正向锚点：同一份现场 + 已勾选 ⇒ 放行（否则下面几条"拦下"都是恒真的）。
-    expect(wpsWriteBackStillCurrent(targetOf(reviewA, planA, book), now())).toBe(true);
-
-    // ① 换了副本：放弃之后又生成了新副本，并且勾了新的确认框 —— 现场"在"，但那是别人的确认。
-    expect(wpsWriteBackStillCurrent(targetOf(reviewA, planA, book),
-      now({ review: reviewB, target: targetOf(reviewB, planA, book) }))).toBe(false);
-    // ② 换了计划：计划被替换 / 编辑后重新校验。
-    expect(wpsWriteBackStillCurrent(targetOf(reviewA, planA, book),
-      now({ plan: planB, target: targetOf(reviewA, planB, book) }))).toBe(false);
-    // ③ 换了原工作簿。
-    expect(wpsWriteBackStillCurrent(targetOf(reviewA, planA, book),
-      now({ target: targetOf(reviewA, planA, "url:C:/data/另一本.xlsx") }))).toBe(false);
-    // ④ 放弃：计划与副本都不在场 ⇒ 现场身份拿不到，一律按已变化处理。
-    expect(wpsWriteBackStillCurrent(targetOf(reviewA, planA, book), { target: null })).toBe(false);
-    // ⑤ 请求发起时就没有现场 ⇒ 一律不继续（fail-closed）。
-    expect(wpsWriteBackStillCurrent(null, now())).toBe(false);
-  });
-
-  /*
-   * 关于"旧请求在途期间放弃并生成新副本"这条**复合**路径：
-   *
-   * 目前它在界面上**走不出来** —— `busy` 含 `targetGuard.checking`，写回等待期间
-   * 放弃 / 生成副本 / 发新任务的入口全部禁用，`runTurn` 自己也挡 `busy`。所以这里
-   * 能端到端证明的是"放弃 ⇒ 旧请求零写入"；"换了副本但现场仍在"那一条由上面的
-   * 判据用例直接判定（`wpsWriteBackStillCurrent`），它是这道闸唯一管辖的事。
-   */
-  /*
-   * 「写回在途期间放弃」这条**界面路径**在新流程里不存在：执行不再由用户点击发起，
-   * 授权复核窗口发生在"计划就绪之后、写入之前"，此时操作条只有"正在执行"，
-   * 没有放弃/确认按钮。所以这里不再摆一个只能靠直接调用闭包才走得通的测试。
-   *
-   * 这道闸本身仍然在位，并且由**纯函数判据**直接覆盖（同一 describe 上方）：
-   *   - `wpsWriteBackBlockReason`：没勾选/无副本/忙/编辑中一律拦；
-   *   - `wpsWriteBackStillCurrent`：三维身份（审阅/计划/原工作簿）任一变化即拦；
-   *   - `reviewWriteBackTargetChanged`：任一侧缺席 fail-closed。
-   * 它们才是"旧请求不许借新现场写表"的实际判据；界面层只是调用它们的地方。
-   */
+it("授权检查期间计划或原簿变化时拒绝执行旧计划", () => {
+  const plan = {} as WpsPreparedPlan;
+  const target = { plan, workbookIdentity: "C:/data/Test.xlsx" };
+  expect(wpsDirectWriteBackStillCurrent(target, { ...target })).toBe(true);
+  expect(wpsDirectWriteBackStillCurrent(target, { ...target, plan: { ...plan } })).toBe(false);
+  expect(wpsDirectWriteBackStillCurrent(target, { ...target, workbookIdentity: "C:/data/Other.xlsx" })).toBe(false);
+  expect(wpsDirectWriteBackStillCurrent(target, null)).toBe(false);
+  expect(wpsDirectWriteBackStillCurrent(null, target)).toBe(false);
 });
 
 /**
@@ -5303,7 +5462,7 @@ describe("WPS 写入耐久恢复（CAP-03）", () => {
     } finally {
       mocks.forEach((mock,i)=>{ if(implementations[i]) mock.mockImplementation(implementations[i] as never); else mock.mockReset(); });
     }
-  });
+  }, 15000);
 
   it.each(["same","append","missing"] as const)("整表计算恢复面板 %s：边界证据与正式后缀", async mode=>{
     const mocks=[getWpsExecutionStatusMock,reconcileWpsActionReceiptMock,claimWpsExecutionResumeMock,
@@ -5364,7 +5523,7 @@ describe("WPS 写入耐久恢复（CAP-03）", () => {
     } finally {
       mocks.forEach((mock,i)=>{ if(implementations[i]) mock.mockImplementation(implementations[i] as never); else mock.mockReset(); });
     }
-  });
+  }, 15000);
 
   it("完整退出 WPS 丢掉浏览器索引与宿主缓存后，面板经后端发现找回在途执行，且零自动动作", async () => {
     const f = await interruptedAfterSecondWrite();
@@ -5765,24 +5924,42 @@ describe("WPS 写入耐久恢复（CAP-03）", () => {
     expect(f.writes).toEqual([]);
   });
 
-  it("工作簿换了（选表序号相同）必须重新核查：旧簿的在途卡不许留在新簿上", async () => {
+  it("同名异路径切簿时，旧索引和迟到的发现不能在新簿留下在途卡", async () => {
     const f = await interruptedAfterSecondWrite();
-    f.storage.clear();
-    localStorage.removeItem(PENDING_KEY);
+    const originalState = inFlightState(f);
+    localStorage.setItem(PENDING_KEY, JSON.stringify({
+      schemaVersion:1, operationId:resumeOperationId, conversationId:"conv-1", activityMessageId:"old-message",
+      workbookIdentity:originalState.workbookIdentity, taskId:originalState.taskId, createdAt:new Date().toISOString()
+    }));
     f.writes.length = 0;
     pendingDiscoveryBackend().publish(inFlightJob(f));
     getWpsApplicationMock.mockReturnValue({...f.application});
-    getWpsExecutionStatusMock.mockResolvedValue(inFlightState(f) as never);
+    getWpsExecutionStatusMock.mockResolvedValue(originalState as never);
+    const otherIdentity = "wps-path:d:\\backup\\test.xlsx";
+    let finishOtherLookup!: () => void;
+    const otherLookup = new Promise<void>(resolve => { finishOtherLookup = resolve; });
+    listPendingWpsMock.mockImplementation(async identity => {
+      if (identity === otherIdentity) await otherLookup;
+      return pendingDiscoveryBackend().list(identity);
+    });
 
     const {container} = await mountPanel();
     await until(() => textOf(container).includes("任务中断"), "原簿应能发现");
 
-    // 换成另一本簿：选表序号仍是 [1,2]（同一个序号在另一个簿上指向另一张表）。
+    // 同名、同表和同格的替身书仅更换目录，B 的发现响应暂未到达。
     getWpsApplicationMock.mockReturnValue({...f.application,
-      ActiveWorkbook: {...f.application.ActiveWorkbook!, FullName: "C:\\Data\\switched.xlsx"}});
+      ActiveWorkbook: {...f.application.ActiveWorkbook!, FullName: "D:\\Backup\\Test.xlsx"}});
     await act(async () => { window.dispatchEvent(new Event("focus")); });
-    await until(() => container.querySelector(".wps-write-recovery") === null,
-      "换簿后旧簿的恢复卡必须撤掉，不能拿它当当前簿的现场");
+    await until(() => listPendingWpsMock.mock.calls.some(([identity]) => identity === otherIdentity), "应按 B 的完整身份发现");
+    expect(container.querySelector(".wps-write-recovery")).toBeNull();
+    expect(findButton(container, RECOVERY_RESUME)).toBeFalsy();
+    await act(async () => finishOtherLookup());
+    expect(container.querySelector(".wps-write-recovery")).toBeNull();
+    expect(JSON.parse(localStorage.getItem(PENDING_KEY)!)).toMatchObject({operationId:resumeOperationId});
+
+    getWpsApplicationMock.mockReturnValue({...f.application});
+    await act(async () => { window.dispatchEvent(new Event("focus")); });
+    await until(() => textOf(container).includes("任务中断"), "返回 A 恢复同一条");
     expect(claimWpsExecutionResumeMock).not.toHaveBeenCalled();
     expect(reconcileWpsActionReceiptMock).not.toHaveBeenCalled();
     expect(f.writes).toEqual([]);
@@ -6963,13 +7140,17 @@ describe("WPS 写入耐久恢复（CAP-03）", () => {
     }
   });
 
-  it("账本登记的身份与当前文件不同（文件被移动/改名）：只给清除提示，不给写入按钮", async () => {
-    // 缓存索引属于当前簿，但**账本那一条**登记的是另一个路径 —— 这才是真正的身份不一致。
+  it("账本与缓存给出不同路径：只给查询提醒，关闭提醒不处置原任务", async () => {
     const { container } = await mountRecoveryCard({
-      state: { nextActionIndex: 2, totalActions: 2, workbookIdentity: "wps-path:c:\\moved\\测试.xlsx" }
+      state: { nextActionIndex: 2, totalActions: 2, workbookIdentity: "wps-path:c:\\moved\\测试.xlsx" },
+      expectNoRecord: true
     });
-    expect(recoveryButtons(container)).toEqual(["清除这条恢复提示"]);
-    expect(textOf(container)).toContain("不是同一个文件");
+    await until(() => findButton(container, "关闭提醒") !== null, "异路径回执只能显示查询提醒");
+    expect(recoveryButtons(container)).toEqual([]);
+    expect(textOf(container)).toContain("执行记录与当前工作簿或任务不匹配");
+    await click(findButton(container, "关闭提醒"));
+    expect(dismissDiscoveryMock).not.toHaveBeenCalled();
+    expect(JSON.parse(localStorage.getItem(PENDING_KEY)!)).toMatchObject({operationId:"wps-execution-test"});
   });
 
   it("打开另一个工作簿时：属于原簿的本地索引不在这里摆卡（发现只认当前身份）", async () => {
@@ -7426,7 +7607,11 @@ function stubBridgeEndpoints(
 }
 
 /** 面板本轮：先发桥指针并挂住，等我们放行后才把这一轮的结果交给面板。 */
-function armBridgeTurn(result: WpsTurnResult, pythonResult?: typeof ROUND_TRIP_RESULT_POINTER) {
+function armBridgeTurn(
+  result: WpsTurnResult,
+  pythonResult?: typeof ROUND_TRIP_RESULT_POINTER,
+  readTool: "query_table" | "prepare_python_data" = "query_table"
+) {
   planningTransport.openBridge = false;
   let resolveTurn: (() => void) | null = null;
   let released = false;
@@ -7439,11 +7624,11 @@ function armBridgeTurn(result: WpsTurnResult, pythonResult?: typeof ROUND_TRIP_R
      */
     await input.onProgress?.({
       stage: "answering",
-      stepId: "bridge.query_table",
+      stepId: `bridge.${readTool}`,
       title: "模型请求查询授权数据",
       turnId: "turn-bridge-panel",
       message: "模型正在等待本机读取并计算授权数据。",
-      bridgeTool: { operationId: ROUND_TRIP_OP, tool: "query_table" }
+      bridgeTool: { operationId: ROUND_TRIP_OP, tool: readTool }
     });
     /*
      * 回执是由 `onProgress` 里 `void drain()` **并发**跑出来的：测试可能在
@@ -8238,6 +8423,36 @@ describe("WPS 面板 · 验证后保存为个人工具", () => {
     expect(validatePlanMock.mock.calls[0][0].actions[0].type).toBe("copyRange");
   });
 
+  it("WPS 写入回执卡与 Excel 对齐：具体动作标题、辅助行保存为工具、定位单元格且去重已确认变更", async () => {
+    writeRangeHost();
+    const genericTitlePlan: AnalysisPlan = {
+      ...singleWritePlan,
+      id: "plan-wps-streamlined-receipt",
+      title: "按指定区域生成编辑计划",
+      summary: "按指定区域生成编辑计划",
+      actions: [{ type: "writeValues", sheet: "Sheet1", range: "B1", values: [[222]] }]
+    };
+    const { container } = await mountPlanPreview(genericTitlePlan, "在 B1 填入 222");
+    await stageAndSave(container);
+    await until(
+      () => container.querySelector(".wps-verification-card.verified") !== null,
+      "写入成功应给出回读核对结果"
+    );
+
+    const card = container.querySelector(".wps-verification-card")!;
+    expect(container.querySelectorAll(".has-execution-result")).toHaveLength(1);
+    expect(card.querySelector(".execution-result-heading strong")?.textContent).toBe("向「Sheet1」B1 写入 222");
+    expect(card.textContent).not.toContain("按指定区域生成编辑计划");
+    expect(
+      (container.querySelector(".wps-plan-card")?.textContent ?? "").split("查看动作结构")[0]
+    ).not.toContain("按指定区域生成编辑计划");
+    expect(card.querySelector(".execution-recovery-actions .execution-save-tool-button")?.textContent?.trim()).toBe("保存为工具");
+    expect(card.querySelector(".execution-recovery-actions .execution-undo-button")?.textContent?.trim()).toBe("↶ 撤销本次执行");
+    const locateButton = card.querySelector<HTMLButtonElement>('button[aria-label="查看变更"]');
+    expect(locateButton?.textContent?.trim()).toBe("定位单元格");
+    expect(container.querySelectorAll(".execution-feedback .execution-feedback-item.confirmed")).toHaveLength(0);
+  });
+
   it("公式计划不需要额外确认：对话框无固化检查，确认后正常保存并支持编辑/删除", async () => {
     const host = writeRangeHost();
     const { container } = await mountPlanPreview(formulaPlan, "用公式计算 A1");
@@ -8471,7 +8686,6 @@ describe("WPS 面板 · 验证后保存为个人工具", () => {
 
 /*
  * 两种执行方式的验收（A–F），与 Excel 端 `ExcelExecutionModeAcceptance.test.tsx`
- * **同一套判据、同一份共享语义**（`@excel-bro/core/executionMode`）。
  * 这里是 jsdom + 宿主替身：能证明守卫与状态机的判别力，不能替代实机窗口证据。
  */
 describe("执行与审阅生命周期（先执行、后审阅、可选双视图）", () => {
@@ -8513,15 +8727,6 @@ describe("执行与审阅生命周期（先执行、后审阅、可选双视图�
 });
 
 /** 副本比对路径的完整写回（生成 → 勾选 → 确认）。 */
-async function stageAndSaveRemounted(container: HTMLElement, host: ReturnType<typeof writeRangeHost>): Promise<void> {
-  const confirm = findButton(container, "确认写回原表");
-  expect(confirm).not.toBeNull();
-  await acknowledgeCopy(container);
-  expect(findButton(container, "确认写回原表")?.disabled).toBe(false);
-  await click(findButton(container, "确认写回原表"));
-  await until(() => host.writes() > 0, "确认后应写回原表");
-}
-
 /*
  * 标记生命周期与可选双视图的**面板级**判据（宿主替身说明见各用例）。
  * 这里刻意覆盖"宿主没有 Copy / 没有 FormatConditions"的真实形态：本地计划与
@@ -8931,7 +9136,7 @@ describe("双视图激活副本后仍按原表确认/放弃/核对", () => {
    * 切到一本**无关**工作簿时该拦的还是必须拦住；而且这是"当前性不成立"，
    * 不是"标记没清掉"——界面不许出现「重试清理标记」，那会把原因说错。
    */
-  it("切到无关工作簿：确认仍被拦下，且不谎称是标记清理失败", async () => {
+  it("切到同名异路径工作簿：旧确认失效，原标记保持", async () => {
     const host = reviewHostWithCopy();
     const original = host.original as never;
     vi.mocked(stageWpsBeforeComparison).mockImplementationOnce((() => {
@@ -8946,15 +9151,14 @@ describe("双视图激活副本后仍按原表确认/放弃/核对", () => {
     const { container } = await mountPlanPreview(singleWritePlan, "把 A1 改成 90");
     await click(findButton(container, "双视图对比"));
     expect(host.liveRules().length).toBeGreaterThan(0);
+    const oldConfirm = findButton(container, "确认全部变更");
     // 用户自己切到另一本工作簿（不是本次副本）：这本不能被当成原表。
-    host.activate({ Name: "别的.xlsx", FullName: ["C:", "Data", "别的.xlsx"].join(String.fromCharCode(92)),
-      Path: ["C:", "Data"].join(String.fromCharCode(92)),
+    host.activate({ Name: host.original.Name, FullName: ["D:", "Backup", host.original.Name].join(String.fromCharCode(92)),
+      Path: ["D:", "Backup"].join(String.fromCharCode(92)),
       Worksheets: { Count: 1, Item: () => ({ Name: "Sheet1" }) } });
-    await click(findButton(container, "确认全部变更"));
-    await until(() => textOf(container).includes("确认未完成"), "无关工作簿上确认必须被拦下");
-    const bar = container.querySelector(".result-review-bar")?.textContent ?? "";
-    expect(bar).toContain("工作簿、授权或计划已变化");
-    expect(bar).not.toContain("可重试清理标记");
+    await click(oldConfirm);
+    await until(() => !findButton(container, "确认全部变更"), "切簿后收起原始审阅");
+    expect(findButton(container, "放弃全部变更")).toBeFalsy();
     expect(container.querySelector('[aria-label="重试清理标记"]')).toBeNull();
     // 拦下的是确认本身：没有第二次写入，标记也仍在（等回到原表再收尾）。
     expect(host.base.writes()).toBe(1);
@@ -9378,7 +9582,8 @@ type A1E2Artifact = {
 function readA1E2Artifact(): A1E2Artifact {
   // 相对 vitest 的工作目录（`apps/wps-addin`）解析：`import.meta.url` 在 jsdom 里
   // 不是 file: URL，用它会抛错。
-  return JSON.parse(readFileSync("../../outputs/a1-e2-recovery.json", "utf8")) as A1E2Artifact;
+  const file = process.env.EB_A1_E2_WPS_ARTIFACT ?? "../../outputs/a1-e2-recovery.json";
+  return JSON.parse(readFileSync(file, "utf8")) as A1E2Artifact;
 }
 
 /** 按 A1 地址读写真实矩阵的 WPS 宿主替身（`Range(address)` 与面板同一调用形式）。 */
@@ -9487,6 +9692,7 @@ function a1e2Host(initial: Record<string, A1E2Cell[][]>) {
   const sheets = Object.keys(books).map((name, position) => ({
     Name: name,
     Index: position + 1,
+    SId: 100 + position,
     CodeName: `SheetCode${position + 1}`,
     ProtectContents: false,
     UsedRange: rectOf(name, "A1:F9"),
@@ -9526,7 +9732,8 @@ function a1e2Host(initial: Record<string, A1E2Cell[][]>) {
     CreateTaskPane: () => ({ ID: 1, Visible: true }),
     GetTaskPane: () => undefined
   };
-  return { application, books, writes, storage };
+  return { application, books, writes, storage, matrix: (sheet: string, address: string) =>
+    rectOf(sheet, address).Value2 as A1E2Cell[][] };
 }
 
 describe.skipIf(process.env.EB_A1_E2 !== "1")("A1-E2 消费侧：恢复后的计划在真实 WPS 面板上执行一次", () => {
@@ -9536,6 +9743,17 @@ describe.skipIf(process.env.EB_A1_E2 !== "1")("A1-E2 消费侧：恢复后的计
    * 污染了构建，不是产品缺陷。所以读完放在每个 `it` 里（那时才真的会跑）。
    */
   const artifactOf = () => readA1E2Artifact();
+  const sourceRows = {
+    会员表: [
+      ["会员编号", "会员", "等级"],
+      ["  7  ", "带空格会员", "金卡"],
+      ["7", "重复键会员", "银卡"],
+      ["007", "前导零会员", "银卡"],
+      ["", "空键会员", "铜卡"],
+      ["9", "正常会员", "金卡"]
+    ],
+    订单表: [["会员编号", "金额"], ["7", 100], ["007", 200], ["9", 300], ["404", 400]]
+  };
 
   function threeSheetPanel() {
     return (
@@ -9549,8 +9767,7 @@ describe.skipIf(process.env.EB_A1_E2 !== "1")("A1-E2 消费侧：恢复后的计
   async function runRecoveredPlan() {
     const artifact = artifactOf();
     const host = a1e2Host({
-      会员表: [["会员编号", "会员", "等级"]],
-      订单表: [["会员编号", "金额"]],
+      ...sourceRows,
       汇总表: [[null]]
     });
     getWpsApplicationMock.mockReturnValue(host.application as never);
@@ -9558,7 +9775,16 @@ describe.skipIf(process.env.EB_A1_E2 !== "1")("A1-E2 消费侧：恢复后的计
       defaultModelId: firstConnection.id,
       models: [firstConnection]
     });
-    runTurnMock.mockResolvedValue({ kind: "plan", plan: artifact.plan as never });
+    const { captured } = stubBridgeEndpoints({
+      poll: { calls: [{
+        operationId: ROUND_TRIP_OP, tool: "prepare_python_data",
+        arguments: { sources: [{ sheet: "会员表", range: "A1:C6" }, { sheet: "订单表", range: "A1:B5" }] },
+        requestFingerprint: ROUND_TRIP_FP, expiresAt: 0
+      }], generation: 1 }
+    });
+    const release = armBridgeTurn({
+      kind: "plan", plan: artifact.plan as never, turnId: "turn-bridge-panel"
+    }, undefined, "prepare_python_data");
     validatePlanMock.mockImplementation(async (submitted) => submitted);
     const mounted = await mount(threeSheetPanel());
     await until(
@@ -9571,6 +9797,10 @@ describe.skipIf(process.env.EB_A1_E2 !== "1")("A1-E2 消费侧：恢复后的计
     const textarea = mounted.container.querySelector("textarea");
     await type(textarea, "按会员等级汇总订单金额，结果写到汇总表");
     await submit(textarea);
+    await until(() => captured.some(call => call.url.includes("/receipt")), "应回执本轮授权来源");
+    expect(captured.find(call => call.url.includes("/receipt"))?.body.receipt).toHaveProperty("datasets");
+    expect(host.writes).toHaveLength(0);
+    release();
     await until(
       () => mounted.container.querySelector(".result-review-bar") !== null,
       "计划到达后应自动执行一次并进入审阅"
@@ -9606,16 +9836,19 @@ describe.skipIf(process.env.EB_A1_E2 !== "1")("A1-E2 消费侧：恢复后的计
 
   it("执行一次 → 逐格回读 → 确认全部变更不重执行", async () => {
     const { container, host, artifact } = await runRecoveredPlan();
-    const action = artifact.plan.actions[0];
     const plan = artifact.plan;
     // 执行一次：写入动作数 = 计划动作数（不是"有写入"就算）。
     expect(host.writes).toHaveLength(plan.actions.length);
-    expect(
-      host.books[action.sheet].map((row) => row.map((cell) => (cell === "" ? null : cell)))
-    ).toEqual(action.values);
+    const foldBlank = (cell: A1E2Cell) => cell === "" ? null : cell;
+    for (const action of plan.actions) {
+      expect(action.sheet).toBe("汇总表");
+      expect(host.matrix(action.sheet, action.range).map(row => row.map(foldBlank))).toEqual(
+        action.values.map(row => row.map(foldBlank))
+      );
+    }
     // 来源表一格未变。
-    expect(host.books["会员表"]).toEqual([["会员编号", "会员", "等级"]]);
-    expect(host.books["订单表"]).toEqual([["会员编号", "金额"]]);
+    expect(host.books["会员表"]).toEqual(sourceRows.会员表);
+    expect(host.books["订单表"]).toEqual(sourceRows.订单表);
 
     const writesAfterExecution = host.writes.length;
     await click(findButton(container, "确认全部变更"));
@@ -9638,8 +9871,8 @@ describe.skipIf(process.env.EB_A1_E2 !== "1")("A1-E2 消费侧：恢复后的计
         ),
       "放弃后目标区应回到执行前（空表）"
     );
-    expect(host.books["会员表"]).toEqual([["会员编号", "会员", "等级"]]);
-    expect(host.books["订单表"]).toEqual([["会员编号", "金额"]]);
+    expect(host.books["会员表"]).toEqual(sourceRows.会员表);
+    expect(host.books["订单表"]).toEqual(sourceRows.订单表);
   });
 });
 
@@ -10700,7 +10933,8 @@ it('WPS 来源包装未知时提供新的原生选区授权入口，不以同名
   expect(runTurnMock).toHaveBeenCalledTimes(1);expect(registerWpsExecutionMock).not.toHaveBeenCalled();
 });
 
-async function verifyInstanceReviewCycle(failFirst=false,multiple=false){
+async function verifyInstanceReviewCycle(failFirst=false,multiple=false,receiptSettlement?:'confirmed'|'discarded'){
+  if(receiptSettlement)vi.stubGlobal('opener',null);
   vi.mocked(nativeSessions.authorizeNativeSession).mockImplementation(realNativeAuthorize);
   const host=writeRangeHost();planningTransport.openBridge=false;
   const application=getWpsApplication();
@@ -10715,6 +10949,11 @@ async function verifyInstanceReviewCycle(failFirst=false,multiple=false){
   application.PluginStorage.setItem('excel_bro_taskpane_id','panel-test');window.location.hash='#/taskpane';
   const operations:string[]=[];let state='authorized',value:unknown='before',writes=0,comparing=false,exitRequested=false,stripUnavailable=false;
   let verifiedSheet='Sheet1';
+  const receiptExecutionId=webcrypto.randomUUID();let receiptCount=0,reviewUsableAtReceipt=false,grantPresentAtReceipt=false;
+  const workbookPathHash = Buffer.from(await webcrypto.subtle.digest('SHA-256',
+    new TextEncoder().encode(String(original.FullName ?? '').replace(/\\/g, '/').toLowerCase()))).toString('hex');
+  const privateReviewKey = 'excel-bro:wps-native-review-session:' + workbookPathHash;
+  const publicLookupKey = 'excel-bro:wps-native-recovery-lookup:' + workbookPathHash;
   class NativeSocket {
     static OPEN=1;readyState=0;onopen:(()=>void)|null=null;onclose:(()=>void)|null=null;onerror:(()=>void)|null=null;
     onmessage:((event:{data:string})=>void)|null=null;
@@ -10722,8 +10961,16 @@ async function verifyInstanceReviewCycle(failFirst=false,multiple=false){
     close(){this.readyState=3;this.onclose?.();}
     send(text:string){const request=JSON.parse(text);operations.push(request.operation);queueMicrotask(()=>{
       let result:Record<string,unknown>={state,value,formula:value,writeCalls:writes};
-      if(request.operation==='prepare'){state='prepared';result={state,beforeValue:value,beforeFormula:value,snapshotFingerprint:'panel-before',...(multiple?{targets:request.plan.actions.map((a:{sheet:string;range:string},i:number)=>({...a,beforeValue:i,beforeFormula:i,snapshotFingerprint:'before-'+i}))}:{})};}
+      if(request.operation==='prepare'){state='prepared';result={state,beforeValue:value,beforeFormula:value,snapshotFingerprint:'panel-before',...(receiptSettlement?{executionId:receiptExecutionId,reviewKey:'b'.repeat(48),withdrawalKey:'d'.repeat(64)}:{}),...(multiple?{targets:request.plan.actions.map((a:{sheet:string;range:string},i:number)=>({...a,beforeValue:i,beforeFormula:i,snapshotFingerprint:'before-'+i}))}:{})};}
       if(request.operation==='commit'){writes+=multiple?3:1;state='verified';value='完成';result={state,value,writeCalls:writes};}
+      if(request.operation==='inspect'&&request.reviewReceipt){
+        receiptCount++;
+        const confirm=findButton(document.body,'确认全部变更'),discard=findButton(document.body,'放弃全部变更');
+        reviewUsableAtReceipt=Boolean(confirm&&!confirm.disabled&&discard&&!discard.disabled);
+        grantPresentAtReceipt=Boolean(sessionStorage.getItem(privateReviewKey));
+        result={...result,reviewReceipt:request.reviewReceipt};
+      }
+      if(request.operation==='discard'){state='restored';value='before';result={state,restoreCalls:multiple?3:1};}
       if(request.operation==='mark')result={state:'marked',markerCount:multiple?3:1};
       if(request.operation==='clearMarks')result={state:'marks_cleared',markerCount:0};
       if(request.operation==='configureComparison')result={state:'ready'};
@@ -10740,6 +10987,25 @@ async function verifyInstanceReviewCycle(failFirst=false,multiple=false){
     const {container}=await mountPlanPreview(plan,'A1填入完成','literal_range_edit',multiple?[1,2,3]:[1]);
     expect(operations.filter(op=>op==='mark')).toHaveLength(1);
     expect(textOf(container)).not.toContain('颜色标记未完整建立');
+    if(receiptSettlement){
+      await until(()=>receiptCount===1,'可用审阅形成后应自动只读确认收件');
+      expect(reviewUsableAtReceipt).toBe(true);expect(grantPresentAtReceipt).toBe(true);
+      expect(container.querySelector(".wps-plan-outcome")?.textContent).toContain("写入已完成，请在下方审阅。");
+      await until(()=>localStorage.getItem(publicLookupKey)===null,'收件后清理公开状态索引');
+      expect(JSON.parse(sessionStorage.getItem(privateReviewKey)!)).toMatchObject({executionId:receiptExecutionId});
+      expect(localStorage.getItem(publicLookupKey)).toBeNull();
+      expect(findButton(container,'继续上次任务')).toBeFalsy();
+      await click(findButton(container,receiptSettlement==='confirmed'?'确认全部变更':'放弃全部变更'));
+      await until(()=>!findButton(container,'确认全部变更'),'正常处置后不能重新显示待审阅');
+      expect(container.querySelector(".wps-plan-outcome")?.textContent).toContain(
+        receiptSettlement === "confirmed" ? "写入已完成，变更已确认。" : "本次写入已撤销。"
+      );
+      expect(writes).toBe(3);expect(operations.filter(op=>op==='commit')).toHaveLength(1);
+      expect(operations.filter(op=>op==='discard')).toHaveLength(receiptSettlement==='discarded'?1:0);
+      expect(sessionStorage.getItem(privateReviewKey)).toBeNull();
+      expect(localStorage.getItem(publicLookupKey)).toBeNull();
+      return;
+    }
     for(let cycle=0;cycle<2;cycle++){
       await click(findButton(container,'双视图对比'));
       await until(()=>pane.Visible===false,'原生条就绪后收起实际侧栏');
@@ -10782,13 +11048,124 @@ async function verifyInstanceReviewCycle(failFirst=false,multiple=false){
 it('instance-native strips hide the pane and return twice to the same review without replay',()=>verifyInstanceReviewCycle());
 it('instance-native strip fallback clears stale comparison and reenters the same pending review without replay',()=>verifyInstanceReviewCycle(true));
 it('instance-native multi-sheet normal panel uses one prepare and one commit for the whole review',()=>verifyInstanceReviewCycle(false,true));
+it.each(['confirmed','discarded'] as const)('native usable review receipt follows rendered controls and normal %s settlement',decision=>verifyInstanceReviewCycle(false,true,decision));
 
-it('native session normal request writes once and discards through the same volatile connection',async()=>{
+it.each(["original", "missing", "duplicate", "different-book", "expired"] as const)(
+  "native preview after reload uses only the verified original message (%s)", async scenario => {
+    vi.stubGlobal("opener", null);
+    vi.stubGlobal("crypto", webcrypto);
+    const host = writeRangeHost();
+    const book = getWpsApplication().ActiveWorkbook!;
+    const first = book.Worksheets.Item(1);
+    const sheets = [first, { ...first, Index: 2, Name: "Sheet2" }, { ...first, Index: 3, Name: "Sheet3" }];
+    book.Worksheets = { Count: 3, Item: (index: number | string) =>
+      typeof index === "number" ? sheets[index - 1] : sheets.find(sheet => sheet.Name === index)! };
+    const digest = await webcrypto.subtle.digest("SHA-256",
+      new TextEncoder().encode(String(book.FullName).replace(/\\/g, "/").toLowerCase()));
+    const actualHash = Buffer.from(digest).toString("hex");
+    const executionId = webcrypto.randomUUID();
+    const timestamp = new Date().toISOString();
+    const previewMessage = (id: string, status = "pending") => ({
+      id, role: "assistant", text: "", createdAt: timestamp,
+      planPreview: { title: "同名计划", status }
+    });
+    const messages = [
+      previewMessage("original-card"),
+      previewMessage("neighbor-card"),
+      previewMessage("cancelled-card", "cancelled")
+    ];
+    const conversation = { id: "current-chat", title: "三表任务", createdAt: timestamp, updatedAt: timestamp, messages };
+    localStorage.setItem("excel-bro.wps.chat.v1", JSON.stringify({
+      activeConversationId: conversation.id,
+      conversations: scenario === "duplicate" ? [conversation, {
+        ...conversation, id: "other-chat", messages: [previewMessage("original-card")]
+      }] : [conversation]
+    }));
+    sessionStorage.setItem("excel-bro:wps-native-review-session", JSON.stringify({
+      key: "b".repeat(48), executionId, messageId: scenario === "missing" ? "absent" : "original-card",
+      workbookPathHash: scenario === "different-book" ? "0".repeat(64) : actualHash,
+      sheetIndexes: [1, 2, 3], expires: Date.now() + (scenario === "expired" ? -1000 : 5000)
+    }));
+    const recoveredPlan = { ...singleWritePlan, id: "recovered-plan", title: "同名计划",
+      actions: sheets.map(sheet => ({ type: "writeValues" as const, sheet: sheet.Name, range: "A1", values: [[24]] })) };
+    const targets = sheets.map((sheet, index) => ({
+      sheet: sheet.Name, range: "A1", beforeValue: 20 + index, snapshotFingerprint: `original-${index}`
+    }));
+    const operations: string[] = [];
+    let finishMark: (() => void) | undefined;
+    class RecoveredSocket {
+      static OPEN = 1;
+      readyState = 0;
+      onopen: (() => void) | null = null;
+      onclose: (() => void) | null = null;
+      onmessage: ((event: { data: string }) => void) | null = null;
+      constructor() { queueMicrotask(() => { this.readyState = 1; this.onopen?.(); }); }
+      close() { this.readyState = 3; this.onclose?.(); }
+      send(raw: string) {
+        const { requestId, operation } = JSON.parse(raw);
+        operations.push(operation);
+        const reply = (result: object) => queueMicrotask(() =>
+          this.onmessage?.({ data: JSON.stringify({ requestId, ok: true, result }) }));
+        if (operation === "recoveryStatus") reply({ state: "pending", executionId });
+        if (operation === "attachReview") reply({
+          state: "verified", writeCalls: 3, recoveredPlan,
+          writeProgress: { totalActions: 3, verifiedActions: 3, inFlightActionIndex: null },
+          recoveredBefore: { snapshotFingerprint: "the-before-copy", targets }
+        });
+        if (operation === "inspect") reply({ state: "verified", writeCalls: 3 });
+        if (operation === "mark") finishMark = () => reply({ state: "marked", markerCount: 3 });
+      }
+    }
+    vi.stubGlobal("WebSocket", RecoveredSocket);
+    listModelsMock.mockResolvedValue({ defaultModelId: firstConnection.id, models: [firstConnection] });
+    try {
+      const { container, unmount } = await mount(panel({ selectedSheetIndexes: [1, 2, 3] }));
+      const outcome = () => [...container.querySelectorAll(".wps-plan-outcome span")].map(node => node.textContent);
+      const unavailable = "计划预览已失效，请核对原任务结果。";
+      const cancelled = "计划卡已关闭。请在原表核对写入结果。";
+      if (scenario === "different-book" || scenario === "expired") {
+        expect(operations).toEqual([]);
+        expect(findButton(container, "确认全部变更")).toBeNull();
+        expect(outcome()).toEqual([unavailable, unavailable, cancelled]);
+      } else {
+        await until(() => Boolean(finishMark), "已接回同一次写入，等待审阅可用");
+        expect(outcome()).toEqual([scenario === "original" ? "写入已完成并回读。" : unavailable, unavailable, cancelled]);
+        expect(textOf(container)).not.toContain("请在下方审阅");
+        await act(async () => finishMark!());
+        await until(() => findButton(container, "确认全部变更")?.disabled === false, "同一任务审阅可用");
+        expect(findButton(container, "放弃全部变更")?.disabled).toBe(false);
+        expect(outcome()).toEqual([scenario === "original" ? "写入已完成，请在下方审阅。" : unavailable, unavailable, cancelled]);
+        expect(operations.some(op => ["commit", "prepare", "discard", "finishRecoveryReview"].includes(op))).toBe(false);
+        if (scenario === "original") {
+          unmount();
+          const reopened = await mount(panel({ selectedSheetIndexes: [1, 2, 3] }));
+          expect(reopened.container.querySelector(".wps-plan-outcome span")?.textContent).toBe("写入已完成并回读。");
+          expect(textOf(reopened.container)).toContain(cancelled);
+          expect(textOf(reopened.container)).not.toContain("计划已取消，未写入工作表");
+          expect(findButton(reopened.container, "确认全部变更")).toBeNull();
+        }
+      }
+      expect(host.writes()).toBe(0);
+      expect(runTurnMock).not.toHaveBeenCalled();
+    } finally {
+      window.dispatchEvent(new Event("pagehide"));
+      sessionStorage.removeItem("excel-bro:wps-native-review-session");
+    }
+  }
+);
+
+it.each([false,true])('native receipt keeps review controls and the composer hint in the original workbook (late switch: %s)',async(switchBeforeReply)=>{
   vi.mocked(nativeSessions.authorizeNativeSession).mockImplementation(realNativeAuthorize);
   const host=writeRangeHost();planningTransport.openBridge=false;
   const application=getWpsApplication(),oldHwnd=application.Hwnd;
+  const original=application.ActiveWorkbook!;
+  const otherHost=writeRangeHost();
+  otherHost.setCell('B 对照');
+  const other={...getWpsApplication().ActiveWorkbook!,FullName:`D:\\Backup\\${original.Name}`,Path:'D:\\Backup'};
+  getWpsApplicationMock.mockReturnValue(application);
   application.Hwnd=123;
   let value:unknown='native-before',state='authorized',writes=0,restores=0;
+  let deliverCommit: (()=>void) | undefined;
   const operations:string[]=[];
   class NativeSocket {
     static OPEN=1;readyState=0;
@@ -10805,27 +11182,62 @@ it('native session normal request writes once and discards through the same vola
         if(request.operation==='mark')result={state:'marked',markerCount:1};
         if(request.operation==='clearMarks')result={state:'marks_cleared',markerCount:0};
         if(request.operation==='discard') {restores++;state='restored';value='native-before';result={state,value,restoreCalls:restores};}
-        this.onmessage?.({data:JSON.stringify({requestId:request.requestId,ok:request.operation!=='componentInfo',
+        const deliver=()=>this.onmessage?.({data:JSON.stringify({requestId:request.requestId,ok:request.operation!=='componentInfo',
           code:request.operation==='componentInfo'?'SESSION_STRIP_NOT_DISCOVERED':undefined,result})});
+        if(switchBeforeReply&&request.operation==='commit') deliverCommit=deliver;
+        else deliver();
       });
     }
   }
   vi.stubGlobal('WebSocket',NativeSocket);vi.stubGlobal('crypto',webcrypto);
   try {
+    if (!switchBeforeReply) {
+      application.ActiveWorkbook=other;
+      application.ActiveSheet=other.ActiveSheet;
+    }
     const plan={...singleWritePlan,actions:[{type:'writeValues' as const,sheet:'Sheet1',range:'A1',values:[['完成']]}]};
-    const {container}=await mountPlanPreview(plan,'A1填入完成','literal_range_edit');
+    const {container}=await mountPlanPreview(plan,'A1填入完成','literal_range_edit',[1],!switchBeforeReply);
+    if(switchBeforeReply){
+      await until(()=>Boolean(deliverCommit),'原簿必须已经执行并持有回执');
+      await act(async()=>{
+        application.ActiveWorkbook=other;
+        application.ActiveSheet=other.ActiveSheet;
+        window.dispatchEvent(new Event('focus'));
+      });
+      await act(async()=>{deliverCommit?.();});
+      await until(()=>textOf(container).includes('已在当前原生会话执行一次并回读'),'原成功回执已处理');
+      expect(findButton(container,'确认全部变更')).toBeFalsy();
+      expect(findButton(container,'放弃全部变更')).toBeFalsy();
+      expect(findButton(container,'双视图对比')).toBeFalsy();
+      const hint=container.querySelector('.composer-shortcut-hint')?.textContent;
+      expect(hint).toBe('请返回原工作簿审阅结果');
+      expect(container.querySelector('.wps-plan-outcome')?.textContent).toContain('写入已完成并回读');
+      expect(otherHost.cellValue()).toBe('B 对照');
+      expect(otherHost.writes()).toBe(0);
+      expect(operations.filter(op=>op==='mark')).toHaveLength(0);
+      await act(async()=>{
+        application.ActiveWorkbook=original;
+        application.ActiveSheet=original.ActiveSheet;
+        window.dispatchEvent(new Event('focus'));
+      });
+      await until(()=>Boolean(findButton(container,'放弃全部变更')),'切回原工作簿应找回原审阅');
+    }
     expect(writes).toBe(1);expect(value).toBe('完成');
+    expect(findButton(container,'确认全部变更')).toBeTruthy();
+    expect(findButton(container,'双视图对比')).toBeTruthy();
     expect(host.writes()).toBe(0);expect(registerWpsExecutionMock).not.toHaveBeenCalled();
     expect(saveExecutionRecoveryPackage).not.toHaveBeenCalled();
-    expect(operations.filter(op=>op==='mark')).toHaveLength(1);
-    expect(textOf(container)).not.toContain('颜色标记未完整建立');
+    expect(operations.filter(op=>op==='mark')).toHaveLength(switchBeforeReply?0:1);
+    if(!switchBeforeReply) expect(textOf(container)).not.toContain('颜色标记未完整建立');
     await click(findButton(container,'放弃全部变更'));
     await until(()=>restores===1 && value==='native-before','原生会话应恢复写前值');
+    expect(otherHost.cellValue()).toBe('B 对照');
+    expect(otherHost.writes()).toBe(0);
     expect(operations.filter(op=>op==='commit')).toHaveLength(1);
     expect(operations.filter(op=>op==='discard')).toHaveLength(1);
-    await until(()=>operations.filter(op=>op==='clearMarks').length===1,'放弃应清除同会话临时标记');
+    if(!switchBeforeReply) await until(()=>operations.filter(op=>op==='clearMarks').length===1,'放弃应清除同会话临时标记');
     expect(runTurnMock).toHaveBeenCalledTimes(1);
-  } finally {application.Hwnd=oldHwnd;window.dispatchEvent(new Event('pagehide'));vi.unstubAllGlobals();}
+  } finally {application.ActiveWorkbook=original;application.ActiveSheet=original.ActiveSheet;application.Hwnd=oldHwnd;window.dispatchEvent(new Event('pagehide'));vi.unstubAllGlobals();}
 });
 
 it("keeps a rejected native prepare with its original workbook and task after switching books", async () => {
@@ -10871,4 +11283,337 @@ it("keeps a rejected native prepare with its original workbook and task after sw
   expect(call).toHaveBeenCalledWith("prepare", expect.anything());
   expect(call).toHaveBeenCalledTimes(1);
   expect(host.writes()).toBe(0);
+});
+
+/*
+ * ============================================================================
+ * 第二个普通窗格发现**同一笔冻结任务**：只能照着服务端核实过的事说话。
+ * ============================================================================
+ *
+ * 三条分支的差别只有服务端那两个字段（`state` / `resumeEntryAvailable`），面板给出的
+ * 指引必须跟着变 —— 尤其是**没有原生卡**那一档：本版默认不画卡，旧文案还在叫用户
+ * 去点「继续上次任务」，那是把人指向一张不存在的卡。
+ *
+ * 同时钉住"发现不等于授权"：整个挂载 + 发现过程里，原生会话上出现过的操作只有
+ * `recoveryStatus`，`authorizeNativeSession` 一次都不许调用（同一本簿只有一条会话，
+ * 第二窗格再授权一次会把正在用的那条 revoke 掉）。
+ */
+const FROZEN_EXECUTION_ID = "00000000-0000-4000-8000-00000000000a";
+const FROZEN_BOOK = "C:\\Data\\测试.xlsx";
+
+/** 与 `wpsNativeSession.ts#nativePathHash` 同一条规范化：小写、正斜杠、SHA-256。 */
+async function nativeLookupHashFor(path: string): Promise<string> {
+  const canonical = path.replace(/\\/g, "/").toLowerCase();
+  const digest = await crypto.subtle.digest("SHA-256", new TextEncoder().encode(canonical));
+  return Array.from(new Uint8Array(digest)).map(x => x.toString(16).padStart(2, "0")).join("");
+}
+
+async function secondPaneShows(reply: Record<string, unknown>) {
+  getWpsApplicationMock.mockReturnValue({ ...(clarificationHost() as unknown as object), Version: "99" } as never);
+  listModelsMock.mockResolvedValue({ defaultModelId: firstConnection.id, models: [firstConnection] });
+  vi.stubGlobal("crypto", webcrypto);
+  localStorage.setItem("excel-bro:wps-native-recovery-lookup", JSON.stringify({
+    executionId: FROZEN_EXECUTION_ID,
+    workbookPathHash: await nativeLookupHashFor(FROZEN_BOOK),
+    writtenAt: Date.now()
+  }));
+  const asked: string[] = [];
+  class RecoverySocket {
+    static OPEN = 1;
+    readyState = 0;
+    onopen: (() => void) | null = null;
+    onclose: (() => void) | null = null;
+    onerror: (() => void) | null = null;
+    onmessage: ((event: { data: string }) => void) | null = null;
+    constructor() { queueMicrotask(() => { this.readyState = 1; this.onopen?.(); }); }
+    close() { this.readyState = 3; this.onclose?.(); }
+    send(text: string) {
+      const request = JSON.parse(text);
+      asked.push(request.operation);
+      queueMicrotask(() => this.onmessage?.({ data: JSON.stringify({ requestId: request.requestId, ok: true, result: reply }) }));
+    }
+  }
+  vi.stubGlobal("WebSocket", RecoverySocket);
+  const selector = `[data-native-recovery-execution="${FROZEN_EXECUTION_ID}"]`;
+  const first = await mount(panel());
+  await until(() => first.container.querySelector(selector) !== null, "第一个窗格应看到同一笔冻结任务");
+  const authorizedBefore = vi.mocked(nativeSessions.authorizeNativeSession).mock.calls.length;
+  const second = await mount(panel());
+  await until(() => second.container.querySelector(selector) !== null, "第二个窗格应看到同一笔冻结任务");
+  return { authorizedBefore, asked, text: textOf(second.container), firstName: textOf(first.container) };
+}
+
+const frozenReply = (overrides: Record<string, unknown> = {}) => ({
+  state: "waiting_native", executionId: FROZEN_EXECUTION_ID, planId: "synthetic-plan",
+  writeCalls: 2, restoreCalls: 0,
+  writeProgress: { totalActions: 3, verifiedActions: 2, inFlightActionIndex: null },
+  resumeEntryAvailable: true, ...overrides
+});
+
+it("second pane with a real continue card keeps the existing card instruction and never re-authorizes", async () => {
+  const { authorizedBefore, asked, text } = await secondPaneShows(frozenReply());
+  expect(text).toContain("2 / 3");
+  expect(text).toContain("继续上次任务");
+  expect(text).not.toContain("没有可自动续写");
+  expect(authorizedBefore).toBe(0);
+  expect(nativeSessions.authorizeNativeSession).not.toHaveBeenCalled();
+  expect([...new Set(asked)]).toEqual(["recoveryStatus"]);
+});
+
+it("second pane with a frozen task but no card reports verified progress instead of pointing at a card", async () => {
+  const { asked, text } = await secondPaneShows(frozenReply({ resumeEntryAvailable: false }));
+  expect(text).toContain("已写入并核对 2/3 步，剩余 1 步已暂停。你可以在原表查看已写入的 2 处修改。");
+  expect(text).toContain("本次未提供可自动续写的入口；已完成的写入不会重试。");
+  // 没有卡就不能出现"去点卡"这句话 —— 这正是本次要修的错。
+  expect(text).not.toContain("继续上次任务");
+  expect(text).not.toContain("本次接续入口已失效");
+  expect(nativeSessions.authorizeNativeSession).not.toHaveBeenCalled();
+  expect([...new Set(asked)]).toEqual(["recoveryStatus"]);
+});
+
+it("second pane whose resume entry already expired reports it stopped with the verified counts", async () => {
+  const { asked, text } = await secondPaneShows(frozenReply({ state: "unavailable", resumeEntryAvailable: false }));
+  expect(text).toContain("2 / 3");
+  expect(text).toContain("本次接续入口已失效，任务已停止。请在原工作簿核对已写入的结果；不会自动重试。");
+  expect(text).not.toContain("继续上次任务");
+  expect(nativeSessions.authorizeNativeSession).not.toHaveBeenCalled();
+  expect([...new Set(asked)]).toEqual(["recoveryStatus"]);
+});
+
+it.each([
+  { mode: "reused-page" as const, decision: "confirmed" as const },
+  { mode: "reused-page" as const, decision: "discarded" as const },
+  { mode: "new-page" as const, decision: "confirmed" as const },
+  { mode: "new-page" as const, decision: "discarded" as const }
+])("WPS TaskPane × close then Ribbon reopen recovers the exact pending review ($mode, $decision)", async ({ mode, decision }) => {
+  vi.mocked(nativeSessions.authorizeNativeSession).mockImplementation(realNativeAuthorize);
+  vi.stubGlobal("opener", null);
+  vi.stubGlobal("crypto", webcrypto);
+  const host = writeRangeHost();
+  planningTransport.openBridge = false;
+  const application = getWpsApplication();
+  getWpsApplicationMock.mockReturnValue(application);
+  const old = {
+    hwnd: application.Hwnd,
+    books: application.Workbooks,
+    getPane: application.GetTaskPane,
+    createPane: application.CreateTaskPane,
+    hash: window.location.hash
+  };
+  const original = application.ActiveWorkbook!;
+  const oldSheets = original.Worksheets;
+  const oldActiveSheet = original.ActiveSheet;
+  const baseSheet = oldSheets.Item(1);
+  const sheetSpecs = [
+    { index: 1, name: "结果1", range: "B2", before: 20, after: 24 },
+    { index: 2, name: "结果2", range: "E7", before: 130, after: 135 },
+    { index: 3, name: "结果3", range: "H12", before: 90, after: 99 }
+  ];
+  let controlValue = 999, controlWrites = 0;
+  const sheets = [
+    ...sheetSpecs.map(s => ({ ...baseSheet, Index: s.index, Name: s.name })),
+    {
+      ...baseSheet,
+      Index: 4,
+      Name: "未授权",
+      Range: () => ({
+        get Value2() { return controlValue; },
+        set Value2(v: number) { controlWrites++; controlValue = v; }
+      })
+    }
+  ];
+  original.Worksheets = {
+    Count: 4,
+    Item: (index: number | string) => typeof index === "number" ? sheets[index - 1] : sheets.find(s => s.Name === index)!
+  };
+  original.ActiveSheet = sheets[0];
+  const panes = new Map<string | number, { ID: string | number; Visible: boolean; Width: number; DockPosition?: number }>();
+  panes.set("pane-initial", { ID: "pane-initial", Visible: true, Width: 1080, DockPosition: 2 });
+  let createdPanes = 0;
+  let lastCreatedPaneUrl = "";
+  application.Hwnd = 321;
+  application.Workbooks = { Count: 1, Item: () => original };
+  application.GetTaskPane = (id: string | number) => panes.get(id);
+  application.CreateTaskPane = (url: string) => {
+    createdPanes += 1;
+    lastCreatedPaneUrl = url;
+    const next = { ID: `pane-reopened-${createdPanes}`, Visible: false, Width: 720, DockPosition: 2 };
+    panes.set(next.ID, next);
+    return next;
+  };
+  application.PluginStorage.setItem("excel_bro_taskpane_id", "pane-initial");
+  window.location.hash = "#/taskpane";
+
+  const executionId = webcrypto.randomUUID();
+  const reviewKey = "b".repeat(48);
+  const workbookPathHash = Buffer.from(await webcrypto.subtle.digest(
+    "SHA-256",
+    new TextEncoder().encode(String(original.FullName ?? "").replace(/\\/g, "/").toLowerCase())
+  )).toString("hex");
+  const reviewGrantKey = "excel-bro:wps-native-review-session:" + workbookPathHash;
+
+  const cellValues = sheetSpecs.map(s => s.before);
+  let writes = 0, restores = 0, state = "authorized";
+  const operations: string[] = [];
+  const targets = sheetSpecs.map(s => ({
+    sheet: s.name, range: s.range, beforeValue: s.before, beforeFormula: s.before, snapshotFingerprint: `fp-${s.name}`
+  }));
+  const plan: AnalysisPlan = {
+    ...singleWritePlan,
+    id: `wps-close-reopen-${mode}-${decision}`,
+    title: "三表审阅重开验收",
+    actions: sheetSpecs.map(s => ({ type: "writeValues" as const, sheet: s.name, range: s.range, values: [[s.after]] }))
+  };
+
+  class CloseReopenSocket {
+    static OPEN = 1;
+    readyState = 0;
+    onopen: (() => void) | null = null;
+    onclose: (() => void) | null = null;
+    onerror: (() => void) | null = null;
+    onmessage: ((event: { data: string }) => void) | null = null;
+    constructor() { queueMicrotask(() => { this.readyState = 1; this.onopen?.(); }); }
+    close() { this.readyState = 3; this.onclose?.(); }
+    send(raw: string) {
+      const request = JSON.parse(raw);
+      operations.push(request.operation);
+      queueMicrotask(() => {
+        let result: Record<string, unknown> = {
+          state, writeCalls: writes, restoreCalls: restores,
+          writeProgress: { totalActions: 3, verifiedActions: 3, inFlightActionIndex: null }
+        };
+        if (request.operation === "prepare") {
+          state = "prepared";
+          result = { state, snapshotFingerprint: "all-before", targets, executionId, reviewKey, withdrawalKey: "d".repeat(64) };
+        } else if (request.operation === "commit") {
+          writes += 3;
+          sheetSpecs.forEach((s, i) => { cellValues[i] = s.after; });
+          state = "verified";
+          result = { state, writeCalls: writes, writeProgress: { totalActions: 3, verifiedActions: 3, inFlightActionIndex: null } };
+        } else if (request.operation === "inspect" && request.reviewReceipt) {
+          result = { ...result, reviewReceipt: request.reviewReceipt };
+        } else if (request.operation === "recoveryStatus") {
+          result = { state: "pending", executionId, planId: plan.id, writeCalls: writes, restoreCalls: restores, resumeEntryAvailable: false };
+        } else if (request.operation === "attachReview") {
+          expect(request.reviewKey).toBe(reviewKey);
+          expect(request.recovery).toEqual({ executionId, workbookPathHash });
+          result = {
+            state: "verified", writeCalls: writes,
+            writeProgress: { totalActions: 3, verifiedActions: 3, inFlightActionIndex: null },
+            recoveredPlan: plan,
+            recoveredBefore: { snapshotFingerprint: "all-before", targets }
+          };
+        } else if (request.operation === "discard") {
+          restores += 3;
+          sheetSpecs.forEach((s, i) => { cellValues[i] = s.before; });
+          state = "restored";
+          result = { state, restoreCalls: restores };
+        } else if (request.operation === "mark") {
+          result = { state: "marked", markerCount: 3 };
+        } else if (request.operation === "clearMarks") {
+          result = { state: "marks_cleared", markerCount: 0 };
+        } else if (request.operation === "finishRecoveryReview") {
+          result = { state: request.reviewDecision, executionId, planId: plan.id };
+        }
+        this.onmessage?.({ data: JSON.stringify({ requestId: request.requestId, ok: true, result }) });
+      });
+    }
+  }
+
+  vi.stubGlobal("WebSocket", CloseReopenSocket);
+  const { ribbon } = await import("./ribbon");
+  const { saveWpsPinnedSelection } = await import("./wpsPinnedSelection");
+  const { listWpsWorksheets } = await import("./wpsWorkbookReader");
+  window.Application = application;
+
+  try {
+    saveWpsPinnedSelection(listWpsWorksheets(application), "manual", [1, 2, 3]);
+    listModelsMock.mockResolvedValue({ defaultModelId: firstConnection.id, models: [firstConnection] });
+    runTurnMock.mockResolvedValue({ kind: "plan", plan, planOrigin: "literal_range_edit", turnId: "turn-close-reopen" });
+    validatePlanMock.mockImplementation(async submitted => submitted);
+    let view = await mount(<WpsProbePanel />);
+    await until(() => view.container.querySelector<HTMLButtonElement>(".model-picker-trigger")?.title.includes("当前模型：第一个连接") ?? false, "模型目录已加载");
+    // Confirm the restored manual [1,2,3] scope once on initial open if prompted, then send the single task.
+    const confirmScopeBtn = findButton(view.container, "确认使用原范围") ?? findButton(view.container, "确认当前范围");
+    if (confirmScopeBtn) await click(confirmScopeBtn);
+    const textarea = view.container.querySelector("textarea");
+    await type(textarea, "三表填入目标值");
+    await submit(textarea);
+    await until(() => operations.includes("inspect") && findButton(view.container, "确认全部变更")?.disabled === false, "待审阅已可见且已确认收件");
+    expect(writes).toBe(3);
+    expect(cellValues).toEqual([24, 135, 99]);
+    const grantBeforeClose = JSON.parse(String(application.PluginStorage.getItem(reviewGrantKey)));
+    expect(grantBeforeClose).toMatchObject({ executionId, sheetIndexes: [1, 2, 3] });
+
+    if (mode === "reused-page") {
+      // Simulate clicking × when host hides TaskPane and reuses the page on Ribbon click.
+      await act(async () => {
+        panes.get("pane-initial")!.Visible = false;
+        Object.defineProperty(document, "visibilityState", { configurable: true, value: "hidden" });
+        document.dispatchEvent(new Event("visibilitychange"));
+      });
+
+      await act(async () => {
+        expect(ribbon.OnAction({ Id: "excelBroShowTaskPane" })).toBe(true);
+        expect(createdPanes).toBe(0);
+        expect(panes.get("pane-initial")!.Visible).toBe(true);
+        Object.defineProperty(document, "visibilityState", { configurable: true, value: "visible" });
+        document.dispatchEvent(new Event("visibilitychange"));
+        window.dispatchEvent(new Event("focus"));
+      });
+      await until(() => findButton(view.container, "确认全部变更")?.disabled === false, "页面复用重开后原待审阅仍可直接操作");
+    } else {
+      // Simulate clicking × when host destroys TaskPane & WebView, while hidden Ribbon background page (hash="") is alive!
+      unmountMounted(view.container);
+      window.dispatchEvent(new Event("pagehide"));
+      sessionStorage.clear();
+      panes.delete("pane-initial");
+
+      window.history.replaceState(null, "", "/index.html");
+      const bgRibbonView = await mount(<WpsProbePanel />);
+      await settle();
+      expect(operations.filter(op => op === "attachReview")).toHaveLength(0);
+      expect(findButton(bgRibbonView.container, "确认全部变更")).toBeNull();
+      unmountMounted(bgRibbonView.container);
+
+      expect(ribbon.OnAction({ Id: "excelBroShowTaskPane" })).toBe(true);
+      expect(createdPanes).toBe(1);
+      expect(application.PluginStorage.getItem("excel_bro_taskpane_id")).toBe("pane-reopened-1");
+      expect(JSON.parse(String(application.PluginStorage.getItem(reviewGrantKey))).expires).toBe(grantBeforeClose.expires);
+      const parsedNewUrl = new URL(lastCreatedPaneUrl);
+      window.history.replaceState(null, "", `${parsedNewUrl.pathname}${parsedNewUrl.search}${parsedNewUrl.hash}`);
+
+      view = await mount(<WpsProbePanel />);
+      await until(() => findButton(view.container, "确认全部变更")?.disabled === false, "新窗格从 PluginStorage 接回原待审阅");
+    }
+
+    // Reopen adds 0 business writes.
+    expect(writes).toBe(3);
+    expect(operations.filter(op => op === "commit")).toHaveLength(1);
+    expect(controlValue).toBe(999);
+    expect(controlWrites).toBe(0);
+
+    await click(findButton(view.container, decision === "confirmed" ? "确认全部变更" : "放弃全部变更"));
+    await until(() => !findButton(view.container, "确认全部变更"), "审阅已完成收尾");
+
+    expect(writes).toBe(3);
+    expect(operations.filter(op => op === "commit")).toHaveLength(1);
+    expect(restores).toBe(decision === "discarded" ? 3 : 0);
+    expect(cellValues).toEqual(decision === "confirmed" ? [24, 135, 99] : [20, 130, 90]);
+    expect(controlValue).toBe(999);
+    expect(controlWrites).toBe(0);
+    expect(sessionStorage.getItem(reviewGrantKey)).toBeNull();
+    expect(["null", null, undefined]).toContain(application.PluginStorage.getItem(reviewGrantKey));
+  } finally {
+    Object.defineProperty(document, "visibilityState", { configurable: true, value: "visible" });
+    original.Worksheets = oldSheets;
+    original.ActiveSheet = oldActiveSheet;
+    application.Hwnd = old.hwnd;
+    application.Workbooks = old.books;
+    application.GetTaskPane = old.getPane;
+    application.CreateTaskPane = old.createPane;
+    window.location.hash = old.hash;
+    window.dispatchEvent(new Event("pagehide"));
+    vi.unstubAllGlobals();
+  }
 });

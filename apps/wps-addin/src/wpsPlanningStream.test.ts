@@ -42,6 +42,27 @@ import {
 } from "./wpsPlanningStream";
 import { assertKnownResultKind, isPlanningPause } from "./wpsPlanningTypes";
 import { StreamingToolDeliveryUnavailableError } from "../../excel-addin/src/api";
+
+it("ordinary status transport preserves the server checkpoint key for source invalidation", async () => {
+  const key = "c".repeat(64);
+  const payload = {turnId:"turn-source-terminal",status:"waiting_user",revision:7,lastSequence:3,
+    canContinue:true,sourceFingerprint:"original-source",sourceFingerprintSheets:["Source","Result"],
+    sourceInvalidationKey:key,continuation:{available:true,code:null,message:"",stage:"after_tool",sourceVerificationRequired:true}};
+  const fetch = vi.fn(async(_url:RequestInfo|URL)=>new Response(JSON.stringify(payload),{status:200}));
+  vi.stubGlobal("fetch",fetch);
+  const status=await getWpsPlanningTaskStatus(payload.turnId);
+  expect(fetch).toHaveBeenCalledOnce();
+  expect(String(fetch.mock.calls[0]?.[0])).toContain(`/api/turn/${payload.turnId}/status`);
+  expect(status.sourceInvalidationKey).toBe(key);
+  expect(status.sourceFingerprint).toBe(payload.sourceFingerprint);
+  expect(status.sourceFingerprintSheets).toEqual(["Source","Result"]);
+  expect(status.revision).toBe(7);
+});
+
+it.each([null,undefined,"not-a-checkpoint",123])("does not manufacture an invalid checkpoint identity (%s)",(sourceInvalidationKey)=>{
+  const status=normalizeWpsPlanningStatus("turn-source-terminal",{status:"waiting_user",sourceInvalidationKey});
+  expect(status.sourceInvalidationKey).toBeNull();
+});
 import {
   newPlanningCursor,
   planningAfterSequence,

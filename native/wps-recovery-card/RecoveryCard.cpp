@@ -149,7 +149,9 @@ bool makeCard(const Command& command) {
         font.lfHeight = -scaled(14);
         wcscpy_s(font.lfFaceName, L"Microsoft YaHei UI");
         cardFont = CreateFontIndirectW(&font);
-        card = CreateWindowExW(WS_EX_TOOLWINDOW | WS_EX_CONTROLPARENT, CardClass, L"Excel Bro · 上次任务", WS_POPUP | WS_CAPTION | WS_SYSMENU,
+        // Keep the original document as owner while exposing the native card
+        // as a separate keyboard and desktop accessibility target.
+        card = CreateWindowExW(WS_EX_APPWINDOW | WS_EX_CONTROLPARENT, CardClass, L"Excel Bro · 上次任务", WS_POPUP | WS_CAPTION | WS_SYSMENU,
                                0, 0, 1, 1, document(), nullptr, module, nullptr);
     }
     if (!card || !cardFont || !child(card, L"STATIC", binding.book, 12, 8, 386, 42) ||
@@ -164,7 +166,7 @@ bool makeCard(const Command& command) {
 }
 
 LRESULT CALLBACK receive(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
-    if (msg == WM_APP + 0x51) return 3;
+    if (msg == WM_APP + 0x51) return 4;
     if (msg != WM_COPYDATA) return DefWindowProcW(hwnd, msg, wp, lp);
     const auto* data = reinterpret_cast<const COPYDATASTRUCT*>(lp);
     if (!data || data->dwData != Magic || data->cbData != sizeof(Command) || !data->lpData) return 0;

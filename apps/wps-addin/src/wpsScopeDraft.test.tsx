@@ -4,10 +4,12 @@ import { SCOPE_ADMISSION_MESSAGES } from "@excel-bro/core/scopeAdmission";
 import { createRoot } from "react-dom/client";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import WpsProbePanel from "./WpsProbePanel";
+import { reconcileNativeRecoveryScope } from "./wpsNativeSession";
 import { getWpsApplication } from "./wpsHost";
 import { listWpsWorksheets, type WpsWorkbookMetadata } from "./wpsWorkbookReader";
 
 vi.mock("./ribbon", () => ({ initializeRestoredTaskPaneWidth: () => undefined }));
+vi.mock("./wpsNativeSession", () => ({reconcileNativeRecoveryScope:vi.fn(async()=>{})}));
 vi.mock("./devProbe", () => ({ reportDevProbe: () => undefined }));
 vi.mock("./wpsHost", async (importOriginal) => {
   const actual = await importOriginal<typeof import("./wpsHost")>();
@@ -167,6 +169,23 @@ afterEach(() => {
 });
 
 describe("数据范围：勾选即授权", () => {
+  it("撤下一张表时保留已提交范围直到原生任务确认，失败可以重试", async () => {
+    const {container}=await mount(<WpsProbePanel/>);
+    await click(byText(container, ".scope-trigger", ""));
+    await click(byText(container, ".scope-mode-list button", "选择多个"));
+    await click(sheetButton(container, "明细"));
+    expect(committed(container)).toBe("1,2");
+    const native=vi.mocked(reconcileNativeRecoveryScope);
+    native.mockRejectedValueOnce(new Error("原任务暂时无法应答"));
+    scopeAuthorization.mockClear();
+    await click(sheetButton(container, "明细"));
+    expect(native.mock.lastCall).toEqual(["C:\\数据\\测试.xlsx",[expect.objectContaining({index:1,name:"订单"})]]);
+    expect(scopeAuthorization).not.toHaveBeenCalled();
+    expect(committed(container)).toBe("1,2");
+    expect(container.textContent).toContain("原任务暂时无法应答");
+    await click(byText(container, ".scope-close", "确认"));
+    expect(committed(container)).toBe("1");
+  });
   it("analysis confirmation from automatic scope keeps the selected worksheet when resolving immediately afterwards",async()=>{
     const {container}=await mount(<WpsProbePanel/>);
     expect(committed(container)).toBe("1");

@@ -124,6 +124,37 @@ def test_a1_unknown_host_state_cannot_be_marked_complete(execution):
     assert e.status() == before
 
 
+def test_a1_cold_discovery_reads_the_durable_two_step_checkpoint(execution, monkeypatch):
+    e = execution
+    for index in range(2):
+        e.start(index)
+        e.complete(index)
+    e.suspend()
+    saved = e.status()
+
+    # Reopen the database through a fresh ledger. The client knows only the workbook identity.
+    monkeypatch.setattr(main, "_folder_operation_ledger", FolderOperationLedger(lambda: e.db_path))
+    workbook_identity = saved["workbookIdentity"]
+    pending = f"/api/{e.host}/executions/pending"
+    with TestClient(main.app) as reopened:
+        discovery = reopened.get(pending, params={"workbookIdentity": workbook_identity})
+        assert discovery.status_code == 200, discovery.text
+        body = discovery.json()
+        assert body["namespace"] == e.host and body["workbookIdentity"] == workbook_identity
+        (candidate,) = body["candidates"]
+        assert candidate["kind"] == "resume"
+        assert candidate["nextActionIndex"] == 2
+        assert candidate["inFlightActionIndex"] is None
+        assert candidate["ownerActive"] is False
+        assert candidate["canResume"] is True
+        detail = reopened.get(f"/api/{e.host}/executions/{candidate['operationId']}")
+        assert detail.status_code == 200, detail.text
+        assert detail.json() == saved
+        assert saved["ownerToken"] is None
+        assert saved["checkpoint"] is not None
+        assert reopened.get(pending, params={"workbookIdentity": workbook_identity}).json() == body
+
+
 def test_a1_concurrent_resume_has_one_owner_and_rejects_stale_receipt(execution):
     e = execution
     original_owner = e.state["ownerToken"]

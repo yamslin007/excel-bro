@@ -153,34 +153,6 @@ vi.mock("./wpsHost", async (importOriginal) => ({
 // 原生对照走真实模块，但跳过需要窗口排列 / 副本读回的宿主能力 —— 本文件要验的
 // 是"数据登记→计划→写回→撤销"，不是并排审阅。
 vi.mock("./wpsNativeComparison", () => ({
-  WpsFormulaTrialError: class WpsFormulaTrialError extends Error {},
-  stageWpsNativeComparison: vi.fn((_application: unknown, plan: unknown) => {
-    const prepared = plan as { actions: { values?: unknown[][] }[] };
-    return {
-      plan,
-      changedCells: ["A1"],
-      reviews: [],
-      original: { Name: "会员.xlsx" },
-      copy: { Name: "Book1" },
-      copyIdentity: { name: "Book1", fullName: null, path: null },
-      originalBefore: prepared.actions.map(() => ({
-        values: [[]],
-        formulas: [[]],
-        valuesCaptured: true
-      })),
-      copyFingerprints: prepared.actions.map(() => "copy-fingerprint"),
-      copyAfter: prepared.actions.map((action) => ({
-        values: action.values ?? [[]],
-        formulas: [],
-        valuesCaptured: true
-      }))
-    };
-  }),
-  // 执行前快照只读原表、不建副本（与真实实现同语义）。
-  /*
-   * 执行前副本：真实实现按**执行前快照**重建（先复制、再把快照写回副本）。
-   * 替身只保证形状与"调用过"，真正的重建逻辑由 `wpsNativeComparison` 单测覆盖。
-   */
   stageWpsBeforeComparison: vi.fn((_application: unknown, before: unknown) => ({
     plan: (before as { prepared: unknown }).prepared,
     original: { Name: "测试.xlsx" },
@@ -197,8 +169,6 @@ vi.mock("./wpsNativeComparison", () => ({
     values: [],
     workbookFullName: "C:////Data////会员.xlsx"
   })),
-  compareCommittedWpsResultToCopy: vi.fn(() => "matched"),
-  verifyWpsNativeComparison: vi.fn(),
   discardWpsNativeComparison: vi.fn(() => "closed"),
   /*
    * 副本登记/切表适配层后来新增了这些出口；这里的替身只需保证"调用不炸"，
@@ -241,7 +211,7 @@ async function until(check: () => boolean, message: string): Promise<void> {
 function findButton(container: HTMLElement, name: string): HTMLButtonElement | null {
   return (
     Array.from(container.querySelectorAll("button")).find(
-      (item) => (item.textContent ?? "").trim() === name
+      (item) => (item.textContent ?? "").trim() === name || item.getAttribute("aria-label") === name
     ) ?? null
   );
 }
@@ -267,13 +237,6 @@ function cardUndoButton(container: HTMLElement): HTMLButtonElement | null {
  * 写回入口在勾选前是**禁用**的（确认框是真闸）：不勾就点，写入会被拦下、
  * 原表一格不写 —— 所以走完写回链路前必须先勾这里。
  */
-async function acknowledgeCopy(container: HTMLElement): Promise<void> {
-  const review = container.querySelector<HTMLElement>(".wps-native-review-status");
-  const checkbox = review?.querySelector<HTMLInputElement>('input[type="checkbox"]') ?? null;
-  if (!checkbox) throw new Error("审阅卡里应有「我已核对副本」确认项");
-  if (!checkbox.checked) await click(checkbox);
-}
-
 async function type(
   element: HTMLTextAreaElement | null,
   value: string

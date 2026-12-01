@@ -27,6 +27,7 @@ import { initializeRestoredTaskPaneWidth } from "./ribbon";
 import type { SourceScopePickerRequest } from '../../excel-addin/src/hooks/useSourceAuthorizationTask';
 import WpsAgentPanel from "./WpsAgentPanel";
 import { loadWpsPinnedSelection, saveWpsPinnedSelection } from "./wpsPinnedSelection";
+import { reconcileNativeRecoveryScope } from "./wpsNativeSession";
 import { getWpsApplication, readWpsHostProbe, type WpsHostProbe } from "./wpsHost";
 import {
   listWpsWorksheets,
@@ -339,7 +340,7 @@ export default function WpsProbePanel() {
 
   /** 打开选择器时展示当前授权；只查看、刷新或关闭不构成新的授权。 */
   const openScope = () => {
-    if (immediateScope.isPending()) { setScopeOpen(true); return; }
+    if (immediateScope.isPending() && admission.canCommit) { setScopeOpen(true); return; }
     setScopeError("");
     try {
       const current = listWpsWorksheets(getWpsApplication());
@@ -419,6 +420,8 @@ export default function WpsProbePanel() {
     try {
       if (sourceScopePicker && draftSource !== 'workbook') { setScopeError('原查询只针对当前工作簿。'); return false; }
       if (draftSource === "folder" && draftFolderKeys.length === 0) {
+        await reconcileNativeRecoveryScope(metadata?.fullName ?? null, []);
+        if (!isCurrent()) return false;
         setFolderScope(null);
         setScopeSource("folder");
         return true;
@@ -438,6 +441,8 @@ export default function WpsProbePanel() {
           setScopeError("工作目录内容已变化，请刷新后重新选择。");
           return false;
         }
+        await reconcileNativeRecoveryScope(metadata?.fullName ?? null, []);
+        if (!isCurrent()) return false;
         setFolderScope({ root, keys: [...draftFolderKeys] });
         setScopeSource("folder");
         return true;
@@ -459,6 +464,8 @@ export default function WpsProbePanel() {
       }
       // Native read consent is a separate, current one-shot grant. It is not
       // a positive answer to the historical worksheet-object identity guard.
+      await reconcileNativeRecoveryScope(nextMetadata.fullName, nextMetadata.sheets.filter(s => nextIndexes.includes(s.index)));
+      if (!isCurrent()) return false;
       const accepted = nativeReadonly ? true : await scopeConfirmation.current?.(target, { isCurrent, allowEmpty: true });
       if (!isCurrent()) return false;
       if (!accepted) {
@@ -972,7 +979,20 @@ export default function WpsProbePanel() {
                 >↻</i>
                 {" "}刷新
               </button>
-              <button type="button" className="scope-close" data-scope-pending={immediateScope.pending} onClick={() => immediateScope.request(() => setScopeOpen(false))}>{sourceScopePicker ? '确认并继续查询' : '确认'}</button>
+              <button
+                type="button"
+                className="scope-close"
+                data-scope-pending={immediateScope.pending}
+                onClick={() => {
+                  immediateScope.request(() => setScopeOpen(false));
+                  if (admissionIds.length > 0 && !admission.checking && !admission.canCommit) {
+                    refresh();
+                    void admission.retry();
+                  }
+                }}
+              >
+                {sourceScopePicker ? '确认并继续查询' : '确认'}
+              </button>
             </div>
           )}
           {folderError && <p role="alert" className="authorized-target-error">{folderError}</p>}
@@ -1040,6 +1060,20 @@ export default function WpsProbePanel() {
         scopeRestored={scopeRestored}
         scopePickerOpen={scopeOpen}
         onScopeConfirmationReady={registerScopeConfirmation}
+        onFollowActiveSheet={(indexes) => {
+          try {
+            const nextMetadata = listWpsWorksheets(getWpsApplication());
+            const nextProbe = runProbe();
+            if (nextProbe.status === "ready") setProbe(nextProbe);
+            setMetadata(nextMetadata);
+            setSelectedIndexes(indexes);
+            if (!scopeOpen && draftMode === "auto") {
+              setDraftIndexes(indexes);
+            }
+          } catch {
+            // Host transient read failure will be surfaced on next explicit check.
+          }
+        }}
         onAuthorizeTarget={(indexes) => {
           // 用户已经明确确认过一份范围：之后不再是"重载后待确认"的场景。
           setScopeRestored(false);

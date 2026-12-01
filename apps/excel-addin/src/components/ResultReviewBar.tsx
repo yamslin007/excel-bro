@@ -41,6 +41,23 @@ export function resultReviewComposerActive(state: ResultReviewState, answering: 
 }
 
 /**
+ * 待审阅期间，输入框里那颗 EB 菜单要不要画 —— **唯一**出处，Excel / WPS 读同一份。
+ *
+ * 这块卡片自己收尾：以「双视图对比 / 放弃全部变更 / 确认全部变更」结束。菜单图标
+ * 留在这里只会多出一条只有图标（外加一句提示）的行，把卡片尾巴拉开一截；用户要的是
+ * 「卡片在三个按钮下方自然结束」。
+ *
+ * 判据只用**已有的审阅状态**，不另立界面开关：
+ * - 审阅接管输入框时（`resultReviewComposerActive`）工具条整段不画，这条是双保险；
+ * - 卡片被停靠到上方时（目标内容变化、澄清作答中、续跑接管）它才是真正起作用的那条；
+ * - 确认/放弃之后 `phase` 一变，菜单立刻回来 —— 不要用 `pending`/`markerPending`
+ *   之类收尾标记来判断，否则「已确认但标记没清」会让菜单一直不回来。
+ */
+export function composerAppMenuVisible(state: ResultReviewState): boolean {
+  return state.phase !== 'reviewing';
+}
+
+/**
  * 审阅栏这一刻会不会画出来 —— **唯一**出处。
  *
  * 固定区域容器（`ComposerActionDock`）要按"有没有这一块"决定展开谁，如果它自己
@@ -100,9 +117,14 @@ export function reviewStatusBarSuppressedByRecovery(args: {
 }
 
 /** Kept outside the scrolling conversation so the decision stays reachable. */
-export function ResultReviewBar({ state, title, compareUnavailable, stripIssue, onCompare, onExitComparison, onConfirm, onDiscard, onRetryMarker, onRetryCopy, onRetryDecision, onComparisonSheet, paneNeedsResize = false, inComposer = false, updateOnly = false }: {
+export function ResultReviewBar({ state, title, inlineSummary, singleTarget = false, compareUnavailable, stripIssue, stripDiagnostic, onCompare, onExitComparison, onConfirm, onDiscard, onRetryMarker, onRetryCopy, onRetryDecision, onComparisonSheet, paneNeedsResize = false, inComposer = false, updateOnly = false }: {
   state: ResultReviewState; title: string;
+  /** 底部审阅栏直出的单行具体动作摘要，免去用户上下滚动对表。 */
+  inlineSummary?: string | null;
+  /** 单区域/单动作修改时展示更自然的「放弃变更 / 确认变更」，保留「确认全部变更」无障碍语义。 */
+  singleTarget?: boolean;
   stripIssue?: string;
+  stripDiagnostic?: string;
   inComposer?: boolean;
   updateOnly?: boolean;
   paneNeedsResize?: boolean;
@@ -121,6 +143,9 @@ export function ResultReviewBar({ state, title, compareUnavailable, stripIssue, 
   onRetryDecision?(): void;
 }) {
   compareUnavailable = state.comparisonUnavailable || compareUnavailable;
+  const comparisonDiagnostic = compareUnavailable && state.comparisonDiagnostic
+    ? <p>双视图诊断 {state.comparisonDiagnostic}</p> : null;
+  const mountDiagnostic = stripDiagnostic ? <p>对比故障诊断 {stripDiagnostic}</p> : null;
   const [hiddenPickerKey, setHiddenPickerKey] = useState<string | null>(null);
   const multipleSheets = (state.comparisonSheets?.length ?? 0) > 1 && Boolean(onComparisonSheet);
   const pickerVisible = state.comparing && multipleSheets && hiddenPickerKey !== state.key;
@@ -142,6 +167,10 @@ export function ResultReviewBar({ state, title, compareUnavailable, stripIssue, 
     {state.copyCleanup && onRetryCopy && <button type="button" className="secondary-button" disabled={state.pending || Boolean(state.decisionPending)} onClick={onRetryCopy}>重试清理副本</button>}
     {state.decisionPending && onRetryDecision && <button type="button" className="secondary-button" disabled={state.pending} onClick={onRetryDecision}>重试记录结果</button>}
   </>;
+  const discardAriaLabel = updateOnly ? "撤销本次更新" : "放弃全部变更";
+  const confirmAriaLabel = updateOnly ? "确认本次更新" : "确认全部变更";
+  const discardVisualText = updateOnly ? "撤销本次更新" : singleTarget ? "放弃变更" : "放弃全部变更";
+  const confirmVisualText = updateOnly ? "确认本次更新" : singleTarget ? "确认变更" : "确认全部变更";
   if (!resultReviewVisible(state)) return null;
   if (inComposer) {
     return <section className="result-review-bar result-review-composer" aria-label="本次结果审阅" aria-busy={state.pending}>
@@ -149,15 +178,20 @@ export function ResultReviewBar({ state, title, compareUnavailable, stripIssue, 
         <strong>{state.phase === 'reviewing' ? `待审阅${state.comparisonSheets?.length ? ` · ${state.comparisonSheets.length} 张表` : ''}` : '变更已处理，标记待清理'}</strong>
         {!compareUnavailable && state.phase === 'reviewing' && state.comparing && multipleSheets && <button type="button" className="result-review-picker-toggle" disabled={state.pending} aria-expanded={pickerVisible} onClick={() => setHiddenPickerKey(pickerVisible ? state.key : null)}>{pickerVisible ? '收起选表' : '展开选表'}</button>}
       </div>
+      {state.phase === 'reviewing' && inlineSummary && (
+        <p className="result-review-inline-summary">{inlineSummary}</p>
+      )}
       <div className="result-review-composer-scroll">
         {stripIssue && state.comparing && <p role="status">{stripIssue}</p>}
         {compareUnavailable && <p role="status">{compareUnavailable}</p>}
-        {!compareUnavailable && state.phase === 'reviewing' && !state.comparing && <small>{compareHint}</small>}
+        {!compareUnavailable && state.phase === 'reviewing' && !state.comparing && <small>{state.comparisonScope || compareHint}</small>}
         {state.phase === 'reviewing' && pickerVisible && onComparisonSheet && <ReviewSheetPicker
           key={`sheets:${state.key}`} sheets={state.comparisonSheets!} selected={state.comparisonSheet} pending={state.pending} onSelect={onComparisonSheet} />}
         <details key={state.key}>
           <summary>查看详情</summary>
           <p>{title}</p>
+          {comparisonDiagnostic}
+          {mountDiagnostic}
           {updateOnly && <p>撤销本次更新只还原这次更新的格子到更新前，旧执行已写的其他格子和当前来源保持；不表示整项原任务已撤销。</p>}
           <p>确认变更只接受当前结果并移除审阅标记，不会再次执行，也不等于保存文件。放弃变更会按已验证恢复点撤销本次修改。</p>
           {state.marked && <p>本次变更区域用浅黄底色或边框标出；修改过填充或边框的区域显示实际效果。</p>}
@@ -178,10 +212,10 @@ export function ResultReviewBar({ state, title, compareUnavailable, stripIssue, 
       {state.pending && <p className="result-review-feedback" role="status">处理中，请稍候…</p>}
       <div className="result-review-actions">
         {state.phase === 'reviewing' && <>
-          {!state.comparing && <button type="button" title={compareUnavailable || compareHint} className="secondary-button" disabled={state.pending || Boolean(compareUnavailable)} onClick={() => { setHiddenPickerKey(null); onCompare(); }}>双视图对比</button>}
+        {!state.comparing && <button type="button" title={compareUnavailable || state.comparisonScope || compareHint} className="secondary-button" disabled={state.pending || Boolean(compareUnavailable)} onClick={() => { setHiddenPickerKey(null); onCompare(); }}>双视图对比</button>}
           {state.comparing && onExitComparison && <button type="button" className="secondary-button" disabled={state.pending} onClick={onExitComparison}>退出双视图</button>}
-          <button type="button" className="secondary-button" disabled={state.pending} onClick={onDiscard}>{updateOnly?"撤销本次更新":"放弃全部变更"}</button>
-          <button type="button" className="primary-button" disabled={state.pending} onClick={onConfirm}>{updateOnly?"确认本次更新":"确认全部变更"}</button>
+          <button type="button" aria-label={discardAriaLabel} className="secondary-button execution-undo-button" disabled={state.pending} onClick={onDiscard}>{discardVisualText}</button>
+          <button type="button" aria-label={confirmAriaLabel} className="primary-button execution-save-tool-button" disabled={state.pending} onClick={onConfirm}>{confirmVisualText}</button>
         </>}
         {state.markerPending && onRetryMarker && <button type="button" className="secondary-button" disabled={state.pending} onClick={onRetryMarker}>重试清理标记</button>}
       </div>
@@ -207,6 +241,8 @@ export function ResultReviewBar({ state, title, compareUnavailable, stripIssue, 
     {state.phase === 'reviewing' && <>
       <details>
         <summary>查看详情</summary>
+        {comparisonDiagnostic}
+        {mountDiagnostic}
         <p>确认变更只接受当前结果；放弃变更按已验证恢复点撤销本次修改。</p>
         {!compareUnavailable && <details><summary>比对范围</summary>
           {state.comparisonHelp?.scope && <p>{state.comparisonHelp.scope}</p>}
@@ -218,12 +254,12 @@ export function ResultReviewBar({ state, title, compareUnavailable, stripIssue, 
         </details>}
       </details>
       {compareUnavailable && <p role="status">{compareUnavailable}</p>}
-      {!compareUnavailable && !state.comparing && <small>{compareHint}</small>}
+      {!compareUnavailable && !state.comparing && <small>{state.comparisonScope || compareHint}</small>}
       <div className="result-review-actions">
-        {<button type="button" title={compareUnavailable || compareHint} className="secondary-button" disabled={state.pending || state.comparing || Boolean(compareUnavailable)} onClick={onCompare}>双视图对比</button>}
+        {<button type="button" title={compareUnavailable || state.comparisonScope || compareHint} className="secondary-button" disabled={state.pending || state.comparing || Boolean(compareUnavailable)} onClick={onCompare}>双视图对比</button>}
         {state.comparing && onExitComparison && <button type="button" className="secondary-button" disabled={state.pending} onClick={onExitComparison}>退出双视图</button>}
-        <button type="button" className="secondary-button" disabled={state.pending} onClick={onDiscard}>{updateOnly?"撤销本次更新":"放弃全部变更"}</button>
-        <button type="button" className="primary-button" disabled={state.pending} onClick={onConfirm}>{updateOnly?"确认本次更新":"确认全部变更"}</button>
+        <button type="button" aria-label={discardAriaLabel} className="secondary-button execution-undo-button" disabled={state.pending} onClick={onDiscard}>{discardVisualText}</button>
+        <button type="button" aria-label={confirmAriaLabel} className="primary-button execution-save-tool-button" disabled={state.pending} onClick={onConfirm}>{confirmVisualText}</button>
       </div>
     </>}
     {state.phase === 'confirmed' && <p>已接受当前结果并移除审阅标记；保存为工具和撤销入口已开放。确认变更不等于保存磁盘文件。</p>}

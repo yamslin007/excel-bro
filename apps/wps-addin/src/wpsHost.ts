@@ -182,6 +182,8 @@ export type WpsApplication = {
     CloseComparison(nonce: string): void;
   }}};
   Version?: string;
+  Build?: number | string;
+  OperatingSystem?: string;
   /** ET documented main application width in points; do not use a sheet subwindow width. */
   Width?: number;
   Hwnd?: number;

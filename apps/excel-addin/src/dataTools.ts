@@ -692,6 +692,20 @@ export function createQueryTableAccumulator(
         };
       }
       if (arguments_.mode === "aggregate") {
+        if (filteredRows > 0) {
+          const allGroups = [...groups.values()];
+          metrics.forEach((metric, index) => {
+            if (
+              metric.operation !== "countRows" &&
+              metric.operation !== "countDistinct" &&
+              metric.field &&
+              allGroups.every((group) => group.metrics[index].count === 0)
+            ) {
+              const warning = `字段「${metric.field}」在所选范围内没有可计算的数值（共扫描 ${filteredRows} 行，有效数值 0 个）。`;
+              if (!warnings.includes(warning)) warnings.push(warning);
+            }
+          });
+        }
         const metricHeaders = metrics.flatMap((metric) => [
           metric.outputName,
           ...(metric.ratioOutputName ? [metric.ratioOutputName] : [])

@@ -232,6 +232,8 @@ function clearOneCopyRange(
      */
     const count = conditions.Count;
     if (typeof count !== 'number' || !Number.isSafeInteger(count) || count < 0) return false;
+    let matches = 0;
+    let attempted = 0;
     for (let index = count; index >= 1; index -= 1) {
       const rule = conditions.Item(index);
       // 空句柄同样不是"这条不存在"：集合已不可信，继续往下删就成盲删了。
@@ -249,12 +251,29 @@ function clearOneCopyRange(
       }
       // 归属判据只有一个：本次完整随机公式。前缀/颜色/区域都不构成归属。
       if (ruleFormula !== formula) continue;
+      matches += 1;
       if (typeof rule.Delete !== 'function') { confirmed = false; continue; }
       rule.Delete();
-      report.cleared += 1;
+      attempted += 1;
     }
+    if (attempted === 0) return confirmed;
+
+    // A successful Delete call can leave the rule in WPS. Count only removals
+    // visible on readback, and flag any remaining exact matches or unreadable rules.
+    const remainingCount = conditions.Count;
+    if (typeof remainingCount !== 'number' || !Number.isSafeInteger(remainingCount) || remainingCount < 0) return false;
+    let remaining = 0;
+    for (let index = 1; index <= remainingCount; index += 1) {
+      const rule = conditions.Item(index);
+      if (!rule) { confirmed = false; continue; }
+      const ruleFormula = rule.Formula1;
+      if (ruleFormula === formula) remaining += 1;
+      else if (ruleFormula == null && !isKnownNonExpressionRule(rule)) confirmed = false;
+    }
+    const cleared = Math.max(0, Math.min(attempted, matches - remaining, count - remainingCount));
+    report.cleared += cleared;
+    return confirmed && remaining === 0 && cleared === attempted;
   } catch { return false; }
-  return confirmed;
 }
 
 /**

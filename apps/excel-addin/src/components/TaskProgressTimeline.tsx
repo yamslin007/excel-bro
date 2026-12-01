@@ -7,7 +7,24 @@ import {
   processPanelHasOverflow,
   type ProcessPanelUserChoice
 } from "@excel-bro/core/processPanel";
-import { latestPythonCode } from "@excel-bro/core/pythonCodeArtifact";
+import {
+  isBoilerplateStepNote,
+  liveDeterminateProgress,
+  liveFocusSummary,
+  liveProcessActivityTone,
+  liveStreamVisualMode,
+  shouldAutoExpandStepAudit,
+  stepHasAuditDetails
+} from "@excel-bro/core/processStepView";
+import {
+  latestPythonCode,
+  pythonCodeLineCount,
+  stepInlinePythonDisplay
+} from "@excel-bro/core/pythonCodeArtifact";
+import {
+  latestThinkingStream,
+  stepInlineThinkingDisplay
+} from "@excel-bro/core/thinkingStreamArtifact";
 import {
   followingAfterScroll,
   isNearScrollBottom,
@@ -17,7 +34,8 @@ import {
 import { useEffect, useId, useLayoutEffect, useRef, useState } from "react";
 import { PrePlanningPauseCard } from "./PrePlanningPauseCard";
 import PythonCodeBlock from "./PythonCodeBlock";
-import { PYTHON_CODE_LIMITS } from "../contracts";
+import ThinkingStreamBlock from "./ThinkingStreamBlock";
+import { PYTHON_CODE_LIMITS, THINKING_STREAM_LIMITS } from "../contracts";
 import type {
   TaskProgressPhase,
   TaskProgressStatus,
@@ -50,16 +68,16 @@ interface TaskProgressTimelineProps {
   log: ActivityLog;
   live?: boolean;
   onStop?: () => void;
+  onCancel?: () => void;
+  onCancelPaused?: () => void;
+  onRetry?: () => void;
+  retryDisabled?: boolean;
   onContinue?: () => void;
   continueBusy?: boolean;
   continuationError?: string;
   segment?: ActivitySegmentView;
   /**
    * 这一段正在等用户回答澄清问题。
-   *
-   * 为什么单独一个入参而不是从 `outcome` 推：`awaiting_input` 既可能是"等你回答"，
-   * 也可能是"预览已生成，等你确认写入" —— 两者该说的是不同的话，而过程卡本身
-   * 看不到澄清状态。由面板照实传，卡只说事实。
    */
   awaitingAnswer?: boolean;
 }
@@ -107,6 +125,14 @@ function formatElapsed(ms: number): string {
   return (ms / 1000).toFixed(1) + "s";
 }
 
+function formatLiveElapsed(ms: number): string {
+  const clamped = Math.max(100, Math.round(ms));
+  if (clamped < 60_000) return (clamped / 1000).toFixed(1) + "s";
+  const minutes = Math.floor(clamped / 60_000);
+  const seconds = Math.round((clamped % 60_000) / 1000);
+  return seconds > 0 ? `${minutes}分${seconds}秒` : `${minutes}分`;
+}
+
 function unitLabel(step: ActivityStep): string {
   if (step.unit === "rows") return "行";
   if (step.unit === "fields") return "个字段";
@@ -132,26 +158,6 @@ function stepStatus(step: ActivityStep): TaskProgressStatus {
   return step.status ?? "completed";
 }
 
-function hasStepExplanation(step: ActivityStep): boolean {
-  return Boolean(
-    step.note ||
-      step.detail ||
-      step.toolName ||
-      step.actionType ||
-      formatTarget(step.target) ||
-      (step.facts && step.facts.length > 0) ||
-      step.trace
-  );
-}
-
-/**
- * 最近的可滚动祖先。
- *
- * 用来在**展开/收起**时补偿外层滚动位置：卡片高度变了，卡片下面的内容会整体
- * 上下跳，用户正在读的那一行就跑了。这里只找容器、不自己造滚动。
- * jsdom 里 `overflowY` 通常拿不到 `auto`，因此测试环境自然走不到补偿分支 ——
- * 那是刻意的：结构测试不该依赖真实布局数值。
- */
 function scrollableAncestor(from: HTMLElement | null): HTMLElement | null {
   let node = from?.parentElement ?? null;
   while (node) {
@@ -166,6 +172,10 @@ export function TaskProgressTimeline({
   log,
   live = false,
   onStop,
+  onCancel,
+  onCancelPaused,
+  onRetry,
+  retryDisabled = false,
   onContinue,
   continueBusy = false,
   continuationError,
@@ -176,20 +186,17 @@ export function TaskProgressTimeline({
   useEffect(() => {
     if (!live) return;
     setClock(Date.now());
-    const timer = window.setInterval(() => setClock(Date.now()), 1000);
+    const timer = window.setInterval(() => setClock(Date.now()), 200);
     return () => window.clearInterval(timer);
   }, [live]);
+
   const origin = log.timelineStartedAt ?? clock - log.totalMs;
-  const durations = timelineDurations(log, origin,
-    log.timelineStartedAt !== undefined && live ? clock : origin + log.totalMs);
-  /*
-   * 展开状态只由三样东西决定：是否在跑、活动级结论、**用户自己的选择**。
-   * 判据在共享层（`processPanelExpanded`），两端读同一份。
-   *
-   * 历史实现是 `setExpanded(!collapseCompletedChat)` 配一个 `useLayoutEffect`：
-   * 每次 `defaultCollapsed` 变化都会把用户的展开选择覆盖掉。所以这里改成记
-   * "用户表过什么态"，表过就不再让任何自动收起改回去。
-   */
+  const durations = timelineDurations(
+    log,
+    origin,
+    log.timelineStartedAt !== undefined && live ? clock : origin + log.totalMs
+  );
+
   const [userChoice, setUserChoice] = useState<ProcessPanelUserChoice>(null);
   const expanded = processPanelExpanded({
     live,
@@ -197,27 +204,33 @@ export function TaskProgressTimeline({
     userChoice,
     awaitingAnswer
   });
-  /*
-   * 「多显示一些」与「展开/收起」是**两个**意愿，不能共用同一个布尔：
-   *  - 展开/收起回答"要不要看详细动作"；
-   *  - 放大回答"这个框能占多高"。
-   * 进行中默认就是"显示细节但只给 160px"，用户想多看几行时才放宽。
-   * 混用会让进行中一上来就占 420px，把输入框顶下去。
-   */
+
   const [enlarged, setEnlarged] = useState(false);
   const bodyCap = processPanelBodyMaxHeight({ live, enlarged });
   const [hasLongContent, setHasLongContent] = useState(false);
+
+  // Per-step manual toggle for Python, Thinking, and single-line step detail inspection.
+  const [stepCodeOpenMap, setStepCodeOpenMap] = useState<Record<string, boolean>>({});
+  const [settledCodeOpen, setSettledCodeOpen] = useState(false);
+  const [stepThinkingOpenMap, setStepThinkingOpenMap] = useState<Record<string, boolean>>({});
+  const [settledThinkingOpen, setSettledThinkingOpen] = useState(false);
+  const [openStepKey, setOpenStepKey] = useState<string | null>(null);
+
+  useEffect(() => {
+    if (live || expanded) {
+      setSettledCodeOpen(false);
+      setSettledThinkingOpen(false);
+    }
+  }, [live, expanded]);
+
   const contentId = useId();
   const sectionRef = useRef<HTMLElement>(null);
   const contentBodyRef = useRef<HTMLDivElement>(null);
   const headerToggleRef = useRef<HTMLButtonElement>(null);
-  /*
-   * 过程框**内部**的跟随意图：与消息流读同一份判据（`scrollFollow`）。
-   * 两个容器各写一套的结果是：消息流贴底跟随、过程框里的最新步骤却在外面。
-   */
   const innerFollowingRef = useRef(true);
   const [awayFromInnerBottom, setAwayFromInnerBottom] = useState(false);
   const pendingAnchorRef = useRef<{ bottom: number; scroller: HTMLElement | null } | null>(null);
+
   const visibleTraceIds = new Set(
     log.steps
       .map((step) => step.trace?.id)
@@ -227,36 +240,60 @@ export function TaskProgressTimeline({
     (trace) => !visibleTraceIds.has(trace.id)
   );
   const lastStep = log.steps.length > 0 ? log.steps[log.steps.length - 1] : undefined;
-  const activeStep = [...log.steps].reverse().find(step => !isTerminalStatus(step.status));
+  const activeStep = [...log.steps].reverse().find((step) => !isTerminalStatus(step.status));
   const overallStatus: ActivityOutcome | TaskProgressStatus =
     log.outcome ?? (live ? "progress" : lastStep ? stepStatus(lastStep) : "progress");
   const overallLabel =
-    awaitingAnswer ? "等待你的回答" :
-    !live && segment?.onShowLater ? "本段已结束 · 已接续" :
-    !live && log.outcome === "awaiting_input" && log.steps.some(step =>
-      step.id === "preflight-plan" && step.status === "completed") ? "预览已生成 · 待确认写入" :
-    continueBusy && onContinue ? "正在继续" : onContinue ? "已暂停" : log.outcome != null
-      ? OUTCOME_LABELS[log.outcome]
-      : STATUS_LABELS[overallStatus as TaskProgressStatus];
+    awaitingAnswer
+      ? "等待你的回答"
+      : !live && segment?.onShowLater
+        ? "本段已结束 · 已接续"
+        : !live &&
+            log.outcome === "awaiting_input" &&
+            log.steps.some((step) => step.id === "preflight-plan" && step.status === "completed")
+          ? "预览已生成 · 待确认写入"
+          : continueBusy && onContinue
+            ? "正在继续"
+            : onContinue
+              ? "已暂停"
+              : log.outcome != null
+                ? OUTCOME_LABELS[log.outcome]
+                : STATUS_LABELS[overallStatus as TaskProgressStatus];
   const processLabel =
-    segment?.continuesTask ? "接续过程" : log.outcome === "awaiting_input"
-      ? "需求分析过程"
-      : segment?.continuesTask ? "接续过程" : "执行过程";
-  /**
-   * 这一段展示的 Python 代码工件。
-   *
-   * 从步骤里取（最后一条带工件的步骤胜出），不是从文案里猜：代码块要回答的是
-   * "这次真的跑了哪段代码"，只能来自事件携带的工件身份与版本。
-   */
+    segment?.continuesTask
+      ? "接续过程"
+      : log.outcome === "awaiting_input"
+        ? "需求分析过程"
+        : "执行过程";
+
   const pythonCode = latestPythonCode(log.steps);
-  /**
-   * 收起的详细动作区只留一行：**阶段结论 + 耗时**（判据在共享层）。
-   * 展开时的标题仍然是技术信息（步数 + 前台耗时），它属于"过程详情"。
-   */
+  const anyStepOwnsPython = log.steps.some((step) => Boolean(step.pythonCode));
+  const latestThinking = latestThinkingStream(log.steps);
+  const streamMode = live
+    ? liveStreamVisualMode(log.steps, Boolean(pythonCode), Boolean(latestThinking))
+    : "checklist";
+  const focusText = live && streamMode === "checklist" ? liveFocusSummary(log.steps) : null;
+  const controlsInFocusBar = Boolean(live && expanded && focusText && (onStop || onCancel));
+
+  const activeStepOrdinal = (() => {
+    const activeIdx = log.steps.findIndex((step) => !isTerminalStatus(step.status));
+    return activeIdx >= 0 ? activeIdx + 1 : log.steps.length;
+  })();
+
   const headingText = expanded
-    ? `${processLabel} · ${log.steps.length} 步 · ${formatElapsed(durations.activeMs)}`
-    : foldedProcessLine({ conclusion: live && !onContinue && activeStep
-      ? `${activeStep.label}…` : overallLabel, activeMs: durations.activeMs });
+    ? live
+      ? `步骤 ${activeStepOrdinal} / ${log.steps.length} · ${formatLiveElapsed(durations.activeMs)}`
+      : `${processLabel} · ${log.steps.length} 步 · ${formatElapsed(durations.activeMs)}`
+    : foldedProcessLine({
+        conclusion: live && !onContinue && activeStep ? `${activeStep.label}…` : overallLabel,
+        activeMs: durations.activeMs
+      });
+
+  const settledPythonLines = pythonCodeLineCount(pythonCode);
+  const inlinePeekLimits = {
+    ...PYTHON_CODE_LIMITS,
+    collapseAfterLines: PYTHON_CODE_LIMITS.previewLines
+  };
 
   useLayoutEffect(() => {
     if (!expanded) {
@@ -266,7 +303,9 @@ export function TaskProgressTimeline({
     const body = contentBodyRef.current;
     if (!body) return;
     const measure = () => {
-      setHasLongContent(processPanelHasOverflow({ live, enlarged, contentHeight: body.scrollHeight }));
+      setHasLongContent(
+        processPanelHasOverflow({ live, enlarged, contentHeight: body.scrollHeight })
+      );
     };
     measure();
     if (typeof ResizeObserver === "undefined") return;
@@ -275,10 +314,6 @@ export function TaskProgressTimeline({
     return () => observer.disconnect();
   }, [expanded, live, enlarged, log.steps.length, unmatchedTraces.length]);
 
-  /*
-   * 新步骤进来：只在用户**没有上翻**时把内部滚动带到最新一步。
-   * 依赖里刻意没有 `clock` —— 每秒重绘不该动滚动位置。
-   */
   useLayoutEffect(() => {
     const body = contentBodyRef.current;
     if (!body || !expanded) return;
@@ -288,13 +323,6 @@ export function TaskProgressTimeline({
     }
   }, [expanded, log.steps.length]);
 
-  /*
-   * 展开/收起之后把**卡片下面**的内容钉回原位。
-   *
-   * 为什么不用 `scrollIntoView`：那个调用会替用户决定"现在该看哪"，卡片一收起
-   * 就把正在读的位置顶走 —— 用户明确要求过"结束收起不打断阅读"。这里只补偿
-   * 高度差，不动阅读焦点；滚动位置如果本来就在底部（跟随中），交给跟随逻辑处理。
-   */
   useLayoutEffect(() => {
     const pending = pendingAnchorRef.current;
     pendingAnchorRef.current = null;
@@ -318,7 +346,6 @@ export function TaskProgressTimeline({
   const collapseFromBottom = () => {
     applyExpanded(false);
     const returnToHeader = () => {
-      // 只把焦点送回标题按钮，**不**滚动页面（`preventScroll`）。
       headerToggleRef.current?.focus({ preventScroll: true });
     };
     if (typeof window.requestAnimationFrame === "function") {
@@ -345,6 +372,12 @@ export function TaskProgressTimeline({
   };
 
   const innerJump = scrollJumpLabel({ running: live, scope: "process" });
+  const liveTone = live ? liveProcessActivityTone(log.steps) : undefined;
+  const liveProgress = live ? liveDeterminateProgress(log.steps) : null;
+  const hideVisualOverallBadge = Boolean(
+    (live && !onContinue && !awaitingAnswer) ||
+    (!live && !expanded && (log.outcome === "completed" || log.outcome === "cancelled"))
+  );
 
   return (
     <section
@@ -354,38 +387,86 @@ export function TaskProgressTimeline({
         (live ? "activity-card is-live" : "activity-log-card")
       }
       data-status={overallStatus}
+      data-live-tone={liveTone}
+      data-stream-mode={streamMode}
       data-expanded={expanded ? "true" : "false"}
       data-folded={expanded ? "false" : "true"}
       aria-live={live ? "polite" : undefined}
     >
       <div className="task-progress-header">
-        <div className="task-progress-heading">
-          {live && (
-            <span className="activity-pulse" aria-hidden="true">
+        <div
+          className={
+            "task-progress-heading" +
+            (!live && !expanded ? " is-clickable-trace" : "")
+          }
+          onClick={!live && !expanded ? () => applyExpanded(true) : undefined}
+        >
+          {live ? (
+            <span className="activity-pulse" data-tone={liveTone} aria-hidden="true">
               <i />
-              <i />
-              <i />
+            </span>
+          ) : (
+            <span className="task-progress-chevron" aria-hidden="true">
+              {expanded ? "▾" : "▸"}
             </span>
           )}
           <strong title="本段实际用时；阶段与工具可能重叠，步骤耗时不能相加。">
             {headingText}
           </strong>
-          {(durations.pausedMs > 0 || durations.waitingMs > 0) && (
-            <small className="task-progress-duration-breakdown" title="本段停止时的计时快照；等待进度仅表示未接收进度的时间，不证明后台正在运行或已暂停。">
+          {!live && !expanded && log.outcome === "completed" && log.steps.length > 1 && (
+            <span className="task-progress-step-count">
+              · {log.steps.length} 个步骤
+            </span>
+          )}
+          {log.outcome !== "cancelled" &&
+            (durations.pausedMs > 0 || durations.waitingMs >= 1000) && (
+            <small
+              className="task-progress-duration-breakdown"
+              title="本段停止时的计时快照；等待进度仅表示未接收进度的时间，不证明后台正在运行或已暂停。"
+            >
               暂停 {formatElapsed(durations.pausedMs)} · 等待进度 {formatElapsed(durations.waitingMs)}
             </small>
           )}
-          {/*
-            收起之后**视觉上**去掉结论 badge：结论已经在标题那一行里，
-            同一行写两遍会让人以为是两件事。
-            但节点保留（`data-folded` 下由 CSS 隐藏），因为它是"这一段处于什么状态"
-            的唯一稳定标记 —— 无障碍查询与既有断言都读它，删节点等于把状态标记一起删掉。
-          */}
-          <span className="task-progress-overall">
+          <span
+            className={
+              "task-progress-overall" + (hideVisualOverallBadge ? " sr-only" : "")
+            }
+          >
             {overallLabel}
           </span>
         </div>
         <div className="task-progress-actions">
+          {/* 完成收拢态下直接保留极简 `💭 思考过程` 与 `</> Python 代码` 入口 */}
+          {!live && !expanded && latestThinking && (
+            <button
+              type="button"
+              className="task-progress-thinking-pill"
+              aria-expanded={settledThinkingOpen}
+              onClick={() => setSettledThinkingOpen((open) => !open)}
+            >
+              {"💭 "}
+              {settledThinkingOpen
+                ? "收起思考"
+                : latestThinking.chars > 0
+                  ? `思考过程 (${latestThinking.chars}字)`
+                  : "思考过程"}
+            </button>
+          )}
+          {!live && !expanded && pythonCode && (
+            <button
+              type="button"
+              className="task-progress-python-pill"
+              aria-expanded={settledCodeOpen}
+              onClick={() => setSettledCodeOpen((open) => !open)}
+            >
+              {"</> "}
+              {settledCodeOpen
+                ? "收起代码"
+                : settledPythonLines != null
+                  ? `Python 代码 (${settledPythonLines}行)`
+                  : "Python 代码"}
+            </button>
+          )}
           {segment?.onShowLater && (
             <button
               type="button"
@@ -395,46 +476,70 @@ export function TaskProgressTimeline({
               {segment.laterLabel ?? "查看后续进展"} →
             </button>
           )}
-          {/*
-            过程框内部的"回到最新步骤"。只在用户自己翻上去之后出现 ——
-            贴底时它是噪音，而贴底正是绝大多数时候。
-          */}
           {expanded && awayFromInnerBottom && (
             <button
               type="button"
-              className="task-progress-inline-action"
-              data-process-jump="true"
-              onClick={scrollInnerToLatest}
+              className="task-progress-jump"
               aria-label={innerJump.ariaLabel}
-              title={innerJump.title}
+              onClick={scrollInnerToLatest}
             >
               {innerJump.text}
             </button>
           )}
-          {/*
-            「放大」只在内容真的超出限高时出现：一个永远在、点了没变化的按钮
-            等于假的。它改的是**框能占多高**，不改变"要不要看详细动作"。
-          */}
-          {expanded && hasLongContent && (
+          {expanded && (hasLongContent || enlarged) && (
             <button
               type="button"
-              className="task-progress-inline-action"
-              data-process-enlarge={enlarged ? "on" : "off"}
+              className="task-progress-toggle"
               aria-pressed={enlarged}
               onClick={() => setEnlarged((current) => !current)}
-              title={enlarged ? "回到默认高度，框内仍可滚动" : "把过程框放高一些，少滚几下"}
             >
               {enlarged ? "还原高度" : "多显示几行"}
             </button>
           )}
-          {onContinue && <PrePlanningPauseCard busy={continueBusy} error={continuationError} onContinue={onContinue} />}
-          {onStop && (
+          {!live && onRetry && (
+            <button
+              type="button"
+              className="activity-retry-button"
+              disabled={retryDisabled}
+              onClick={onRetry}
+            >
+              重试
+            </button>
+          )}
+          {!live && !onContinue && onCancelPaused && (
+            <button
+              type="button"
+              className="analysis-pause-cancel-button"
+              disabled={continueBusy}
+              onClick={onCancelPaused}
+            >
+              取消
+            </button>
+          )}
+          {onContinue && (
+            <PrePlanningPauseCard
+              busy={continueBusy}
+              error={continuationError}
+              onContinue={onContinue}
+              onCancel={onCancelPaused}
+            />
+          )}
+          {!controlsInFocusBar && onStop && (
             <button
               type="button"
               className="activity-stop-button"
               onClick={onStop}
             >
-                暂停
+              暂停
+            </button>
+          )}
+          {!controlsInFocusBar && onCancel && (
+            <button
+              type="button"
+              className="activity-cancel-button"
+              onClick={onCancel}
+            >
+              取消
             </button>
           )}
           <button
@@ -451,6 +556,37 @@ export function TaskProgressTimeline({
         </div>
       </div>
 
+      {/* 完成收拢态下单独点开的左竖线思考过程回看 */}
+      {!live && !expanded && settledThinkingOpen && latestThinking && (
+        <div className="task-progress-settled-thinking">
+          <ThinkingStreamBlock
+            artifact={latestThinking}
+            open
+            previewLines={THINKING_STREAM_LIMITS.previewLines}
+            expandedView
+            onToggle={() => setSettledThinkingOpen(false)}
+          />
+        </div>
+      )}
+
+      {/* 完成收拢态下单独点开的只读 Python 代码抽屉 */}
+      {!live && !expanded && settledCodeOpen && pythonCode && (
+        <div className="task-progress-settled-python">
+          <PythonCodeBlock
+            artifact={pythonCode}
+            taskId={log.operationId ?? null}
+            limits={PYTHON_CODE_LIMITS}
+            defaultExpanded
+          />
+        </div>
+      )}
+
+      {live && liveProgress && (
+        <div className="task-progress-hairline" aria-hidden="true" data-tone={liveTone}>
+          <i style={{ width: `${Math.round(liveProgress.ratio * 100)}%` }} />
+        </div>
+      )}
+
       {expanded && (
         <div id={contentId} className="task-progress-content">
           <div
@@ -461,193 +597,392 @@ export function TaskProgressTimeline({
             role="group"
             aria-label={`${processLabel}详细步骤`}
             style={{
-              // 业务上限交给 CSS 变量，窗格适配（vh）留在样式表里。
               ["--process-panel-max-height" as string]: `${bodyCap}px`
             }}
           >
-          {log.connectionState &&
-            log.connectionState !== "connected" &&
-            log.connectionMessage && (
-              <div
-                className="task-progress-connection"
-                data-state={log.connectionState}
-              >
-                {log.connectionMessage}
-              </div>
-            )}
-          <ol className="activity-steps">
-            {log.steps.map((step, index) => {
-              const status = stepStatus(step);
-              if (!live && !awaitingAnswer && isCompactMessageProcess(log)) {
-                return (
-                  <li key={step.id} data-status={status}>
-                    <span className="activity-step-check" aria-label={STATUS_LABELS[status]}>{STATUS_ICONS[status]}</span>
-                    <div className="activity-step-body">
-                      <div className="activity-step-title-row">
-                        <strong className="activity-step-label">{step.note || step.label}</strong>
-                        <span className="activity-step-time">{formatElapsed(step.elapsedMs)}</span>
+            {log.connectionState &&
+              log.connectionState !== "connected" &&
+              log.connectionMessage && (
+                <div
+                  className="task-progress-connection"
+                  data-state={log.connectionState}
+                >
+                  {log.connectionMessage}
+                </div>
+              )}
+            <ol className="activity-steps">
+              {log.steps.map((step, index) => {
+                const status = stepStatus(step);
+                if (!live && !awaitingAnswer && isCompactMessageProcess(log)) {
+                  return (
+                    <li key={step.id} data-status={status}>
+                      <span
+                        className="activity-step-check"
+                        data-status={status}
+                        aria-label={STATUS_LABELS[status]}
+                      >
+                        {STATUS_ICONS[status]}
+                      </span>
+                      <div className="activity-step-body">
+                        <div className="activity-step-title-row">
+                          <strong className="activity-step-label">
+                            {step.note || step.label}
+                          </strong>
+                        </div>
                       </div>
+                    </li>
+                  );
+                }
+                const segmentStopped =
+                  status === "warning" &&
+                  !!step.id &&
+                  log.closedByFinish?.includes(step.id) === true;
+                const target = formatTarget(step.target);
+                const isCurrent =
+                  !isTerminalStatus(step.status) &&
+                  log.steps.slice(index + 1).every((later) => isTerminalStatus(later.status));
+                const hasLaterStep = index < log.steps.length - 1;
+                const stepKey = step.id ?? `${step.label}-${index}`;
+                const userPythonChoice =
+                  stepKey in stepCodeOpenMap ? stepCodeOpenMap[stepKey] : null;
+                const pythonMode = stepInlinePythonDisplay({
+                  artifact: step.pythonCode,
+                  isCurrentStep: isCurrent,
+                  hasLaterStep,
+                  live,
+                  userExpanded: userPythonChoice
+                });
+                const stepPyLines = pythonCodeLineCount(step.pythonCode);
+
+                const userThinkingChoice =
+                  stepKey in stepThinkingOpenMap ? stepThinkingOpenMap[stepKey] : null;
+                const thinkingMode = stepInlineThinkingDisplay({
+                  artifact: step.thinking,
+                  isCurrentStep: isCurrent,
+                  hasLaterStep,
+                  live,
+                  userExpanded: userThinkingChoice
+                });
+
+                const meaningfulNote =
+                  step.note && !isBoilerplateStepNote(step.note) ? step.note : null;
+                const stoppedFallback = segmentStopped
+                  ? "本段已停止接收进度，完成情况以后续进展为准。"
+                  : null;
+
+                const hasAudit = stepHasAuditDetails(step);
+                const autoOpenAudit = shouldAutoExpandStepAudit(status, { segmentStopped });
+                const liveInlineTool = live && step.toolName ? step.toolName : null;
+                const liveInlineTrace =
+                  live &&
+                  isCurrent &&
+                  step.trace?.summary &&
+                  (!meaningfulNote || !meaningfulNote.includes(step.trace.summary))
+                    ? `判断：${step.trace.summary}`
+                    : null;
+                const factsInlineText =
+                  step.facts && step.facts.length > 0
+                    ? step.facts.map((f) => f.value).join(" · ")
+                    : null;
+                const rawSingleLineSummary =
+                  meaningfulNote ?? liveInlineTrace ?? factsInlineText;
+                const duplicatedInFocusBar = Boolean(
+                  live &&
+                  isCurrent &&
+                  focusText &&
+                  rawSingleLineSummary &&
+                  focusText.includes(
+                    rawSingleLineSummary.slice(0, Math.min(10, rawSingleLineSummary.length))
+                  )
+                );
+                const singleLineSummary = duplicatedInFocusBar ? null : rawSingleLineSummary;
+                const stepExpandableDetail =
+                  step.detail && !isBoilerplateStepNote(step.detail) && step.detail !== singleLineSummary
+                    ? step.detail
+                    : meaningfulNote && meaningfulNote.length > 26
+                      ? meaningfulNote
+                      : null;
+                const isStepDetailOpen = openStepKey === stepKey && Boolean(stepExpandableDetail);
+
+                const isSpinningStep =
+                  !segmentStopped && (status === "started" || status === "progress");
+                const liveStepMs =
+                  live && isSpinningStep
+                    ? typeof step.startedAt === "number"
+                      ? Math.max(step.elapsedMs ?? 0, clock - step.startedAt)
+                      : step.elapsedMs ?? 0
+                    : step.elapsedMs ?? 0;
+                const showStepDuration =
+                  (live && isSpinningStep) ||
+                  (typeof step.elapsedMs === "number" && step.elapsedMs > 0);
+                const durationLabel = showStepDuration
+                  ? live && isSpinningStep
+                    ? formatLiveElapsed(liveStepMs)
+                    : formatElapsed(step.elapsedMs!)
+                  : null;
+
+                return (
+                  <li
+                    key={stepKey}
+                    data-status={segmentStopped ? "interrupted" : status}
+                    data-current={isCurrent ? "true" : undefined}
+                  >
+                    <span
+                      className="activity-step-check"
+                      data-status={segmentStopped ? "interrupted" : status}
+                      aria-label={segmentStopped ? "本段已中断" : STATUS_LABELS[status]}
+                    >
+                      {segmentStopped ? (
+                        "Ⅱ"
+                      ) : isSpinningStep ? (
+                        <i className="agy-step-spinner" aria-hidden="true" />
+                      ) : (
+                        STATUS_ICONS[status]
+                      )}
+                    </span>
+                    <div className="activity-step-body">
+                      {/* Antigravity 严格单行步骤行：动作 + 等宽胶囊 + 单行摘要 + 右侧耗时 */}
+                      <div
+                        className={
+                          "activity-step-title-row agy-single-line-row" +
+                          (stepExpandableDetail ? " is-expandable" : "")
+                        }
+                        onClick={
+                          stepExpandableDetail
+                            ? (event) => {
+                                if ((event.target as HTMLElement).closest("button")) return;
+                                setOpenStepKey((cur) => (cur === stepKey ? null : stepKey));
+                              }
+                            : undefined
+                        }
+                      >
+                        <strong
+                          className={
+                            "activity-step-label" +
+                            (live && isCurrent && streamMode === "lightweight"
+                              ? " agy-live-shimmer"
+                              : "")
+                          }
+                        >
+                          {step.label}
+                        </strong>
+                        {(liveInlineTool || target) && (
+                          <span className="activity-step-inline-facts">
+                            {liveInlineTool && (
+                              <code className="activity-step-inline-pill" title={liveInlineTool}>
+                                {liveInlineTool}
+                              </code>
+                            )}
+                            {target && (
+                              <code className="activity-step-inline-target" title={target}>
+                                {target}
+                              </code>
+                            )}
+                          </span>
+                        )}
+                        {singleLineSummary && (
+                          <span
+                            className="activity-step-note activity-step-inline-summary"
+                            title={singleLineSummary}
+                          >
+                            {singleLineSummary}
+                          </span>
+                        )}
+                        {live && isCurrent && liveInlineTrace && meaningfulNote && (
+                          <span className="sr-only">{liveInlineTrace}</span>
+                        )}
+                        {step.pythonCode && (
+                          <button
+                            type="button"
+                            className="python-step-chip"
+                            aria-expanded={pythonMode === "peek"}
+                            onClick={() =>
+                              setStepCodeOpenMap((prev) => ({
+                                ...prev,
+                                [stepKey]: pythonMode !== "peek"
+                              }))
+                            }
+                          >
+                            {"</> "}
+                            {stepPyLines != null ? `${stepPyLines} 行 · ` : ""}
+                            {pythonMode === "peek" ? "收起代码" : "查看代码"}
+                          </button>
+                        )}
+                        {durationLabel && (
+                          <span
+                            className={`activity-step-duration${live && isSpinningStep ? " is-live" : ""}`}
+                          >
+                            {durationLabel}
+                          </span>
+                        )}
+                      </div>
+
+                      {isStepDetailOpen && stepExpandableDetail && (
+                        <p className="activity-step-expanded-detail">
+                          {stepExpandableDetail}
+                        </p>
+                      )}
+                      {stoppedFallback && (
+                        <p className="activity-step-note">{stoppedFallback}</p>
+                      )}
+                      {step.total != null && (
+                        <div
+                          className="activity-measure"
+                          role="progressbar"
+                          aria-valuemin={0}
+                          aria-valuemax={step.total}
+                          aria-valuenow={step.current ?? 0}
+                        >
+                          <span>
+                            {step.current ?? 0} / {step.total} {unitLabel(step)}
+                          </span>
+                          <i
+                            style={{
+                              width:
+                                Math.min(
+                                  100,
+                                  step.total > 0
+                                    ? ((step.current ?? 0) / step.total) * 100
+                                    : 0
+                                ) + "%"
+                            }}
+                          />
+                        </div>
+                      )}
+                      {/* Antigravity 左竖线无框思考流：流式时展开，结束后原位收为单行 `▸ 已思考 · N字` */}
+                      {step.thinking && thinkingMode !== "none" && (
+                        <ThinkingStreamBlock
+                          artifact={step.thinking}
+                          live={live && isCurrent}
+                          open={thinkingMode === "peek"}
+                          previewLines={THINKING_STREAM_LIMITS.previewLines}
+                          expandedView={!live && userThinkingChoice === true}
+                          elapsedLabel={live && isCurrent ? durationLabel : null}
+                          onToggle={() =>
+                            setStepThinkingOpenMap((prev) => ({
+                              ...prev,
+                              [stepKey]: thinkingMode !== "peek"
+                            }))
+                          }
+                        />
+                      )}
+                      {/* 阶段 ① / ②（及主动展开态）：直接在 Python 步骤下内联渲染 6 行深色微视窗 */}
+                      {step.pythonCode && pythonMode === "peek" && (
+                        <PythonCodeBlock
+                          artifact={step.pythonCode}
+                          taskId={log.operationId ?? null}
+                          limits={inlinePeekLimits}
+                        />
+                      )}
+                      {hasAudit && (
+                        <details
+                          className={
+                            "activity-step-audit" +
+                            (live && !autoOpenAudit ? " is-live-quiet" : "")
+                          }
+                          open={autoOpenAudit}
+                        >
+                          <summary className="activity-step-audit-trigger">依据</summary>
+                          <div className="activity-step-audit-body">
+                            {((!liveInlineTool && step.toolName) || step.actionType) && (
+                              <div className="activity-step-badges">
+                                {step.phase && (
+                                  <span className="activity-step-badge is-phase">
+                                    {PHASE_LABELS[step.phase]}
+                                  </span>
+                                )}
+                                {!liveInlineTool && step.toolName && (
+                                  <span className="activity-step-badge is-technical">
+                                    工具 <code>{step.toolName}</code>
+                                  </span>
+                                )}
+                                {step.actionType && (
+                                  <span className="activity-step-badge is-technical">
+                                    动作 <code>{step.actionType}</code>
+                                  </span>
+                                )}
+                              </div>
+                            )}
+                            {step.detail && (
+                              <p className="activity-step-detail-text">{step.detail}</p>
+                            )}
+                            {step.trace && (
+                              <div
+                                className="activity-step-trace"
+                                data-kind={step.trace.kind}
+                              >
+                                <strong>判断：{step.trace.summary}</strong>
+                                {step.trace.basis && <span>依据：{step.trace.basis}</span>}
+                                {step.trace.changedFrom && (
+                                  <span>纠偏前：{step.trace.changedFrom}</span>
+                                )}
+                              </div>
+                            )}
+                          </div>
+                        </details>
+                      )}
                     </div>
                   </li>
                 );
-              }
-              const segmentStopped = status === "warning" && !!step.id &&
-                log.closedByFinish?.includes(step.id) === true;
-              const target = formatTarget(step.target);
-              /*
-               * "当前步骤" = 最后一个未结束的步骤。它需要被突出，而已完成的行
-               * 要弱化 —— 否则一屏 12 行里到底哪一action 在跑得靠读时间猜。
-               * 判据只用状态：没收到结束事件的那一行就是当前行。
-               */
-              const isCurrent = !isTerminalStatus(step.status) &&
-                log.steps.slice(index + 1).every((later) => isTerminalStatus(later.status));
-              const fallback = hasStepExplanation(step)
-                ? null
-                : segmentStopped ? "本段已停止接收进度，完成情况以后续进展为准。" : STATUS_LABELS[status];
-              return (
-                <li
-                  key={step.id ?? step.label + "-" + index}
-                  data-status={segmentStopped ? "interrupted" : status}
-                  data-current={isCurrent ? "true" : undefined}
-                >
-                  <span
-                    className="activity-step-check"
-                    data-status={segmentStopped ? "interrupted" : status}
-                    aria-label={segmentStopped ? "本段已中断" : STATUS_LABELS[status]}
-                  >
-                    {segmentStopped ? "Ⅱ" : STATUS_ICONS[status]}
-                  </span>
-                  <div className="activity-step-body">
-                    <div className="activity-step-title-row">
-                      {!segment?.continuesTask && (
-                        <span className="activity-step-index">{index + 1}</span>
-                      )}
-                      <strong className="activity-step-label">
-                        {step.label}
-                        {step.id === "planning.model" && "（整体阶段，包含工具调用）"}
-                      </strong>
-                      <span className="activity-step-time">
-                        {formatElapsed(live && !log.excludedKind && !isTerminalStatus(step.status) && step.startedAt !== undefined
-                          ? Math.max(0, clock - step.startedAt) : step.elapsedMs)}
-                      </span>
-                    </div>
-                    <div className="activity-step-badges">
-                      {step.phase && (
-                        <span className="activity-step-badge is-phase">
-                          {PHASE_LABELS[step.phase]}
-                        </span>
-                      )}
-                      {step.toolName && (
-                        <span className="activity-step-badge is-technical">
-                          工具 <code>{step.toolName}</code>
-                        </span>
-                      )}
-                      {step.actionType && (
-                        <span className="activity-step-badge is-technical">
-                          动作 <code>{step.actionType}</code>
-                        </span>
-                      )}
-                    </div>
-                    {step.note && (
-                      <p className="activity-step-note">{step.note}</p>
-                    )}
-                    {target && (
-                      <div className="activity-step-fact">
-                        <span>目标</span>
-                        <code title={target}>{target}</code>
-                      </div>
-                    )}
-                    {step.facts?.map((fact, factIndex) => (
-                      <div
-                        className="activity-step-fact"
-                        key={fact.label + "-" + factIndex}
-                      >
-                        <span>{fact.label}</span>
-                        {fact.style === "code" ? (
-                          <code>{fact.value}</code>
-                        ) : (
-                          <b>{fact.value}</b>
-                        )}
-                      </div>
-                    ))}
-                    {step.detail && (
-                      <p className="activity-step-detail-text">{step.detail}</p>
-                    )}
-                    {step.trace && (
-                      <div
-                        className="activity-step-trace"
-                        data-kind={step.trace.kind}
-                      >
-                        <strong>判断：{step.trace.summary}</strong>
-                        {step.trace.basis && (
-                          <span>依据：{step.trace.basis}</span>
-                        )}
-                        {step.trace.changedFrom && (
-                          <span>纠偏前：{step.trace.changedFrom}</span>
-                        )}
-                      </div>
-                    )}
-                    {fallback && (
-                      <p className="activity-step-note">{fallback}</p>
-                    )}
-                    {step.total != null && (
-                      <div
-                        className="activity-measure"
-                        role="progressbar"
-                        aria-valuemin={0}
-                        aria-valuemax={step.total}
-                        aria-valuenow={step.current ?? 0}
-                      >
-                        <span>
-                          {step.current ?? 0} / {step.total} {unitLabel(step)}
-                        </span>
-                        <i
-                          style={{
-                            width:
-                              Math.min(
-                                100,
-                                step.total > 0
-                                  ? ((step.current ?? 0) / step.total) * 100
-                                  : 0
-                              ) + "%"
-                          }}
-                        />
-                      </div>
-                    )}
-                  </div>
-                </li>
-              );
-            })}
-          </ol>
-          {pythonCode && (
-            <PythonCodeBlock
-              artifact={pythonCode}
-              taskId={log.operationId ?? null}
-              limits={PYTHON_CODE_LIMITS}
-            />
-          )}
-          {unmatchedTraces.length > 0 && (
-            <div className="activity-traces persisted">
-              <strong>判断依据与纠偏记录</strong>
-              <ul>
-                {unmatchedTraces.map((trace) => (
-                  <li key={trace.id} data-kind={trace.kind}>
-                    <strong>{trace.summary}</strong>
-                    {trace.basis && <span>依据：{trace.basis}</span>}
-                    {trace.changedFrom && (
-                      <span>纠偏前：{trace.changedFrom}</span>
-                    )}
-                  </li>
-                ))}
-              </ul>
+              })}
+            </ol>
+            {!anyStepOwnsPython && pythonCode && (
+              <PythonCodeBlock
+                artifact={pythonCode}
+                taskId={log.operationId ?? null}
+                limits={inlinePeekLimits}
+              />
+            )}
+            {unmatchedTraces.length > 0 && (
+              <div className="activity-traces persisted">
+                <strong>判断依据与纠偏记录</strong>
+                <ul>
+                  {unmatchedTraces.map((trace) => (
+                    <li key={trace.id} data-kind={trace.kind}>
+                      <strong>{trace.summary}</strong>
+                      {trace.basis && <span>依据：{trace.basis}</span>}
+                      {trace.changedFrom && <span>纠偏前：{trace.changedFrom}</span>}
+                    </li>
+                  ))}
+                </ul>
+              </div>
+            )}
+          </div>
+
+          {/* Antigravity 底部 `✦` 流光实时焦点栏 + 右侧同行暂停/取消控制 */}
+          {live && focusText && (
+            <div className="task-progress-live-focus" role="status">
+              <div className="task-progress-live-focus-main">
+                <span className="task-progress-focus-spark" aria-hidden="true">
+                  ✦
+                </span>
+                <span className="agy-live-shimmer">{focusText}</span>
+              </div>
+              {controlsInFocusBar && (
+                <div className="task-progress-focus-controls">
+                  {onStop && (
+                    <button
+                      type="button"
+                      className="activity-stop-button"
+                      onClick={onStop}
+                    >
+                      暂停
+                    </button>
+                  )}
+                  {onCancel && (
+                    <button
+                      type="button"
+                      className="activity-cancel-button"
+                      onClick={onCancel}
+                    >
+                      取消
+                    </button>
+                  )}
+                </div>
+              )}
             </div>
           )}
-          </div>
-          {/*
-            底部收起入口是滚动容器的**兄弟**（不在 `-body` 里）：内容再长、
-            内部滚到哪，它都留在原地 —— 与数据范围面板"动作条必须是滚动容器的
-            兄弟"是同一条布局纪律。
-          */}
+
           {hasLongContent && (
             <div className="task-progress-bottom-actions">
               <button

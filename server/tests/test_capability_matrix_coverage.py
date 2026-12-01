@@ -114,11 +114,14 @@ def test_wps_bound_does_not_exceed_the_write_allowlist() -> None:
 
 
 def test_never_verified_wps_version_prefixes_stay_empty() -> None:
-    """未取得可靠产品版本信号前，正式版本名单必须为空。
+    """禁止以宽泛的 JSAPI 主版本号作为正式发布白名单。
 
     这不是"忘了填"，是一条刻意保持的状态：`Application.Version="12.0"`
-    是开发调试通道的临时放行，不能变成生产白名单。
+    单独不能变成生产白名单；29158 发布候选还必须逐项核对 build/platform。
     """
     config = json.loads(CAPABILITIES.read_text(encoding="utf-8"))
     assert config["wpsWrite"]["verifiedVersionPrefixes"] == []
     assert config["wpsWrite"]["developmentVersionPrefixes"] == ["12.0"]
+    assert config["wpsWrite"]["verifiedHosts"] == [
+        {"version": "12.0", "build": 29158, "operatingSystem": "Windows (64-bit) NT 10.0"}
+    ]

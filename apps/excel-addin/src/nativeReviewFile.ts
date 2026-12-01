@@ -1,7 +1,5 @@
-import type { CellValue } from "./contracts";
-
 // Small, stored (uncompressed) OOXML package. No workbook export, network or persistence.
-// Native Excel restores formatting from the authorized sheet after opening this seed.
+// The caller supplies captured cells and styles for the execution-before comparison.
 const NS = "http://schemas.openxmlformats.org/spreadsheetml/2006/main";
 export function nativeReviewXml(value: string): string {
   if (/[\u0000-\u0008\u000b\u000c\u000e-\u001f]/.test(value)) throw new Error("单元格含不支持的控制字符，不能生成原生副本。");
@@ -45,22 +43,6 @@ export function storedZip(entries: Readonly<Record<string, string>>): Uint8Array
   let at = 0;
   for (const part of [...local, ...central, end]) { output.set(part, at); at += part.length; }
   return output;
-}
-export function nativeReviewSeed(sheetName: string, startRow: number, startColumn: number, values: readonly (readonly CellValue[])[], maxBytes: number): string {
-  const rows = values.map((row, r) => `<row r="${startRow + r}">${row.map((value, c) => {
-    if (value === null) return "";
-    const address = `${nativeColumnName(startColumn + c)}${startRow + r}`;
-    if (typeof value === "number") {
-      if (!Number.isFinite(value)) throw new Error("单元格包含非有限数值，不能生成副本。");
-      return `<c r="${address}"><v>${value}</v></c>`;
-    }
-    if (typeof value === "boolean") return `<c r="${address}" t="b"><v>${Number(value)}</v></c>`;
-    return `<c r="${address}" t="inlineStr"><is><t xml:space="preserve">${xml(value)}</t></is></c>`;
-  }).join("")}</row>`).join("");
-  return nativeReviewPackage(sheetName, `<worksheet xmlns="${NS}"><sheetData>${rows}</sheetData></worksheet>`, maxBytes);
-}
-export function nativeReviewPackage(sheetName: string, sheetXml: string, maxBytes: number, stylesXml?: string, reviewCopyId?: string): string {
-  return nativeReviewWorkbookPackage([{name: sheetName, xml: sheetXml}], maxBytes, stylesXml, reviewCopyId);
 }
 export function nativeReviewWorkbookPackage(sheets: Array<{name: string; xml: string}>, maxBytes: number, stylesXml?: string, reviewCopyId?: string, activeTab = 0): string {
   if (!sheets.length || new Set(sheets.map(sheet => sheet.name.toLowerCase())).size !== sheets.length ||

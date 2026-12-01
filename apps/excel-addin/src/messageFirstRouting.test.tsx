@@ -937,8 +937,8 @@ describe("Excel actual composer: message first", () => {
     // 判别点 3：新段排在**用户那句话之后**（那句话换来了下面这段进展）。
     expect(segmentRowIndex(view.container, after.length - 1))
       .toBeGreaterThan(lastUserRowIndex(view.container));
-    // 判别点 4：同一时刻只有一个活动段；历史段不再提供"继续"。
-    expect(liveSegmentCount(view.container)).toBeLessThanOrEqual(1);
+    // 判别点 4：本轮收尾后不再留活动段，且已完成的续跑段自动收拢成一行；历史段不再提供"继续"。
+    await waitFor(() => expect(liveSegmentCount(view.container)).toBe(0));
     expect([...view.container.querySelectorAll("button")]
       .filter((button) => button.textContent?.trim() === "继续分析")).toHaveLength(0);
     // 续跑段不从"步骤 1"重开：它是一条"继续分析"的承接行。
@@ -1718,6 +1718,79 @@ describe("Excel actual composer: message first", () => {
     expect(liveSegmentCount(view.container)).toBe(0);
   });
 
+  it("supports direct cancel while running and cancelling from paused state, collapsing to 已取消 with one-click retry", async () => {
+    // ① 运行中直接点过程卡「取消」→ 收拢为 已取消 + 重试，主按钮恢复为 发送，重试不重复插入用户消息
+    let runCount = 0;
+    vi.mocked(understandMessage).mockImplementation((_req, signal) => {
+      runCount += 1;
+      if (runCount === 1) {
+        return new Promise((_resolve, reject) => {
+          signal?.addEventListener("abort", () => reject(new DOMException("cancelled", "AbortError")));
+        });
+      }
+      return Promise.resolve({
+        kind: "conversation",
+        message: "重试后直接返回总金额 1000",
+        provider: "model"
+      });
+    });
+
+    const view = await send("B列的总金额是多少");
+    await waitFor(() => expect(understandMessage).toHaveBeenCalledOnce());
+    // 运行中同时提供「暂停」与「取消」
+    expect(view.getByRole("button", { name: /^暂停$/ })).toBeTruthy();
+    const runningCancelBtn = view.getByRole("button", { name: /^取消$/ });
+    fireEvent.click(runningCancelBtn);
+
+    await waitFor(() => expect(liveSegmentCount(view.container)).toBe(0));
+    const cancelledCard = view.container.querySelector<HTMLElement>(".task-progress-timeline");
+    expect(cancelledCard?.getAttribute("data-status")).toBe("cancelled");
+    expect(cancelledCard?.getAttribute("data-expanded")).toBe("false");
+    expect(cancelledCard?.textContent).toContain("已取消");
+    // 底部立即恢复普通发送态，不残留「继续任务」或「待处理」
+    expect(view.queryByRole("button", { name: "继续任务" })).toBeNull();
+    expect(view.getByRole("button", { name: /^发送$/ })).toBeTruthy();
+
+    // 点击「重试」：原需求重发，不重复追加第二条用户消息气泡
+    const retryBtn = view.getByRole("button", { name: "重试" });
+    fireEvent.click(retryBtn);
+    await waitFor(() => expect(view.container.textContent).toContain("重试后直接返回总金额 1000"));
+    expect(
+      [...view.container.querySelectorAll(".message-row.user")].filter((node) =>
+        node.textContent?.includes("B列的总金额是多少")
+      )
+    ).toHaveLength(1);
+
+    // ② 运行中先点「暂停」进入已暂停态 → 卡片与底栏均提供取消出口 → 点「取消任务」收拢为 已取消 + 重试
+    vi.mocked(understandMessage).mockImplementationOnce(
+      (_req, signal) =>
+        new Promise((_resolve, reject) => {
+          signal?.addEventListener("abort", () => reject(new DOMException("paused", "AbortError")));
+        })
+    );
+    fireEvent.change(view.container.querySelector(".composer textarea")!, {
+      target: { value: "统计会员表行数" }
+    });
+    fireEvent.click(view.getByRole("button", { name: /^发送$/ }));
+    await waitFor(() => expect(understandMessage).toHaveBeenCalledTimes(3));
+
+    fireEvent.click(await view.findByRole("button", { name: /^暂停$/ }));
+    await waitFor(() => expect(view.getByRole("button", { name: "继续分析" })).toBeTruthy());
+    // 卡片上同时有琥珀色「取消」与绿色「继续分析」，底栏有「取消任务」且无底层技术废话
+    expect(view.getByRole("button", { name: /^取消$/ })).toBeTruthy();
+    expect(view.container.textContent).not.toContain("不需要后台暂停");
+    const bottomCancelTaskBtn = view.getByRole("button", { name: "取消任务" });
+    fireEvent.click(bottomCancelTaskBtn);
+
+    await waitFor(() => expect(view.queryByRole("button", { name: "继续任务" })).toBeNull());
+    expect(view.getByRole("button", { name: /^发送$/ })).toBeTruthy();
+    const allCards = view.container.querySelectorAll<HTMLElement>(".task-progress-timeline");
+    const lastCard = allCards[allCards.length - 1];
+    expect(lastCard?.getAttribute("data-status")).toBe("cancelled");
+    expect(lastCard?.getAttribute("data-expanded")).toBe("false");
+    expect(lastCard?.querySelector(".activity-retry-button")?.textContent).toBe("重试");
+  });
+
 });
 
 /**
@@ -1861,13 +1934,15 @@ describe("澄清重开后的操作归属", () => {
   });
 });
 
-it("澄清输入区打开选表器保留原任务，不隐式取消或提交", async () => {
+it("澄清期间从顶部工作表范围胶囊打开选表器保留原任务，且不再重复绘制修改数据范围与按原话继续栏", async () => {
  vi.mocked(understandMessage).mockResolvedValue({kind:"needs_workbook_context",summary:"需要口径",provider:"model"});
  vi.mocked(checkIntent).mockResolvedValue({kind:"clarification",provider:"model",clarification:{id:"scope-original",summary:"口径",question:"用哪种口径？",reason:"需要选择",scopeLabel:"Sheet1",options:[]}});
  const view=await send("原任务保持不变");
  await waitFor(()=>expect(view.container.querySelector(".composer-box .clarification-composer")).not.toBeNull());
+ expect(view.queryByRole("button",{name:"修改数据范围"})).toBeNull();
+ expect(view.queryByRole("button",{name:"按原话继续"})).toBeNull();
  const before=vi.mocked(checkIntent).mock.calls.length;
- fireEvent.click(view.getByRole("button",{name:"修改数据范围"}));
+ fireEvent.click(view.container.querySelector(".scope-trigger")!);
  await waitFor(()=>expect(view.container.querySelector(".scope-layer")).not.toBeNull());
  const saved=JSON.parse(localStorage.getItem("excel-bro.chat.v4")!);
  const message=saved.conversations.flatMap((conversation:{messages:Array<{clarification?:{id:string;status:string}}>})=>conversation.messages).find((item:{clarification?:{id:string}})=>item.clarification?.id==="scope-original");

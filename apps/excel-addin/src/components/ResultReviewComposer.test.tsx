@@ -2,7 +2,7 @@
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { cleanup, fireEvent, render, screen } from '@testing-library/react';
 import type { ResultReviewState } from '@excel-bro/core/resultReview';
-import { ResultReviewBar, resultReviewComposerActive } from './ResultReviewBar';
+import { ResultReviewBar, composerAppMenuVisible, resultReviewComposerActive } from './ResultReviewBar';
 
 afterEach(cleanup);
 const state: ResultReviewState = { phase: 'reviewing', key: 'task', executionId: 'execution', pending: false, comparing: false, notice: null };
@@ -74,6 +74,23 @@ describe('输入框结果审阅', () => {
     expect(actions.onDiscard).not.toHaveBeenCalled();
     expect(actions.onConfirm).not.toHaveBeenCalled();
   });
+  it.each([true, false])('对比不可用的技术诊断只出现在详情中（输入区 %s）', inComposer => {
+    const reason = '执行前，Excel 报告工作簿未保存，本次无法打开双视图。';
+    const diagnostic = 'FORMAT_SOURCE_NOT_SAVED · saved-state-before · test-id';
+    const actions = callbacks();
+    render(<ResultReviewBar inComposer={inComposer} state={{...state, comparisonUnavailable:reason,
+      comparisonDiagnostic:diagnostic}} title="任务" {...actions} />);
+    expect(screen.getByRole('status').textContent).toBe(reason);
+    const detail = screen.getByText(diagnostic, {exact:false}).closest('details');
+    expect(detail?.open).toBe(false);
+    fireEvent.click(screen.getByText('查看详情'));
+    expect(detail?.open).toBe(true);
+    const compare = screen.getByRole('button', {name:'双视图对比'});
+    expect(compare.hasAttribute('disabled')).toBe(true);
+    expect(compare.getAttribute('title')).toBe(reason);
+    expect(screen.getByRole('button', {name:'确认全部变更'}).hasAttribute('disabled')).toBe(false);
+    expect(screen.getByRole('button', {name:'放弃全部变更'}).hasAttribute('disabled')).toBe(false);
+  });
   it('收尾失败仅重试标记清理，成功后退出操作区', () => {
     const actions = callbacks();
     const failed = { ...state, phase: 'confirmed' as const, markerPending: true, notice: '标记未清理' };
@@ -92,6 +109,21 @@ describe('输入框结果审阅', () => {
     expect(resultReviewComposerActive(state, false, true)).toBe(false);
     expect(resultReviewComposerActive(state, false, false)).toBe(true);
     expect(resultReviewComposerActive({ ...state, phase: 'failed' }, false, false)).toBe(false);
+  });
+
+  /*
+   * EB 菜单的显示判据（两端读同一份）：只有"待审阅"期间不画。
+   * 用 `markerPending` 之类收尾标记来判断会漏掉这一条 —— 已确认但标记没清时
+   * 菜单必须已经回来，否则用户被永久挡在菜单外。
+   */
+  it('待审阅期间不画 EB 菜单，确认/放弃后立刻恢复', () => {
+    expect(composerAppMenuVisible(state)).toBe(false);
+    expect(composerAppMenuVisible({ ...state, phase: 'confirmed' })).toBe(true);
+    expect(composerAppMenuVisible({ ...state, phase: 'discarded' })).toBe(true);
+    expect(composerAppMenuVisible({ ...state, phase: 'executing' })).toBe(true);
+    expect(composerAppMenuVisible({ ...state, phase: 'idle' })).toBe(true);
+    // 收尾标记未清不影响恢复：判据只看 phase。
+    expect(composerAppMenuVisible({ ...state, phase: 'confirmed', markerPending: true, notice: '标记未清理' })).toBe(true);
   });
 });
 

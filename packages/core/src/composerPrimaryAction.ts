@@ -46,6 +46,7 @@ export type PrimaryActionKind =
 /** 点下去实际走哪条既有链路。`null` = 什么都不发（禁用态）。 */
 export type PrimaryActionInvoke =
   | "send"
+  | "supplement"
   | "pause"
   | "resume"
   | "reconcile"
@@ -122,7 +123,7 @@ export const PRIMARY_PAUSING_TITLE = "正在停止当前处理，请稍候";
 export const PRIMARY_CONTINUE_TITLE = "继续上次暂停的任务";
 export const PRIMARY_SEND_TITLE = "发送这条需求";
 export const PRIMARY_SEND_SUPPLEMENT_TITLE =
-  "打断当前处理，带上这句话重新开始（不是排队发送）";
+  "当前任务不中断，跑完后自动补充执行";
 export const PRIMARY_SEND_AFTER_PAUSE_TITLE =
   "发送这条补充要求：会按现有流程重新判断，不会重放上次的计划";
 export const PRIMARY_RECONCILE_TITLE =
@@ -178,16 +179,16 @@ export function composerPrimaryAction(
     };
   }
 
-  /* ② 有字 + 在跑：发送（语义是打断并补充）。 */
+  /* ② 有字 + 在跑：收进顶栏「待补充」队列（不中断当前处理）。 */
   if (input.hasInput && input.taskRunning) {
     return {
       kind: "send-supplement",
-      glyph: "↑",
-      label: "打断并补充",
+      glyph: "补充 ↵",
+      label: "补充",
       title: PRIMARY_SEND_SUPPLEMENT_TITLE,
       disabled: false,
       busy: false,
-      invoke: "send",
+      invoke: "supplement",
       reason: null
     };
   }

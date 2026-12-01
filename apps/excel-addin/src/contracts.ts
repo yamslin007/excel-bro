@@ -23,6 +23,11 @@ import type {
   PythonCodeLimits,
   PythonCodeStage
 } from "@excel-bro/core/pythonCodeArtifact";
+import type {
+  ThinkingStreamEvent,
+  ThinkingStreamLimits,
+  ThinkingStreamStage
+} from "@excel-bro/core/thinkingStreamArtifact";
 // 宿主观测的类型与判据都在 core（唯一口径），协议层只转发。
 import type {
   HostWriteAudit,
@@ -38,6 +43,12 @@ export type {
   PythonCodeEvent,
   PythonCodeStage
 } from "@excel-bro/core/pythonCodeArtifact";
+export type {
+  ThinkingStreamArtifact,
+  ThinkingStreamEvent,
+  ThinkingStreamLimits,
+  ThinkingStreamStage
+} from "@excel-bro/core/thinkingStreamArtifact";
 export type { ReplySegment } from "@excel-bro/core/replySegments";
 export type { ModelUsageErrorCode } from "@excel-bro/core/modelUsageNotice";
 export type { PythonResultReceipt, PythonResultReadRequest, PythonMatrixResult } from "@excel-bro/core/contracts";
@@ -47,7 +58,11 @@ export type { PythonDataSource, PythonDataScope, PythonDataScopeRequest,
 // Local Windows layout bridge. No workbook paths, cell data, plans or HWNDs.
 // leftColumn requests the preferred context. Both observed origins may advance
 // together as far as focusColumn to keep the target fully visible.
-export interface ExcelReviewViewport {focusRow:number;focusColumn:number;topRow:number;leftColumn:number}
+export interface ExcelReviewViewport {
+  focusRow:number;focusColumn:number;topRow:number;leftColumn:number;
+  /** Visible fallback pane's measured width; the host still proves both views. */
+  occupiedPaneWidthCssPx?: number;
+}
 export interface ExcelReviewViewportReceipt {
   original:{topRow:number;leftColumn:number;bottomRow:number;rightColumn:number};
   copy:{topRow:number;leftColumn:number;bottomRow:number;rightColumn:number};
@@ -82,7 +97,7 @@ export interface ExcelReviewLayoutFailure {
 export interface ExcelSavedReviewFormatDiagnostic {
   requestId:string;
   stage:'native-initialize'|'owner-selection'|'owner-recheck'|'document-binding'|
-    'saved-state-before'|'worksheet-binding'|'saved-file-read'|'saved-state-after'|'unknown';
+    'saved-state-before'|'worksheet-binding'|'saved-file-read'|'live-range-read'|'saved-state-after'|'unknown';
   exceptionType:string;
   errorCode:number|null;
   hresult:number|null;
@@ -104,6 +119,10 @@ export interface NativeReviewStripSession {
   protocolVersion: 1;
   session: string;
   state: 'ready' | 'exit_requested' | 'closed' | 'expired' | 'unavailable';
+  /** 用户在条上点了另一张对比表：给名字，切表由仍持有已核实视图的前端执行。 */
+  requestedSheet?: string | null;
+  /** 条当前显示的是哪张表（`open`/`configure` 回执）。 */
+  comparisonSheet?: string | null;
 }
 export interface ExcelReviewCopySuspendResult {
   status: 'suspended';
@@ -2158,6 +2177,8 @@ export interface OfficeExecutionReviewRequest {
 export interface ExecutionTaskOrigin {conversationId:string;messageId:string}
 
 export interface OfficeExecutionState {
+  /** The original owner may finish the initial write. Reopening only restores its review. */
+  reviewOnly?: boolean;
   taskOrigin?:ExecutionTaskOrigin|null;
   taskId?: string | null;
   parentOperationId?: string | null;
@@ -2328,10 +2349,11 @@ export function assertWpsEvidence(value: unknown): void {
 export function assertWpsExecutionResult(value: unknown): void {
   if (!value || typeof value !== "object") throw new Error("WPS 完成回执无效");
   const result = value as Record<string, unknown>;
-  if (Object.keys(result).some((key) => !["actionCount", "cellCount", "backfilled"].includes(key)) ||
+  if (Object.keys(result).some((key) => !["actionCount", "cellCount", "backfilled", "verified"].includes(key)) ||
       !Number.isInteger(result.actionCount) || Number(result.actionCount) < 0 ||
       (result.cellCount != null && (!Number.isInteger(result.cellCount) || Number(result.cellCount) < 0)) ||
-      (result.backfilled != null && typeof result.backfilled !== "boolean"))
+      (result.backfilled != null && typeof result.backfilled !== "boolean") ||
+      (result.verified != null && typeof result.verified !== "boolean"))
     throw new Error("WPS 完成回执只允许进度计数，不允许单元格内容");
 }
 
@@ -2797,6 +2819,7 @@ export interface PlanningPauseResult {
   }>;
   sourceFingerprint?: string | null;
   sourceFingerprintSheets?: string[];
+  sourceInvalidationKey?: string | null;
   /**
    * 「继续分析」的事实：能不能继续、为什么不能、停在哪个阶段。
    *
@@ -2835,6 +2858,8 @@ export interface PlanningRecoveryDescriptor {
   resultRef: string | null;
   response: Record<string, unknown>;
 }
+
+export type { PlanningSourceInvalidationRequest, PlanningSourceInvalidationResult } from "@excel-bro/core/planningSourceInvalidation";
 
 export type PlanningTaskStatusResult =
   | (Omit<PlanningPauseResult, "status"> & {
@@ -2955,6 +2980,8 @@ export interface TaskProgressEvent {
    * "已运行的就是这一版"，而不是猜。
    */
   pythonCode?: PythonCodeEvent | null;
+  /** 实时思考流增量与状态（仅在运行期实时展示，落盘时脱除 delta/text）。 */
+  thinking?: ThinkingStreamEvent | null;
   timestamp: string;
 }
 
@@ -3978,6 +4005,52 @@ export function parsePythonCodeEvent(value: unknown): PythonCodeEvent | null {
   };
 }
 
+export const THINKING_STREAM_LIMITS: ThinkingStreamLimits = {
+  maxCharsPerEvent: positiveInt(capabilities.thinkingStream?.maxCharsPerEvent, 4000),
+  maxTotalChars: positiveInt(capabilities.thinkingStream?.maxTotalChars, 12000),
+  previewLines: positiveInt(capabilities.thinkingStream?.previewLines, 5)
+};
+
+export function parseThinkingStreamEvent(value: unknown): ThinkingStreamEvent | null {
+  if (!value || typeof value !== "object") return null;
+  const candidate = value as Record<string, unknown>;
+  const streamId =
+    typeof candidate.streamId === "string" ? candidate.streamId.trim() : "";
+  if (!streamId || streamId.length > 120) return null;
+  if (candidate.stage !== "streaming" && candidate.stage !== "completed") {
+    return null;
+  }
+  const delta =
+    typeof candidate.delta === "string"
+      ? candidate.delta.slice(0, THINKING_STREAM_LIMITS.maxCharsPerEvent)
+      : undefined;
+  const text =
+    typeof candidate.text === "string"
+      ? candidate.text.slice(0, THINKING_STREAM_LIMITS.maxTotalChars)
+      : undefined;
+  const dropped =
+    (typeof candidate.delta === "string" && delta !== candidate.delta) ||
+    (typeof candidate.text === "string" && text !== candidate.text);
+  return {
+    streamId,
+    stage: candidate.stage,
+    ...(typeof candidate.version === "number" && Number.isFinite(candidate.version)
+      ? { version: Math.max(1, Math.floor(candidate.version)) }
+      : {}),
+    ...(delta !== undefined ? { delta } : {}),
+    ...(text !== undefined ? { text } : {}),
+    ...(typeof candidate.chars === "number" &&
+    Number.isFinite(candidate.chars) &&
+    candidate.chars >= 0
+      ? { chars: Math.floor(candidate.chars) }
+      : {}),
+    ...(typeof candidate.textRetained === "boolean"
+      ? { textRetained: candidate.textRetained }
+      : {}),
+    truncated: Boolean(candidate.truncated) || dropped
+  };
+}
+
 export function parseTaskProgressEvent(
   value: unknown,
   legacyOperationId = "legacy-turn",
@@ -4080,6 +4153,9 @@ export function parseTaskProgressEvent(
     pythonResult: parseLocalResultCard(candidate.pythonResult),
     pythonCode: parsePythonCodeEvent(
       (candidate as TaskProgressEvent & { pythonCode?: unknown }).pythonCode
+    ),
+    thinking: parseThinkingStreamEvent(
+      (candidate as TaskProgressEvent & { thinking?: unknown }).thinking
     ),
     timestamp: candidate.timestamp
   };
@@ -4313,18 +4389,27 @@ export type WpsNativeSessionScope = {
 export type WpsNativeSessionOperation = 'authorize' | 'prepare' | 'commit' | 'inspect' | 'discard' | 'mark' | 'clearMarks' |
   'showComparison' | 'readComparison' | 'hideComparison' | 'componentInfo' |
   'showPanelComparison' | 'readPanelComparison' | 'hidePanelComparison' | 'configureComparison' | 'recoveryStatus' |
-  'attachReview' | 'finishRecoveryReview';
+  'attachReview' | 'finishRecoveryReview' | 'verifyCalculatedResult' | 'prepareCalculated' | 'withdrawRecovery';
 export type WpsNativeRecoveryLookup = {workbookPathHash:string;executionId:string};
 export type WpsNativeSessionCommand = {requestId:string;operation:WpsNativeSessionOperation;
   scope?:WpsNativeSessionScope;plan?:AnalysisPlan;trustedLiteral?:boolean;sheet?:string;recovery?:WpsNativeRecoveryLookup;
-  reviewKey?:string;reviewDecision?:'confirmed'|'discarded'};
+  reviewKey?:string;withdrawalKey?:string;remainingSheets?:WpsNativeSessionScope['sheets'];reviewDecision?:'confirmed'|'discarded';reviewReceipt?:string;taskId?:string};
 /** Verified prefix of a volatile write. A non-null index has no verified receipt yet. */
 export type WpsNativeWriteProgress = {totalActions:number;verifiedActions:number;inFlightActionIndex:number|null};
 export type WpsNativeSessionReply = {
   requestId: string; ok: boolean; code?: string;
   result?: {state: string; persistence?: 'session'; beforeValue?: CellValue; beforeFormula?: CellValue;
     snapshotFingerprint?: string; value?: CellValue; formula?: CellValue; writeCalls?: number; restoreCalls?: number;
-    writeProgress?: WpsNativeWriteProgress; executionId?: string; planId?: string; reviewKey?: string;
+    writeProgress?: WpsNativeWriteProgress; executionId?: string; planId?: string; reviewKey?: string; withdrawalKey?: string; reviewReceipt?:string;
+    /**
+     * 服务端核实过的"本次有没有可用的续写入口"（`recoveryStatus` 专供面板）。
+     *
+     * `true` = 原生卡仍在等，点它可以续写剩余动作；`false` = **没有入口**（没开卡 / 入口已用掉 /
+     * 已过期 / 会话已停），面板不许叫用户去点一张不存在的卡，只能报已核实的进度。
+     * 这不是权限位：查询通道本身永远只读。
+     */
+    resumeEntryAvailable?: boolean;
+    sheet?: string; range?: string; resultRef?: string; sourceSheet?: string; sourceRange?: string;
     recoveredPlan?: AnalysisPlan; recoveredBefore?: {snapshotFingerprint: string; beforeValue?: CellValue;
       beforeFormula?: CellValue; targets?: Array<{sheet:string;range:string;beforeValue?:CellValue;
         beforeFormula?:CellValue;snapshotFingerprint:string}>};

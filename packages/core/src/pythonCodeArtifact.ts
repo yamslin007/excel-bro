@@ -490,3 +490,53 @@ export function latestPythonCode<T extends { pythonCode?: PythonCodeArtifact | n
   }
   return null;
 }
+
+/**
+ * 精确统计已保留代码正文的行数；正文尚未取回（空字符串）时返回 `null`，绝不凭 `chars` 估算。
+ */
+export function pythonCodeLineCount(
+  artifact: PythonCodeArtifact | null | undefined
+): number | null {
+  if (!artifact || !artifact.code) return null;
+  return lineCount(artifact.code);
+}
+
+/**
+ * 单个步骤下 Python 代码工件的内联展示形态（仿 Antigravity 四阶段编排，Excel / WPS 共用）：
+ * - `"none"`：该步骤不含 Python 代码工件；
+ * - `"peek"`：在当前步骤下方直接展开 6 行深色等宽微视窗（生成/校验/沙箱运行中，或失败保留现场，或用户主动展开）；
+ * - `"chip"`：Python 分析已结束并交棒给后续步骤（如写表/回读）或处于已完成历史复盘态，自动收折为单行 `</> N 行 · 查看代码` 芯片。
+ */
+export type PythonInlineDisplayMode = "none" | "peek" | "chip";
+
+const ACTIVE_PEEK_STAGES: ReadonlySet<PythonCodeStage> = new Set([
+  "generating",
+  "generated",
+  "validating",
+  "running"
+]);
+
+const ERROR_PEEK_STAGES: ReadonlySet<PythonCodeStage> = new Set([
+  "generation_failed",
+  "validation_failed",
+  "execution_failed"
+]);
+
+export function stepInlinePythonDisplay(input: {
+  artifact: PythonCodeArtifact | null | undefined;
+  isCurrentStep: boolean;
+  hasLaterStep: boolean;
+  live: boolean;
+  userExpanded?: boolean | null;
+}): PythonInlineDisplayMode {
+  const { artifact, isCurrentStep, hasLaterStep, live, userExpanded = null } = input;
+  if (!artifact) return "none";
+  if (userExpanded === true) return "peek";
+  if (userExpanded === false) return "chip";
+  if (ERROR_PEEK_STAGES.has(artifact.stage)) return "peek";
+  if (live) {
+    if (ACTIVE_PEEK_STAGES.has(artifact.stage) && !hasLaterStep) return "peek";
+    if (isCurrentStep && !hasLaterStep) return "peek";
+  }
+  return "chip";
+}

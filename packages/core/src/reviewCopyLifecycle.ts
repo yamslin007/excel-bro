@@ -35,22 +35,6 @@ export const REVIEW_COPY_LIFECYCLE = capabilities.reviewCopyLifecycle;
  * 返回 `false` 是**歧义**信号（被取消 / 被推迟 / 被拒），一律按 `close_unconfirmed` 报。
  */
 
-export type ReviewCopyKind = 'excel-native' | 'excel-compat' | 'wps-native';
-
-export type ReviewCopyOwnership = {
-  kind: ReviewCopyKind;
-  /** 本次审阅会话标识（同一轮预览/审阅内不变，用于防止跨会话误关）。 */
-  sessionId: string;
-  /** 本次随机生成的副本工作表名 —— 真正的清理判据，不是前缀匹配。 */
-  copySheetName: string;
-  /** 宿主侧定位串（Excel 窗口名 / WPS 副本名与全名）；只用于展示与二次核对，不单独构成判据。 */
-  copyLocator: string;
-  /** 原表定位串；原表**永远**不在可关闭/可删除集合里。 */
-  originalLocator: string;
-  /** 本次登记的临时文件（规范化绝对路径）；没有磁盘文件时为 null。 */
-  tempFilePath: string | null;
-};
-
 /** 关闭副本的结果。`already_closed` 是**成功**收尾，`close_unconfirmed` 不代表失败。 */
 export type ReviewCopyCloseOutcome =
   | 'closed'
@@ -314,25 +298,6 @@ function tempFileState(outcome: TempFileCleanupOutcome, path: string | null, roo
       return { outcome, headline: '临时文件路径不在专用临时目录内，已拒绝清理。', label, retryable: false,
         detail: root ? `只允许清理 ${root} 内的本次登记文件；越界路径一律拒绝。` : '只允许清理专用临时目录内的本次登记文件；越界路径一律拒绝。' };
   }
-}
-
-/** 各宿主"实际创建了什么"的权威说法（交付与 UI 共用，避免两边各写一套）。 */
-export function reviewCopyCreationSummary(kind: ReviewCopyKind): { created: string; canClose: string; hasDiskFile: boolean } {
-  if (kind === 'excel-native') return {
-    created: '通过 Excel `createWorkbook` 新建的未保存工作簿窗口（只含本次授权表与计划结果）。',
-    canClose: 'Office.js 的 `Window.close()`；调用前先逐格回读副本，确认它仍是"本次写入后的样子"。对不上或读不到就只提示、不关闭（宿主自行决定是否询问保存）。',
-    hasDiskFile: false
-  };
-  if (kind === 'excel-compat') return {
-    created: '通过 Excel `createWorkbook(base64)` 新建的未保存工作簿（本机生成的 OOXML，含公式与变化标记）。',
-    canClose: 'Office.js 在兼容宿主没有窗口句柄；改用本地桥对身份已核实的该副本窗口发送 WM_CLOSE（宿主自行决定是否询问保存）。兼容副本无法回读，所以这里从不宣称"已确认没有额外修改"——关不掉或宿主提问一律交回用户。',
-    hasDiskFile: false
-  };
-  return {
-    created: 'WPS 里由 `Worksheet.Copy()` 生成的未保存单表副本工作簿。',
-    canClose: 'WPS 工作簿的 `Close(false)`，只在副本逐格回读仍与本次审阅的最终快照一致时调用；发现额外修改（`extra_edits`）或读不到读数（`edits_unverified`）都不关闭，交回用户决定。',
-    hasDiskFile: false
-  };
 }
 
 /**

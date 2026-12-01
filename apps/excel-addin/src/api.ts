@@ -3,6 +3,8 @@ import type { HostWriteAudit } from "@excel-bro/core/hostWriteAudit";
 import type { HostWritesSummaryResponse } from "./contracts";
 import { waitForPlanning } from "@excel-bro/core/planningReplay";
 import type { PlanningPauseAck } from "./contracts";
+import { assertPlanningSourceInvalidationResult } from "@excel-bro/core/planningSourceInvalidation";
+import type { PlanningSourceInvalidationRequest, PlanningSourceInvalidationResult } from "./contracts";
 import type { ModelCatalog } from "./contracts";
 import capabilities from "../../../config/capabilities.json";
 import {ExcelSavedFormatError,savedFormatFailure} from './excelSavedFormatFailure';
@@ -125,7 +127,7 @@ export class ExcelReviewLayoutVersionError extends Error {
   }
 }
 
-async function reviewLayoutRequest(path: "prepare" | "arrange" | "measure" | "close" | "suspend" | "resume" | "select-sheet" | "source-format", body: ExcelReviewCopyCloseRequest | ExcelReviewLayoutPrepareRequest | import('./contracts').ExcelSavedReviewFormatRequest | Pick<ExcelReviewLayoutTicket, 'token'>): Promise<unknown> {
+async function reviewLayoutRequest(path: "prepare" | "arrange" | "measure" | "close" | "suspend" | "resume" | "select-sheet" | "source-format" | "live-format", body: ExcelReviewCopyCloseRequest | ExcelReviewLayoutPrepareRequest | import('./contracts').ExcelSavedReviewFormatRequest | Pick<ExcelReviewLayoutTicket, 'token'>): Promise<unknown> {
   const endpoint = new URL(API_BASE_URL);
   if (!['localhost', '127.0.0.1', '[::1]'].includes(endpoint.hostname) || !['http:', 'https:'].includes(endpoint.protocol)) {
     throw new Error('自动窗口排列仅能连接本机服务，请手动并排查看。');
@@ -140,7 +142,7 @@ async function reviewLayoutRequest(path: "prepare" | "arrange" | "measure" | "cl
       throw new ExcelReviewLayoutError(reviewLayoutFailure(detail,
         path === 'suspend' ? 'LAYOUT_SUSPEND_UNAVAILABLE' : 'LAYOUT_SELECT_UNAVAILABLE'), path);
     }
-      if (path === 'source-format' && response.status === 409) {
+      if ((path === 'source-format' || path === 'live-format') && response.status === 409) {
         const detail:unknown=await response.json().catch(()=>null);
         throw new ExcelSavedFormatError(savedFormatFailure(detail));
       }
@@ -189,8 +191,8 @@ function validateReviewLayout(value: unknown): ExcelReviewLayoutResult {
       !('synchronousScrolling' in value) || typeof value.synchronousScrolling !== 'string' || !['enabled', 'different_instance', 'unavailable'].includes(value.synchronousScrolling)) throw new Error('窗口排列结果未核实，请手动并排查看。');
   return value as ExcelReviewLayoutResult;
 }
-export async function getExcelSavedReviewFormat(request: import('./contracts').ExcelSavedReviewFormatRequest): Promise<import('./contracts').ExcelSavedReviewFormat> {
-  const value = await reviewLayoutRequest('source-format', {workbookPathHash:request.workbookPathHash,
+export async function getExcelSavedReviewFormat(request: import('./contracts').ExcelSavedReviewFormatRequest, live = false): Promise<import('./contracts').ExcelSavedReviewFormat> {
+  const value = await reviewLayoutRequest(live ? 'live-format' : 'source-format', {workbookPathHash:request.workbookPathHash,
     worksheetNameHash:request.worksheetNameHash, startRow:request.startRow, startColumn:request.startColumn,
     rowCount:request.rowCount, columnCount:request.columnCount}) as import('./contracts').ExcelSavedReviewFormat;
   if (!value || Object.keys(value).sort().join(',') !== 'fills,rows,version' || value.version !== 1 ||
@@ -218,7 +220,9 @@ export async function selectExcelReviewCopySheet(request: ExcelReviewLayoutPrepa
   const value = await reviewLayoutRequest('select-sheet', {workbookPathHash: request.workbookPathHash,
     worksheetNameHash: request.worksheetNameHash, copySheetName: request.copySheetName,
     ...(request.viewport?{viewport:{focusRow:request.viewport.focusRow,focusColumn:request.viewport.focusColumn,
-      topRow:request.viewport.topRow,leftColumn:request.viewport.leftColumn}}:{})});
+      topRow:request.viewport.topRow,leftColumn:request.viewport.leftColumn,
+      ...(request.viewport.occupiedPaneWidthCssPx === undefined ? {} :
+        {occupiedPaneWidthCssPx: request.viewport.occupiedPaneWidthCssPx})}}:{})});
   if (!value || typeof value !== 'object' || Object.keys(value).length !== (request.viewport?2:1) || !('status' in value) || value.status !== 'selected')
     throw new Error('未能核实副本已切换到对应子表。');
   const preferred = request.viewport;
@@ -610,6 +614,21 @@ export async function pausePlanningTask(turnId: string): Promise<PlanningPauseAc
   return await response.json() as PlanningPauseAck;
 }
 
+export async function notifyPlanningSourceInvalidated(
+  payload: PlanningSourceInvalidationRequest, signal?: AbortSignal,
+): Promise<PlanningSourceInvalidationResult> {
+  const response = await fetch(`${API_BASE_URL}/api/turn/source-invalidated`, {
+    method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(payload), signal,
+  });
+  if (!response.ok) throw await requestError(response, "未能确认原任务停止状态，请重新核对。");
+  const result: unknown = await response.json();
+  assertPlanningSourceInvalidationResult(result, payload.turnId);
+  if (result.revision !== payload.expectedRevision + (result.invalidated ? 1 : 0)) {
+    throw new Error("原任务失效回执版本不匹配，请重新核对停止状态。");
+  }
+  return result;
+}
+
 export async function getPlanningTaskStatus(
   turnId: string,
   signal?: AbortSignal
@@ -964,6 +983,7 @@ async function officeExecutionResponse(
 }
 
 export async function registerOfficeExecution(input: {
+  reviewOnly?: true;
   taskOrigin?:import("./contracts").ExecutionTaskOrigin;
   operationId: string;
   plan: AnalysisPlan;
@@ -1304,14 +1324,15 @@ export async function recordExecutionDisposition(
 export async function sendExecutionReview(
   namespace: "wps" | "office",
   operationId: string,
-  decision: "confirmed" | "discarded" | "undone"
+  decision: "confirmed" | "discarded" | "undone",
+  workbookIdentity?: string
 ): Promise<void> {
   const response = await fetch(
     `${API_BASE_URL}/api/${namespace}/executions/${encodeURIComponent(operationId)}/review`,
     {
       method: "POST",
       headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ decision })
+      body: JSON.stringify({ decision, workbookIdentity })
     }
   );
   if (response.status === 409) {

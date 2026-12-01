@@ -6,7 +6,7 @@ import logging
 import os
 import time
 from uuid import uuid4
-from typing import Literal
+from typing import Any, Literal, Mapping
 from fastapi import APIRouter, WebSocket, WebSocketDisconnect
 from pydantic import ValidationError
 from .models import WpsNativeSessionCommand
@@ -17,15 +17,30 @@ _REVIEW_OPERATIONS = frozenset({'inspect','discard','mark','clearMarks','readPan
     'hidePanelComparison','configureComparison','showComparison','readComparison','hideComparison','finishRecoveryReview'})
 
 
+def resolve_wps_retention_flags(
+    env: Mapping[str, str] | None = None,
+    platform_name: str | None = None,
+) -> tuple[bool, Any]:
+    """Explicit EXCEL_BRO_WPS_RETAIN_FROZEN=0 always disables retention and card UI."""
+    active_env = os.environ if env is None else env
+    active_platform = os.name if platform_name is None else platform_name
+    retain_frozen = active_env.get('EXCEL_BRO_WPS_RETAIN_FROZEN', '1') != '0'
+    if not retain_frozen:
+        return False, None
+    recovery_factory = None
+    if active_platform == 'nt' and active_env.get('EXCEL_BRO_WPS_RECOVERY_CARD') == '1':
+        from .wps_recovery_card import WpsRecoveryCard
+        recovery_factory = WpsRecoveryCard
+    return True, recovery_factory
+
+
 def create_wps_native_session_router(origins: list[str], worker_factory=None):
     router=APIRouter()
     workers={}
     retained={}
-    recovery_factory=None
-    if os.name == 'nt' and os.environ.get('EXCEL_BRO_WPS_RECOVERY_CARD') == '1':
-        from .wps_recovery_card import WpsRecoveryCard
-        recovery_factory=WpsRecoveryCard
-    factory=worker_factory or (lambda:StaSessionWorker(bind_native_scope, recovery_factory))
+    retain_frozen, recovery_factory = resolve_wps_retention_flags()
+    factory=worker_factory or (lambda:StaSessionWorker(bind_native_scope, recovery_factory,
+                                                      retain_frozen=retain_frozen))
 
     def release_entry(key, owner):
         current=retained.get(key)
@@ -76,8 +91,19 @@ def create_wps_native_session_router(origins: list[str], worker_factory=None):
                             if workers.get(key[0]) is owner: workers.pop(key[0],None)
                     entry=retained.get((command.recovery.workbookPathHash,command.recovery.executionId))
                     state=entry[0].recovery_status if entry else None
-                    result=state or {'state':'waiting_native' if entry and entry[0].alive.is_set() else 'unavailable'}
+                    # 没有具体状态时也必须回答"有没有续写入口"：面板不许靠猜来要不要叫用户去点卡。
+                    result=state or {'state':'waiting_native' if entry and entry[0].alive.is_set() else 'unavailable',
+                                     'resumeEntryAvailable':False}
                     await ws.send_json({'requestId':command.requestId,'ok':True,'result':result})
+                    return
+                elif command.operation == 'withdrawRecovery':
+                    lookup = command.recovery
+                    owner = workers.get(lookup.workbookPathHash)
+                    if owner is None or owner.execution_id != lookup.executionId:
+                        result = {'state': 'inactive'}
+                    else:
+                        result = await asyncio.wrap_future(owner.withdraw_recovery(command))
+                    await ws.send_json({'requestId': command.requestId, 'ok': True, 'result': result})
                     return
                 elif command.operation == 'attachReview':
                     entry=retained.get((command.recovery.workbookPathHash,command.recovery.executionId))

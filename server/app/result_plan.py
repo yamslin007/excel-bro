@@ -19,6 +19,8 @@ Boundaries kept here:
 from __future__ import annotations
 
 import uuid
+import hashlib
+import json
 from typing import Any
 
 from .calculated_evidence import output_fingerprint
@@ -37,6 +39,19 @@ SYSTEM_SHEET_NAMES = frozenset({"#eb_rules", "#eb_rules_backup"})
 
 _EXCEL_MAX_ROWS = 1_048_576
 _EXCEL_MAX_COLUMNS = 16_384
+
+
+def compiled_result_plan_seal(plan: AnalysisPlan) -> str:
+    payload = plan.model_dump(mode="json", include={
+        "id", "localResultRef", "actions", "calculatedResultEvidence", "sourceDependencySheets"})
+    # JSON round trips may represent an integral double as an integer.
+    # Use the shared IEEE-754 matrix encoding while retaining exact action targets.
+    from .calculated_evidence import matrix_wire
+    for action in payload["actions"]:
+        if "values" in action:
+            action["values"] = matrix_wire(action["values"])
+    return hashlib.sha256(json.dumps(payload, sort_keys=True, ensure_ascii=False,
+                                     separators=(",", ":"), allow_nan=False).encode()).hexdigest()
 
 
 class ResultPlanError(ValueError):
@@ -241,7 +256,9 @@ def compile_result_plan(
                 "sourceSheetId": proof["sheetIdentity"],
                 "mappings": [{"actionIndex": i, "source": f"{get_column_letter(sl+i%matrix_columns)}{st+i//matrix_columns}",
                               "targetSheet": a["sheet"], "target": a["range"]} for i,a in enumerate(payload["actions"])]}
-    return AnalysisPlan.model_validate(payload)
+    plan = AnalysisPlan.model_validate(payload)
+    item.compiled_plan_seals[:] = (item.compiled_plan_seals + [compiled_result_plan_seal(plan)])[-8:]
+    return plan
 
 
 def result_summary_for_answer(item: RegisteredResult) -> dict[str, Any]:

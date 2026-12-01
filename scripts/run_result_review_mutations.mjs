@@ -8,7 +8,7 @@
  *   - 失败原文里出现该业务断言的证据（`errorContains`）。
  *
  * 用法：
- *   node scripts/run_result_review_mutations.mjs check
+ *   node scripts/run_result_review_mutations.mjs check [ID]
  *   node scripts/run_result_review_mutations.mjs apply R1
  *   node scripts/run_result_review_mutations.mjs restore R1
  *   node scripts/run_result_review_mutations.mjs run R1
@@ -33,30 +33,25 @@ const MUTATIONS = {
     ].join("\n"),
     mutant: [
       "        const before = captureWpsBeforeResult(getWpsApplication(), prepared);",
-      "        stageWpsNativeComparison(getWpsApplication(), prepared, true); // [变异R1] 执行前就建副本",
+      "        stageWpsBeforeComparison(getWpsApplication(), before); // [变异R1] 执行前就建副本",
       "        return before;"
     ].join("\n"),
     cwd: "apps/wps-addin",
     test: "src/WpsAgentPanel.test.tsx",
     filter: "执行阶段不建副本；只有点",
     expectContains: "执行阶段不建副本",
-    errorContains: "stageWpsNativeComparison"
+    errorContains: "to not be called"
   },
   // R2：双视图直接沿用"复制到的当前表"（= 执行后状态），不写回执行前快照。
   R2: {
     file: "apps/wps-addin/src/wpsNativeComparison.ts",
-    seed: [
-      "          if (typeof formula === \"string\" && formula.startsWith(\"=\")) cell.Formula = formula;",
-      "          else cell.Value2 = value ?? null;"
-    ].join("\n"),
-    mutant: [
-      "          void formula; void value; void cell; // [变异R2] 不写回执行前快照"
-    ].join("\n"),
+    seed: "      const value = contextBefore.values[r][c];",
+    mutant: "      const value = cell.Value2; // [变异R2] 沿用复制到的执行后值",
     cwd: "apps/wps-addin",
     test: "src/wpsBeforeComparison.test.ts",
     filter: "值是执行前的：副本按执行前快照重建",
     expectContains: "值是执行前的",
-    errorContains: "旧值A"
+    errorContains: "完整副本快照回读不符"
   },
   // R3：确认变更时**再执行一次**计划。
   R3: {
@@ -391,13 +386,14 @@ function run(id) {
 const [command, id] = process.argv.slice(2);
 try {
   if (command === "check") {
-    Object.keys(MUTATIONS).forEach(checkOne);
-    console.log(`CHECK OK 全部 ${Object.keys(MUTATIONS).length} 个 SEED 都在位（各命中 1 次）`);
+    const ids = id ? [id] : Object.keys(MUTATIONS);
+    ids.forEach(checkOne);
+    console.log(`CHECK OK ${ids.length} 个 SEED 在位（各命中 1 次）`);
   } else if (command === "apply") apply(id);
   else if (command === "restore") restore(id);
   else if (command === "run") run(id);
   else {
-    console.error("用法：check | apply <ID> | restore <ID> | run <ID>");
+    console.error("用法：check [ID] | apply <ID> | restore <ID> | run <ID>");
     process.exit(2);
   }
 } catch (error) {

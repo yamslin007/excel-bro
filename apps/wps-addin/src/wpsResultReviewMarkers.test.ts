@@ -500,6 +500,27 @@ describe("A1-F1 残留：本次公式与多轮归属", () => {
       .toEqual({ cleared: 0, unconfirmed: 1 });
   });
 
+  it("副本规则删除调用无效时报告未核实，恢复后只清本次规则", () => {
+    const formula = '=N("EB_REVIEW_copy_retry")=0';
+    const peer = '=N("EB_REVIEW_other")=0';
+    let allowDelete = false;
+    const rules = [
+      { Type: 2, Formula1: peer },
+      { Type: 2, Formula1: formula, Delete: () => { if (allowDelete) rules.pop(); } }
+    ];
+    const sheet = { Range: () => ({ FormatConditions: {
+      get Count() { return rules.length; },
+      Item: (index: number) => rules[index - 1]
+    } }) };
+    expect(clearReviewMarksFromCopySheet(sheet as never, ["A1:B1"], formula))
+      .toEqual({ cleared: 0, unconfirmed: 1 });
+    expect(rules.map(rule => rule.Formula1)).toEqual([peer, formula]);
+    allowDelete = true;
+    expect(clearReviewMarksFromCopySheet(sheet as never, ["A1:B1"], formula))
+      .toEqual({ cleared: 1, unconfirmed: 0 });
+    expect(rules.map(rule => rule.Formula1)).toEqual([peer]);
+  });
+
   it("旧记录未清理时开始新审阅：两条记录并存，确认只清本次", () => {
     const options: { failOnAdd?: number; failOnDelete?: boolean; ranges?: string[] } =
       { ranges: ["A1:B1", "C1:D1"], failOnAdd: 2, failOnDelete: true };
@@ -706,7 +727,7 @@ describe("A1-F1-a 副本清理判据：读不出来不等于没有", () => {
     // 和本次规则混在一起时：本次的清掉、色阶留着，且不产生假警报。
     const mine = { Type: 2, formula: RUN, deleted: false };
     const mixed = {
-      Count: 2,
+      get Count() { return mine.deleted ? 1 : 2; },
       Item: (index: number) => (index === 1
         ? { Type: 3 }
         : { Type: 2, get Formula1() { return mine.formula; }, Delete: () => { mine.deleted = true; } })

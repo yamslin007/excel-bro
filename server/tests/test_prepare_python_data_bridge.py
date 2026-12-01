@@ -19,6 +19,80 @@ from server.app.task_bridge import BridgeBinding, TaskToolBridge
 SENTINEL = "SENTINEL_SECRET_7B2D"
 
 
+@pytest.mark.parametrize("host", ["excel-office", "wps-et"])
+def test_catalog_source_receipt_survives_pause_and_rejects_edited_source(host):
+    """The first real receipt, not the catalog snapshot, anchors continuation."""
+    from types import SimpleNamespace
+    from server.app import main
+    from server.app.task_bridge import task_tool_bridge
+
+    request = _plan_request(hostId=host)
+    request.workbook.sourceFingerprint = None
+    request.workbook.sourceFingerprintSheets = []
+    session = task_tool_bridge.open(BridgeBinding.from_request(request, task_id=request.turnId))
+
+    async def read_source(fingerprint):
+        task = asyncio.create_task(session.request("prepare_python_data", {
+            "sources": [{"sheet": "Sheet1", "range": "A1:B2"}],
+        }))
+        for _ in range(200):
+            if session.pending_calls:
+                break
+            await asyncio.sleep(0)
+        call = session.pending_calls[0]
+        _deliver_python(session, call["operationId"], call["requestFingerprint"],
+                        host_id=host, source_fingerprint=fingerprint,
+                        datasets=[BridgeDatasetReceipt(sourceIndex=0, values=[[1, 2], [3, 4]])])
+        return await task
+
+    assert asyncio.run(read_source("first-real-receipt"))["status"] == "ok"
+    assert session.accepted_source_fingerprint == "first-real-receipt"
+    context = main._stamp_planning_context(request.turnId, request, SimpleNamespace(revision=2), {
+        "stage": "after_tool", "completedTools": ["prepare_python_data"],
+    })
+    assert context["sourceFingerprint"] == "first-real-receipt"
+    assert context["sourceFingerprintSheets"] == ["Sheet1"]
+    evidence = SimpleNamespace(workbookIdentity=request.workbook.workbookIdentity,
+                               authorizedSheetNames=["Sheet1"], sourceVerification="verified",
+                               sourceFingerprint="edited-source")
+    assert main._reverify_continuation_target(evidence, context) == main.planning_context.CODE_SOURCE_CHANGED
+    evidence.sourceFingerprint = "first-real-receipt"
+    assert main._reverify_continuation_target(evidence, context) is None
+    assert asyncio.run(read_source("edited-source"))["errorCode"] == "source_changed"
+    assert session.accepted_source_fingerprint == "first-real-receipt"
+
+
+@pytest.mark.parametrize("host", ["excel-office", "wps-et"])
+def test_failed_deferred_read_does_not_invent_a_source_baseline(host):
+    from types import SimpleNamespace
+    from server.app import main
+    from server.app.task_bridge import task_tool_bridge
+
+    request = _plan_request(hostId=host)
+    request.workbook.sourceFingerprint = None
+    request.workbook.sourceFingerprintSheets = []
+    session = task_tool_bridge.open(BridgeBinding.from_request(request, task_id=request.turnId))
+    async def rejected():
+        task = asyncio.create_task(session.request("prepare_python_data", {
+            "sources": [{"sheet": "Sheet1", "range": "A1:B2"}],
+        }))
+        for _ in range(200):
+            if session.pending_calls:
+                break
+            await asyncio.sleep(0)
+        call = session.pending_calls[0]
+        _deliver_python(session, call["operationId"], call["requestFingerprint"],
+                        host_id=host, error_code="internal", source_fingerprint="unaccepted")
+        return await task
+    assert asyncio.run(rejected())["status"] == "error"
+    assert session.accepted_source_fingerprint is None
+    context = main._stamp_planning_context(request.turnId, request, SimpleNamespace(revision=2), {
+        "stage": "before_model", "completedTools": [],
+    })
+    assert context["sourceFingerprint"] is None
+    assert not main.planning_context.source_verification_required(context)
+
+
 def _binding(task_id="turn-py-data", **overrides) -> BridgeBinding:
     defaults = dict(
         task_id=task_id,
