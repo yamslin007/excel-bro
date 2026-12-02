@@ -33,6 +33,8 @@ OUT_PREVIEW = REPO / "outputs" / "logo-swap"
 EXCEL_PUBLIC = REPO / "apps" / "excel-addin" / "public" / "assets"
 WPS_PUBLIC = REPO / "apps" / "wps-addin" / "public" / "assets"
 EXCEL_SRC_ASSETS = REPO / "apps" / "excel-addin" / "src" / "assets"
+PACKAGING_DIR = REPO / "packaging"
+ICO_SIZES = (16, 24, 32, 48, 64, 128, 256)
 
 SENTINEL = (255, 0, 255)
 FLOOD_THRESH = 60
@@ -124,6 +126,18 @@ def write_embedded_svg(png_path: Path, svg_path: Path, size: int) -> None:
     )
 
 
+def write_windows_ico(keyed: Image.Image, ico_path: Path) -> None:
+    """生成包含 16/24/32/48/64/128/256 七档 DPI 的 Windows 多分辨率 .ico 图标。"""
+    ico_path.parent.mkdir(parents=True, exist_ok=True)
+    frames = [square_with_content(keyed, 0.92, size) for size in ICO_SIZES]
+    frames[-1].save(
+        ico_path,
+        format="ICO",
+        sizes=[(size, size) for size in ICO_SIZES],
+        append_images=frames[:-1],
+    )
+
+
 def main() -> int:
     if not SRC.exists():
         print(f"找不到源图：{SRC}", file=sys.stderr)
@@ -178,6 +192,10 @@ def main() -> int:
         mark = square_with_content(keyed, 0.76, size)
         mark.save(EXCEL_SRC_ASSETS / f"excel-bro-logo-{size}.png", optimize=True)
         print(f"  write excel-addin/src/assets/excel-bro-logo-{size}.png")
+
+    # 生成 Windows 安装包与主程序使用的多尺寸 .ico 图标。
+    write_windows_ico(keyed, PACKAGING_DIR / "excel-bro.ico")
+    print("  write packaging/excel-bro.ico")
 
     # 另存一张 512 大图供预览与后续取用。
     square_with_content(keyed, 0.76, 512).save(OUT_PREVIEW / "logo-master-512.png")

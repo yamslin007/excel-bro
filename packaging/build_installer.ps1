@@ -22,6 +22,10 @@ $appVersion = if ($Version) { $Version } else { [string]$package.version }
 $installerName = "Excel-Bro-Setup-$appVersion.exe"
 $installerPath = Join-Path $outputDir $installerName
 $manifestPath = Join-Path $projectRoot "apps\excel-addin\manifest.xml"
+$iconPath = Join-Path $PSScriptRoot "excel-bro.ico"
+if (-not (Test-Path -LiteralPath $iconPath -PathType Leaf)) {
+    throw "安装包图标文件不存在：$iconPath"
+}
 
 $manifestText = [IO.File]::ReadAllText(
     $manifestPath,
@@ -126,6 +130,7 @@ try {
         --clean `
         --onedir `
         --noconsole `
+        --icon $iconPath `
         --name ExcelBro `
         --distpath (Join-Path $pyInstallerDir "dist") `
         --workpath (Join-Path $pyInstallerDir "work") `

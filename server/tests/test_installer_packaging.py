@@ -565,3 +565,29 @@ def test_install_validates_manifest_before_uac_and_logs_scoped_rollback() -> Non
     assert "FlushIntegrationErrorDetail" in inno_script
     assert "{app}\\install-tasks.log" in inno_script
     assert "[install_tasks] " in inno_script
+
+
+def test_installer_and_frozen_exe_embed_eb_brand_icon() -> None:
+    """安装包 Setup.exe 与安装后的 ExcelBro.exe 必须嵌入 EB 品牌多尺寸图标。"""
+    ico_path = PROJECT_ROOT / "packaging" / "excel-bro.ico"
+    assert ico_path.is_file(), f"缺少安装包图标：{ico_path}"
+
+    raw = ico_path.read_bytes()
+    assert len(raw) > 22 and raw[:4] == b"\x00\x00\x01\x00", "excel-bro.ico 不是合法 Windows ICO 文件"
+    count = int.from_bytes(raw[4:6], "little")
+    assert count >= 4, f"excel-bro.ico 至少应包含多档 DPI 尺寸，实际只有 {count} 帧"
+    sizes = {
+        (256 if raw[6 + i * 16] == 0 else raw[6 + i * 16],
+         256 if raw[6 + i * 16 + 1] == 0 else raw[6 + i * 16 + 1])
+        for i in range(count)
+    }
+    for required in ((16, 16), (32, 32), (48, 48), (256, 256)):
+        assert required in sizes, f"excel-bro.ico 缺少 {required[0]}x{required[1]} 帧：{sorted(sizes)}"
+
+    inno_script = _read(INNO_SCRIPT_PATH)
+    build_script = _read(BUILD_SCRIPT_PATH)
+    assert "SetupIconFile=excel-bro.ico" in inno_script
+    assert "UninstallDisplayIcon={app}\\{#AppExeName}" in inno_script
+    assert "--icon" in build_script
+    assert "$iconPath" in build_script
+

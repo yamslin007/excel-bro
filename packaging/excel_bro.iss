@@ -39,6 +39,7 @@ AllowRootDirectory=no
 AllowUNCPath=no
 OutputDir={#OutputDir}
 OutputBaseFilename=Excel-Bro-Setup-{#AppVersion}
+SetupIconFile=excel-bro.ico
 Compression=lzma2/ultra64
 SolidCompression=yes
 WizardStyle=modern
